@@ -44,11 +44,15 @@ export 'data/platform/betamax_pip_bridge.dart';
 export 'data/platform/betamax_platform_bridge.dart';
 export 'data/platform/betamax_platform_event.dart';
 
-// Data: coordinator wire models
+// Data: coordinator FFI gateway & wire models
+export 'data/coordinator/ffi_video_player_cosmos_gateway.dart';
 export 'data/coordinator/models/video_player_advance_reason.dart';
 export 'data/coordinator/models/video_player_command.dart';
 export 'data/coordinator/models/video_player_error.dart';
 export 'data/coordinator/models/video_player_state.dart';
+
+// Application: adapters
+export 'application/adapters/betamax_canvas_engine_adapter.dart';
 
 // Application: surface management
 export 'application/surface/video_surface_entry.dart';
@@ -69,3 +73,6 @@ export 'application/coordinator/stop_position_tracker.dart';
 export 'application/coordinator/video_disabling_controller.dart';
 export 'application/coordinator/video_marker_tracker.dart';
 export 'application/coordinator/video_player_cosmos_gateway.dart';
+
+// Presentation: video UI surfaces, overlays & controls
+export 'presentation/betamax_presentation.dart';
