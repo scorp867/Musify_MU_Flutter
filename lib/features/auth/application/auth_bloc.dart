@@ -5,6 +5,7 @@ import 'package:bloc_concurrency/bloc_concurrency.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:musify_mu/core/cache/app_cache_manager.dart';
 import 'package:musify_mu/core/config/runtime_context.dart';
+import 'package:musify_mu/core/profile/data/active_user_profile_holder.dart';
 import 'package:musify_mu/core/network/spotify/auth/spotify_token_refresher.dart';
 import 'package:musify_mu/core/network/spotify/auth/spotify_token_store.dart';
 import 'package:musify_mu/core/network/spotify/auth/spotify_totp.dart';
@@ -47,6 +48,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
   final AccountVaultRepository? _accountVault;
   final SessionTeardownService? _teardownService;
   final RuntimeContext? _runtimeContext;
+  final ActiveUserProfileHolder? _activeUserProfileHolder;
   final NetworkMonitorService? _networkMonitor;
   final int Function() _nowMsProvider;
 
@@ -65,6 +67,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     AccountVaultRepository? accountVault,
     SessionTeardownService? teardownService,
     RuntimeContext? runtimeContext,
+    ActiveUserProfileHolder? activeUserProfileHolder,
     NetworkMonitorService? networkMonitor,
     SpotifyUser? initialUser,
     List<SavedAccount> initialOtherAccounts = const <SavedAccount>[],
@@ -77,6 +80,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
         _accountVault = accountVault,
         _teardownService = teardownService,
         _runtimeContext = runtimeContext,
+        _activeUserProfileHolder = activeUserProfileHolder,
         _networkMonitor = networkMonitor,
         _nowMsProvider = switch (nowMsProvider) {
           final provider? => provider,
@@ -92,6 +96,9 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
                   savedAccounts: initialSavedAccounts,
                 ),
         ) {
+    if (initialUser != null) {
+      _activeUserProfileHolder?.updateFromSpotifyUser(initialUser);
+    }
     on<AuthSessionRestored>(_onSessionRestored, transformer: sequential());
     on<AuthLoginRequested>(_onLoginRequested, transformer: sequential());
     on<AuthAddAccountRequested>(
@@ -159,6 +166,21 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
       return minimumRefreshDelay;
     }
     return Duration(milliseconds: remainingUntilLeadMs);
+  }
+
+  @override
+  void onChange(Change<AuthState> change) {
+    super.onChange(change);
+    switch (change.nextState) {
+      case Authenticated(:final user):
+        _activeUserProfileHolder?.updateFromSpotifyUser(user);
+      case Unauthenticated():
+        _activeUserProfileHolder?.clear();
+      case Authenticating():
+      case SwitchingAccount():
+      case AuthError():
+        break;
+    }
   }
 
   @override

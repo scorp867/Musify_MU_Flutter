@@ -56,6 +56,7 @@ class SessionTeardownOrchestrator implements SessionTeardownService {
   final Future<void> Function()? _teardownConnectSession;
   final void Function()? _clearPlaylistMemoryCache;
   final void Function()? _clearLyricsCache;
+  final void Function()? _clearUserProfileCache;
 
   const SessionTeardownOrchestrator({
     required PlatformCookieService cookieService,
@@ -70,6 +71,7 @@ class SessionTeardownOrchestrator implements SessionTeardownService {
     Future<void> Function()? teardownConnectSession,
     void Function()? clearPlaylistMemoryCache,
     void Function()? clearLyricsCache,
+    void Function()? clearUserProfileCache,
   })  : _cookieService = cookieService,
         _tokenStore = tokenStore,
         _accountVault = accountVault,
@@ -81,7 +83,8 @@ class SessionTeardownOrchestrator implements SessionTeardownService {
         _stopPlaybackAndClearQueue = stopPlaybackAndClearQueue,
         _teardownConnectSession = teardownConnectSession,
         _clearPlaylistMemoryCache = clearPlaylistMemoryCache,
-        _clearLyricsCache = clearLyricsCache;
+        _clearLyricsCache = clearLyricsCache,
+        _clearUserProfileCache = clearUserProfileCache;
 
   @override
   Future<void> clearWebSessionOnly() async {
@@ -145,6 +148,9 @@ class SessionTeardownOrchestrator implements SessionTeardownService {
     }
     if (_clearLyricsCache case final clearLyrics?) {
       _runSyncStep('clearLyricsCache', clearLyrics);
+    }
+    if (_clearUserProfileCache case final clearUserProfiles?) {
+      _runSyncStep('clearUserProfileCache', clearUserProfiles);
     }
 
     // 9. Unpin AppCacheManager & bump generation for all feature caches.

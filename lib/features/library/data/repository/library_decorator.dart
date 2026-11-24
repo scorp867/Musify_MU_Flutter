@@ -2,6 +2,8 @@ import 'dart:developer' as dev;
 import 'dart:isolate';
 
 import 'package:musify_mu/core/media/extended_metadata_service.dart';
+import 'package:musify_mu/core/profile/domain/entities/resolved_user_profile.dart';
+import 'package:musify_mu/core/profile/domain/repositories/user_profile_resolver.dart';
 import 'package:musify_mu/features/home_feed/domain/models/traits.dart';
 import 'package:musify_mu/features/library/data/cache/library_cache.dart';
 import 'package:musify_mu/features/library/data/cache/playlist_detail_cache.dart';
@@ -15,26 +17,74 @@ class LibraryDecorator {
   final LibraryCache _libraryCache;
   final PlaylistDetailCache _playlistCache;
   final ExtendedMetadataService _metadataService;
+  final UserProfileResolver? _userProfileResolver;
 
   const LibraryDecorator({
     required LibraryRemoteSource librarySource,
     required LibraryCache libraryCache,
     required PlaylistDetailCache playlistCache,
     required ExtendedMetadataService metadataService,
+    UserProfileResolver? userProfileResolver,
   }) : _librarySource = librarySource,
        _libraryCache = libraryCache,
        _playlistCache = playlistCache,
-       _metadataService = metadataService;
+       _metadataService = metadataService,
+       _userProfileResolver = userProfileResolver;
 
   Future<List<LibraryItem>> decoratePlaylists(
-    List<LibraryItem> playlists,
-  ) async {
+    List<LibraryItem> playlists, {
+    bool allowNetworkOwnerResolution = true,
+  }) async {
     if (playlists.isEmpty) return playlists;
 
     final result = List<LibraryItem>.from(playlists);
 
+    // Batch-resolve all unique playlist owner usernames into human display
+    // names in a single coalesced UserProfileResolver call.
+    Map<String, ResolvedUserProfile> resolvedOwners =
+        const <String, ResolvedUserProfile>{};
+    if (_userProfileResolver case final resolver?) {
+      final ownerUsernames = <String>{};
+      for (final item in result) {
+        final rawOwner = switch (item.ownerUsername) {
+          final String u when u.trim().isNotEmpty => u.trim(),
+          _ => switch (item.ownerName) {
+              final String n when n.trim().isNotEmpty => n.trim(),
+              _ => '',
+            },
+        };
+        if (rawOwner.isNotEmpty) {
+          ownerUsernames.add(rawOwner);
+        }
+      }
+      if (ownerUsernames.isNotEmpty) {
+        resolvedOwners = await resolver.resolveBatch(
+          ownerUsernames,
+          allowNetwork: allowNetworkOwnerResolution,
+        );
+      }
+    }
+
     for (var i = 0; i < result.length; i++) {
-      final item = result[i];
+      var item = result[i];
+      final rawOwner = switch (item.ownerUsername) {
+        final String u when u.trim().isNotEmpty => u.trim(),
+        _ => switch (item.ownerName) {
+            final String n when n.trim().isNotEmpty => n.trim(),
+            _ => '',
+          },
+      };
+      if (rawOwner.isNotEmpty) {
+        final canonicalOwner = ResolvedUserProfile.normalizeUsername(rawOwner);
+        if (resolvedOwners[canonicalOwner] case final ownerProfile?) {
+          item = item.copyWith(
+            ownerUsername: canonicalOwner,
+            ownerName: ownerProfile.effectiveDisplayName,
+          );
+          result[i] = item;
+        }
+      }
+
       final parts = item.uri.split(':');
       if (parts.length < 3 || parts[1] != 'playlist') continue;
 

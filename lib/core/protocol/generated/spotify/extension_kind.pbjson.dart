@@ -215,6 +215,7 @@ const ExtensionKind$json = {
     {'1': 'THREE_OH_THREE_PLAY_TRAIT', '2': 194},
     {'1': 'ARTIST_WRAPPED_2024_VIDEO', '2': 195},
     {'1': 'PLAYBACK_TRAIT', '2': 212},
+    {'1': 'USER_PROFILE_V2', '2': 215},
   ],
 };
 

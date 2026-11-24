@@ -218,6 +218,7 @@ void main() {
         teardownConnectSession: () async => log.add('connect.teardown'),
         clearPlaylistMemoryCache: () => log.add('playlist.clearMemoryCache'),
         clearLyricsCache: () => log.add('lyrics.clearCache'),
+        clearUserProfileCache: () => log.add('userProfile.clearMemoryCache'),
       );
 
       await orchestrator.teardown(
@@ -237,6 +238,7 @@ void main() {
           'dataPool.resetForUserChange',
           'playlist.clearMemoryCache',
           'lyrics.clearCache',
+          'userProfile.clearMemoryCache',
           'cacheManager.clearUser',
           'cacheManager.purgeUser:alice',
         ]),

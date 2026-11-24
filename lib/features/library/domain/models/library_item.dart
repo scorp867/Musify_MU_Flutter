@@ -6,6 +6,13 @@ class LibraryItem extends Equatable {
   final String type;
   final String name;
   final String? imageUrl;
+
+  /// Canonical Spotify username of the playlist owner (preserved for policy
+  /// checks and profile resolution).
+  final String? ownerUsername;
+
+  /// Human-facing owner display name rendered in Library (`"Playlist • <owner>"`)
+  /// and `MoreOptionsBottomSheet`.
   final String? ownerName;
   final DateTime? addedAt;
   final bool isPinned;
@@ -20,6 +27,7 @@ class LibraryItem extends Equatable {
     required this.type,
     required this.name,
     this.imageUrl,
+    this.ownerUsername,
     this.ownerName,
     this.addedAt,
     this.isPinned = false,
@@ -33,6 +41,7 @@ class LibraryItem extends Equatable {
         type,
         name,
         imageUrl,
+        ownerUsername,
         ownerName,
         addedAt,
         isPinned,
@@ -44,6 +53,7 @@ class LibraryItem extends Equatable {
   LibraryItem copyWith({
     String? name,
     String? imageUrl,
+    String? ownerUsername,
     String? ownerName,
     bool? isPinned,
     int? trackCount,
@@ -52,13 +62,35 @@ class LibraryItem extends Equatable {
     return LibraryItem(
       uri: uri,
       type: type,
-      name: name ?? this.name,
-      imageUrl: imageUrl ?? this.imageUrl,
-      ownerName: ownerName ?? this.ownerName,
+      name: switch (name) {
+        final String next => next,
+        null => this.name,
+      },
+      imageUrl: switch (imageUrl) {
+        final String next => next,
+        null => this.imageUrl,
+      },
+      ownerUsername: switch (ownerUsername) {
+        final String next => next,
+        null => this.ownerUsername,
+      },
+      ownerName: switch (ownerName) {
+        final String next => next,
+        null => this.ownerName,
+      },
       addedAt: addedAt,
-      isPinned: isPinned ?? this.isPinned,
-      trackCount: trackCount ?? this.trackCount,
-      mosaicImageUrls: mosaicImageUrls ?? this.mosaicImageUrls,
+      isPinned: switch (isPinned) {
+        final bool next => next,
+        null => this.isPinned,
+      },
+      trackCount: switch (trackCount) {
+        final int next => next,
+        null => this.trackCount,
+      },
+      mosaicImageUrls: switch (mosaicImageUrls) {
+        final List<String> next => next,
+        null => this.mosaicImageUrls,
+      },
     );
   }
 }

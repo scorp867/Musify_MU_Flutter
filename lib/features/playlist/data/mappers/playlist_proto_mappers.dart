@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:musify_mu/core/navigation/spotify_uri_navigator.dart';
+import 'package:musify_mu/core/profile/domain/entities/resolved_user_profile.dart';
 import 'package:musify_mu/core/protocol/generated/spotify/collection/collection_paging.pb.dart'
     as col_pb;
 import 'package:musify_mu/core/protocol/generated/spotify/playlist/playlist_detail.pb.dart'
@@ -392,5 +393,78 @@ class PlaylistProtoMappers {
   static String _fallbackTitleFromUri(String uri) {
     final parts = uri.split(':');
     return parts.isNotEmpty ? parts.last : 'Track';
+  }
+
+  /// Applies resolved Spotify user profiles to [entity]'s owner metadata
+  /// (`ownerName`, `ownerAvatarUrl`) and track `addedBy` labels while strictly
+  /// preserving canonical `metadata.ownerUsername` and `PlaylistItem.sectionType`
+  /// for `PlaylistCurationPolicy` and curation checks.
+  static PlaylistEntity applyResolvedProfiles(
+    PlaylistEntity entity,
+    Map<String, ResolvedUserProfile> resolvedProfiles, {
+    String currentUsername = '',
+  }) {
+    if (resolvedProfiles.isEmpty) {
+      return entity;
+    }
+
+    final metadata = entity.metadata;
+    final isLikedSongs = SpotifyUriNavigator.isLikedSongsUri(metadata.uri);
+    final rawOwnerUsername = metadata.ownerUsername.trim().isNotEmpty
+        ? metadata.ownerUsername.trim()
+        : (isLikedSongs && currentUsername.trim().isNotEmpty
+            ? currentUsername.trim()
+            : '');
+    final canonicalOwner = ResolvedUserProfile.normalizeUsername(
+      rawOwnerUsername,
+    );
+
+    var updatedMetadata = metadata;
+    if (canonicalOwner.isNotEmpty) {
+      if (resolvedProfiles[canonicalOwner] case final ownerProfile?) {
+        final resolvedAvatar = switch (ownerProfile.avatarUrl) {
+          final String url when url.isNotEmpty => url,
+          _ => metadata.ownerAvatarUrl,
+        };
+        updatedMetadata = metadata.copyWith(
+          ownerUsername: metadata.ownerUsername.isNotEmpty
+              ? metadata.ownerUsername
+              : canonicalOwner,
+          ownerName: ownerProfile.effectiveDisplayName,
+          ownerAvatarUrl: resolvedAvatar,
+        );
+      }
+    }
+
+    var itemsChanged = false;
+    final updatedItems = List<PlaylistItem>.generate(
+      entity.items.length,
+      (index) {
+        final item = entity.items[index];
+        final canonicalAddedBy =
+            ResolvedUserProfile.normalizeUsername(item.addedBy);
+        if (canonicalAddedBy.isEmpty) {
+          return item;
+        }
+        if (resolvedProfiles[canonicalAddedBy] case final adderProfile?) {
+          final nextAddedBy = adderProfile.effectiveDisplayName;
+          if (nextAddedBy != item.addedBy) {
+            itemsChanged = true;
+            return item.copyWith(addedBy: nextAddedBy);
+          }
+        }
+        return item;
+      },
+      growable: false,
+    );
+
+    if (updatedMetadata == metadata && !itemsChanged) {
+      return entity;
+    }
+
+    return entity.copyWith(
+      metadata: updatedMetadata,
+      items: itemsChanged ? List<PlaylistItem>.unmodifiable(updatedItems) : null,
+    );
   }
 }

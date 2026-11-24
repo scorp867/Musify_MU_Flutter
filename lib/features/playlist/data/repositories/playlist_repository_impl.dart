@@ -6,6 +6,8 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:musify_mu/core/navigation/spotify_uri_navigator.dart';
+import 'package:musify_mu/core/profile/domain/entities/resolved_user_profile.dart';
+import 'package:musify_mu/core/profile/domain/repositories/user_profile_resolver.dart';
 import 'package:musify_mu/features/library/data/cache/library_cache.dart';
 import 'package:musify_mu/features/library/data/cache/playlist_detail_cache.dart';
 import 'package:musify_mu/features/library/data/sources/playlist_remote_source.dart';
@@ -51,6 +53,7 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
   final PlaylistDetailCache? _cache;
   final LibraryCache? _libraryCache;
   final PlaylistKodiakDecorator? _kodiakDecorator;
+  final UserProfileResolver? _userProfileResolver;
   final String _staticUsername;
   final String Function()? _currentUsernameProvider;
 
@@ -66,6 +69,7 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
     PlaylistDetailCache? cache,
     LibraryCache? libraryCache,
     PlaylistKodiakDecorator? kodiakDecorator,
+    UserProfileResolver? userProfileResolver,
     String currentUsername = '',
     String Function()? currentUsernameProvider,
   })  : _dataClient = dataClient,
@@ -76,6 +80,7 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
         _cache = cache,
         _libraryCache = libraryCache,
         _kodiakDecorator = kodiakDecorator,
+        _userProfileResolver = userProfileResolver,
         _staticUsername = currentUsername,
         _currentUsernameProvider = currentUsernameProvider;
 
@@ -92,6 +97,73 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
     _memoryCache.clear();
   }
 
+  Set<String> _collectProfileUsernames(PlaylistEntity entity) {
+    final usernames = <String>{};
+    final ownerUsername = entity.metadata.ownerUsername.trim();
+    if (ownerUsername.isNotEmpty) {
+      usernames.add(ownerUsername);
+    } else if (SpotifyUriNavigator.isLikedSongsUri(entity.metadata.uri) &&
+        _currentUsername.trim().isNotEmpty) {
+      usernames.add(_currentUsername.trim());
+    }
+    for (final item in entity.items) {
+      final addedBy = item.addedBy.trim();
+      if (addedBy.isNotEmpty) {
+        usernames.add(addedBy);
+      }
+    }
+    return usernames;
+  }
+
+  PlaylistEntity _enrichProfilesSync(PlaylistEntity entity) {
+    final resolver = _userProfileResolver;
+    if (resolver == null) return entity;
+
+    final usernames = _collectProfileUsernames(entity);
+    if (usernames.isEmpty) return entity;
+
+    final cachedProfiles = <String, ResolvedUserProfile>{};
+    for (final username in usernames) {
+      if (resolver.getCachedSync(username) case final profile?) {
+        cachedProfiles[profile.username] = profile;
+        final canonical = ResolvedUserProfile.normalizeUsername(username);
+        if (canonical.isNotEmpty) {
+          cachedProfiles[canonical] = profile;
+        }
+      }
+    }
+    if (cachedProfiles.isEmpty) return entity;
+
+    return PlaylistProtoMappers.applyResolvedProfiles(
+      entity,
+      cachedProfiles,
+      currentUsername: _currentUsername,
+    );
+  }
+
+  Future<PlaylistEntity> _enrichProfilesAsync(
+    PlaylistEntity entity, {
+    bool allowNetwork = true,
+  }) async {
+    final resolver = _userProfileResolver;
+    if (resolver == null) return entity;
+
+    final usernames = _collectProfileUsernames(entity);
+    if (usernames.isEmpty) return entity;
+
+    final resolved = await resolver.resolveBatch(
+      usernames,
+      allowNetwork: allowNetwork,
+    );
+    if (resolved.isEmpty) return entity;
+
+    return PlaylistProtoMappers.applyResolvedProfiles(
+      entity,
+      resolved,
+      currentUsername: _currentUsername,
+    );
+  }
+
   @override
   Stream<PlaylistEntity> subscribe(
     String playlistUri, {
@@ -101,7 +173,7 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
     final isLiked = SpotifyUriNavigator.isLikedSongsUri(playlistUri);
     bool hasEmittedData = false;
 
-    // 1. Emit disk cache immediately (enriched from local DataPool cache first)
+    // 1. Emit disk cache immediately (enriched from local DataPool + sync profile cache first)
     if (_cache != null) {
       try {
         final cachedBytes = await _cache.getRawBytes(playlistId);
@@ -112,19 +184,24 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
             currentUsername: _currentUsername,
             sortOrder: sortOrder,
           );
-          final locallyDecorated = _kodiakDecorator != null
+          final cacheDecorated = _kodiakDecorator != null
               ? await _kodiakDecorator.decorateFromCache(cachedEntity)
               : cachedEntity;
+          final locallyDecorated = _enrichProfilesSync(cacheDecorated);
           _memoryCache[playlistId] = locallyDecorated;
           _memoryCache[playlistUri] = locallyDecorated;
           yield locallyDecorated;
           hasEmittedData = true;
 
-          if (_kodiakDecorator != null && locallyDecorated.items.isNotEmpty) {
-            final decorated = await _kodiakDecorator.decorate(locallyDecorated);
-            _memoryCache[playlistId] = decorated;
-            _memoryCache[playlistUri] = decorated;
-            yield decorated;
+          final baseDecorated =
+              _kodiakDecorator != null && cacheDecorated.items.isNotEmpty
+                  ? await _kodiakDecorator.decorate(cachedEntity)
+                  : cacheDecorated;
+          final fullyEnriched = await _enrichProfilesAsync(baseDecorated);
+          if (fullyEnriched != locallyDecorated) {
+            _memoryCache[playlistId] = fullyEnriched;
+            _memoryCache[playlistUri] = fullyEnriched;
+            yield fullyEnriched;
           }
         } else if (isLiked && _libraryCache != null) {
           final colBytes = await _libraryCache.getStructureBytes(
@@ -137,19 +214,24 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
               currentUsername: _currentUsername,
               sortOrder: sortOrder,
             );
-            final locallyDecorated = _kodiakDecorator != null
+            final cacheDecorated = _kodiakDecorator != null
                 ? await _kodiakDecorator.decorateFromCache(cachedEntity)
                 : cachedEntity;
+            final locallyDecorated = _enrichProfilesSync(cacheDecorated);
             _memoryCache[playlistId] = locallyDecorated;
             _memoryCache[playlistUri] = locallyDecorated;
             yield locallyDecorated;
             hasEmittedData = true;
 
-            if (_kodiakDecorator != null && locallyDecorated.items.isNotEmpty) {
-              final decorated = await _kodiakDecorator.decorate(locallyDecorated);
-              _memoryCache[playlistId] = decorated;
-              _memoryCache[playlistUri] = decorated;
-              yield decorated;
+            final baseDecorated =
+                _kodiakDecorator != null && cacheDecorated.items.isNotEmpty
+                    ? await _kodiakDecorator.decorate(cachedEntity)
+                    : cacheDecorated;
+            final fullyEnriched = await _enrichProfilesAsync(baseDecorated);
+            if (fullyEnriched != locallyDecorated) {
+              _memoryCache[playlistId] = fullyEnriched;
+              _memoryCache[playlistUri] = fullyEnriched;
+              yield fullyEnriched;
             }
           }
         }
@@ -183,10 +265,11 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
           final decoratedEntity = _kodiakDecorator != null
               ? await _kodiakDecorator.decorate(rawEntity)
               : rawEntity;
+          final enrichedEntity = await _enrichProfilesAsync(decoratedEntity);
 
-          _memoryCache[playlistId] = decoratedEntity;
-          _memoryCache[playlistUri] = decoratedEntity;
-          yield decoratedEntity;
+          _memoryCache[playlistId] = enrichedEntity;
+          _memoryCache[playlistUri] = enrichedEntity;
+          yield enrichedEntity;
           hasEmittedData = true;
         } else if (!hasEmittedData) {
           if (isLiked && _libraryCache != null) {
@@ -198,20 +281,23 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
                 currentUsername: _currentUsername,
                 sortOrder: sortOrder,
               );
-              final locallyDecorated = _kodiakDecorator != null
+              final cacheDecorated = _kodiakDecorator != null
                   ? await _kodiakDecorator.decorateFromCache(rawEntity)
                   : rawEntity;
+              final locallyDecorated = _enrichProfilesSync(cacheDecorated);
               _memoryCache[playlistId] = locallyDecorated;
               _memoryCache[playlistUri] = locallyDecorated;
               yield locallyDecorated;
               hasEmittedData = true;
 
-              if (_kodiakDecorator != null) {
-                final decoratedEntity =
-                    await _kodiakDecorator.decorate(locallyDecorated);
-                _memoryCache[playlistId] = decoratedEntity;
-                _memoryCache[playlistUri] = decoratedEntity;
-                yield decoratedEntity;
+              final baseDecorated = _kodiakDecorator != null
+                  ? await _kodiakDecorator.decorate(rawEntity)
+                  : cacheDecorated;
+              final enrichedEntity = await _enrichProfilesAsync(baseDecorated);
+              if (enrichedEntity != locallyDecorated) {
+                _memoryCache[playlistId] = enrichedEntity;
+                _memoryCache[playlistUri] = enrichedEntity;
+                yield enrichedEntity;
               }
             }
           }
@@ -236,9 +322,12 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
                 currentUsername: _currentUsername,
                 sortOrder: sortOrder,
               );
-              final locallyDecorated = _kodiakDecorator != null
-                  ? await _kodiakDecorator.decorateFromCache(rawEntity)
-                  : rawEntity;
+              final locallyDecorated = await _enrichProfilesAsync(
+                _kodiakDecorator != null
+                    ? await _kodiakDecorator.decorateFromCache(rawEntity)
+                    : rawEntity,
+                allowNetwork: false,
+              );
 
               _memoryCache[playlistId] = locallyDecorated;
               _memoryCache[playlistUri] = locallyDecorated;
@@ -262,9 +351,11 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
             currentUsername: _currentUsername,
             sortOrder: sortOrder,
           );
-          final locallyDecorated = _kodiakDecorator != null
-              ? await _kodiakDecorator.decorateFromCache(rawEntity)
-              : rawEntity;
+          final locallyDecorated = await _enrichProfilesAsync(
+            _kodiakDecorator != null
+                ? await _kodiakDecorator.decorateFromCache(rawEntity)
+                : rawEntity,
+          );
 
           _memoryCache[playlistId] = locallyDecorated;
           _memoryCache[playlistUri] = locallyDecorated;
@@ -307,10 +398,11 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
           final decoratedEntity = _kodiakDecorator != null
               ? await _kodiakDecorator.decorate(rawEntity)
               : rawEntity;
+          final enrichedEntity = await _enrichProfilesAsync(decoratedEntity);
 
-          _memoryCache[playlistId] = decoratedEntity;
-          _memoryCache[playlistUri] = decoratedEntity;
-          yield decoratedEntity;
+          _memoryCache[playlistId] = enrichedEntity;
+          _memoryCache[playlistUri] = enrichedEntity;
+          yield enrichedEntity;
         }
       }
     } catch (e, stack) {
@@ -349,9 +441,10 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
             rawBytes: remoteBytes,
           );
 
-          final result = _kodiakDecorator != null
+          final decorated = _kodiakDecorator != null
               ? await _kodiakDecorator.decorate(rawEntity)
               : rawEntity;
+          final result = await _enrichProfilesAsync(decorated);
           _memoryCache[playlistId] = result;
           _memoryCache[playlistUri] = result;
           return result;
@@ -376,9 +469,10 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
           sortOrder: sortOrder,
         );
 
-        final result = _kodiakDecorator != null
+        final decorated = _kodiakDecorator != null
             ? await _kodiakDecorator.decorateFromCache(rawEntity)
             : rawEntity;
+        final result = await _enrichProfilesAsync(decorated);
         _memoryCache[playlistId] = result;
         _memoryCache[playlistUri] = result;
         return result;
@@ -395,25 +489,30 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
           sortOrder: sortOrder,
         );
 
-        final result = _kodiakDecorator != null
+        final decorated = _kodiakDecorator != null
             ? await _kodiakDecorator.decorateFromCache(rawEntity)
             : rawEntity;
+        final result = await _enrichProfilesAsync(decorated);
         _memoryCache[playlistId] = result;
         _memoryCache[playlistUri] = result;
         return result;
       }
     }
 
-    final fallback = PlaylistEntity(
-      metadata: PlaylistMetadata(
-        uri: playlistUri,
-        name: isLiked ? 'Liked Songs' : 'Playlist',
-        picture: isLiked
-            ? 'https://misc.scdn.co/liked-songs/liked-songs-300.png'
-            : '',
+    final fallback = await _enrichProfilesAsync(
+      PlaylistEntity(
+        metadata: PlaylistMetadata(
+          uri: playlistUri,
+          name: isLiked ? 'Liked Songs' : 'Playlist',
+          ownerUsername: isLiked ? _currentUsername : '',
+          picture: isLiked
+              ? 'https://misc.scdn.co/liked-songs/liked-songs-300.png'
+              : '',
+        ),
+        items: const [],
+        isLoaded: false,
       ),
-      items: const [],
-      isLoaded: false,
+      allowNetwork: false,
     );
     _memoryCache[playlistId] = fallback;
     _memoryCache[playlistUri] = fallback;

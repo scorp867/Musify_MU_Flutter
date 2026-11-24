@@ -46,6 +46,7 @@ class LibraryMapper {
         type: _typeFromUri(uri),
         name: name,
         imageUrl: imageUrl,
+        ownerUsername: owner.isNotEmpty ? owner : null,
         ownerName: owner.isNotEmpty ? owner : null,
         addedAt: timestamp > 0
             ? DateTime.fromMillisecondsSinceEpoch(timestamp * 1000)

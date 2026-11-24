@@ -37,6 +37,11 @@ import 'package:musify_mu/core/network/spotify/transport/android_transport.dart'
 import 'package:musify_mu/core/network/spotify/transport/web_player_transport.dart';
 import 'package:musify_mu/core/network/status/bloc/network_status_bloc.dart';
 import 'package:musify_mu/core/network/status/network_monitor_service.dart';
+import 'package:musify_mu/core/profile/data/active_user_profile_holder.dart';
+import 'package:musify_mu/core/profile/data/cache/user_profile_cache.dart';
+import 'package:musify_mu/core/profile/data/repositories/user_profile_resolver_impl.dart';
+import 'package:musify_mu/core/profile/data/sources/spotify_user_profile_remote_source.dart';
+import 'package:musify_mu/core/profile/domain/repositories/user_profile_resolver.dart';
 import 'package:musify_mu/core/ubi/data/factory/ubi_event_metadata_factory.dart';
 import 'package:musify_mu/core/ubi/data/lifecycle/page_instance_id_holder.dart';
 import 'package:musify_mu/core/ubi/data/logging/ubi_logger_impl.dart';
@@ -158,6 +163,11 @@ Future<void> setupInjection() async {
   final List<SavedAccount> initialSavedAccounts = initialUser == null
       ? await accountVault.getAllAccounts()
       : const <SavedAccount>[];
+
+  final activeUserProfileHolder = ActiveUserProfileHolder(
+    initialUser: initialUser,
+  );
+  getIt.registerSingleton<ActiveUserProfileHolder>(activeUserProfileHolder);
 
   getIt.registerLazySingleton<OnAudioQuery>(OnAudioQuery.new);
 
@@ -367,6 +377,24 @@ Future<void> setupInjection() async {
   getIt.registerLazySingleton<LibraryCache>(
     () => LibraryCache(cacheManager: getIt<AppCacheManager>()),
   );
+  // --- User Profile Resolution Subsystem (USER_PROFILE_V2 / USER_PROFILE / identity/v3) ---
+  getIt.registerLazySingleton<UserProfileCache>(
+    () => UserProfileCache(cacheManager: getIt<AppCacheManager>()),
+  );
+  getIt.registerLazySingleton<SpotifyUserProfileRemoteSource>(
+    () => SpotifyUserProfileRemoteSource(
+      transport: getIt<WebPlayerTransport>(),
+      ctx: getIt<RuntimeContext>(),
+    ),
+  );
+  getIt.registerLazySingleton<UserProfileResolver>(
+    () => UserProfileResolverImpl(
+      remoteSource: getIt<SpotifyUserProfileRemoteSource>(),
+      cache: getIt<UserProfileCache>(),
+      activeUserProvider: () => getIt<ActiveUserProfileHolder>().current,
+    ),
+  );
+
   getIt.registerFactoryParam<LibraryRepository, String, void>(
     (userId, _) => LibraryRepositoryImpl(
       librarySource: LibraryRemoteSource(
@@ -380,6 +408,7 @@ Future<void> setupInjection() async {
       playlistCache: getIt<PlaylistDetailCache>(),
       metadataService: getIt<ExtendedMetadataService>(),
       userId: userId,
+      userProfileResolver: getIt<UserProfileResolver>(),
     ),
   );
   getIt.registerLazySingleton<SpotifyProfileFetcher>(
@@ -440,6 +469,14 @@ Future<void> setupInjection() async {
           }
         }
       },
+      clearUserProfileCache: () {
+        if (getIt.isRegistered<UserProfileResolver>()) {
+          getIt<UserProfileResolver>().clearMemoryCache();
+        }
+        if (getIt.isRegistered<ActiveUserProfileHolder>()) {
+          getIt<ActiveUserProfileHolder>().clear();
+        }
+      },
     ),
   );
 
@@ -452,6 +489,7 @@ Future<void> setupInjection() async {
       accountVault: getIt<AccountVaultRepository>(),
       teardownService: getIt<SessionTeardownService>(),
       runtimeContext: getIt<RuntimeContext>(),
+      activeUserProfileHolder: getIt<ActiveUserProfileHolder>(),
       networkMonitor: getIt<NetworkMonitorService>(),
       initialUser: initialUser,
       initialOtherAccounts: initialOtherAccounts,
@@ -579,6 +617,7 @@ Future<void> setupInjection() async {
           ? getIt<LibraryCache>()
           : null,
       kodiakDecorator: getIt<PlaylistKodiakDecorator>(),
+      userProfileResolver: getIt<UserProfileResolver>(),
       currentUsernameProvider: () =>
           switch (getIt<AppCacheManager>().currentUserId) {
         final String userId => userId,

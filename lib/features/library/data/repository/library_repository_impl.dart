@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'package:dio/dio.dart';
 
 import 'package:musify_mu/core/media/extended_metadata_service.dart';
+import 'package:musify_mu/core/profile/domain/repositories/user_profile_resolver.dart';
 import 'package:musify_mu/core/utils/concurrency_limiter.dart';
 import 'package:musify_mu/features/library/data/cache/library_cache.dart';
 import 'package:musify_mu/features/library/data/cache/playlist_detail_cache.dart';
@@ -25,6 +26,7 @@ class LibraryRepositoryImpl implements LibraryRepository {
   final LibraryCache _libraryCache;
   final PlaylistDetailCache _playlistCache;
   final ExtendedMetadataService _metadataService;
+  final UserProfileResolver? _userProfileResolver;
   final LibraryDecorator _decorator;
   final String _userId;
 
@@ -37,17 +39,20 @@ class LibraryRepositoryImpl implements LibraryRepository {
     required PlaylistDetailCache playlistCache,
     required ExtendedMetadataService metadataService,
     required String userId,
+    UserProfileResolver? userProfileResolver,
   })  : _librarySource = librarySource,
         _playlistSource = playlistSource,
         _libraryCache = libraryCache,
         _playlistCache = playlistCache,
         _metadataService = metadataService,
+        _userProfileResolver = userProfileResolver,
         _userId = userId,
         _decorator = LibraryDecorator(
           librarySource: librarySource,
           libraryCache: libraryCache,
           playlistCache: playlistCache,
           metadataService: metadataService,
+          userProfileResolver: userProfileResolver,
         );
 
   @override
@@ -133,12 +138,28 @@ class LibraryRepositoryImpl implements LibraryRepository {
     List<LibraryItem> artistItems,
     List<LibraryItem> showItems,
     List<LibraryItem> pinnedUris,
-    List<LibraryItem> likedSongs,
-  ) async {
+    List<LibraryItem> likedSongs, {
+    bool allowNetworkOwnerResolution = true,
+  }) async {
     final pinnedSet = pinnedUris.map((e) => e.uri).toSet();
     final decoratedArtists = await _decorator.decorateArtists(artistItems);
-    final decoratedPlaylists =
-        await _decorator.decoratePlaylists(playlistItems);
+    final decoratedPlaylists = await _decorator.decoratePlaylists(
+      playlistItems,
+      allowNetworkOwnerResolution: allowNetworkOwnerResolution,
+    );
+
+    String likedSongsOwnerName = _userId;
+    if (likedSongs.isNotEmpty) {
+      if (_userProfileResolver case final resolver?) {
+        final resolvedOwner = await resolver.resolve(
+          _userId,
+          allowNetwork: allowNetworkOwnerResolution,
+        );
+        if (resolvedOwner != null) {
+          likedSongsOwnerName = resolvedOwner.effectiveDisplayName;
+        }
+      }
+    }
 
     final allItems = <LibraryItem>[
       if (likedSongs.isNotEmpty)
@@ -146,7 +167,8 @@ class LibraryRepositoryImpl implements LibraryRepository {
           uri: 'spotify:collection:tracks',
           type: 'playlist',
           name: 'Liked Songs',
-          ownerName: _userId,
+          ownerUsername: _userId,
+          ownerName: likedSongsOwnerName,
           addedAt: DateTime.now(),
           isPinned: pinnedSet.contains('spotify:collection:tracks'),
           trackCount: likedSongs.length,
@@ -177,7 +199,12 @@ class LibraryRepositoryImpl implements LibraryRepository {
       final likedSongs = await _parseCachedCollection('collection');
 
       return await _assembleViewData(
-        playlistItems, artistItems, showItems, pinnedUris, likedSongs,
+        playlistItems,
+        artistItems,
+        showItems,
+        pinnedUris,
+        likedSongs,
+        allowNetworkOwnerResolution: false,
       );
     } catch (e, st) {
       dev.log('Cache rebuild error: $e',

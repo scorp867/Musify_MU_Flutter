@@ -407,6 +407,8 @@ class ExtensionKind extends $pb.ProtobufEnum {
       ExtensionKind._(195, _omitEnumNames ? '' : 'ARTIST_WRAPPED_2024_VIDEO');
   static const ExtensionKind PLAYBACK_TRAIT =
       ExtensionKind._(212, _omitEnumNames ? '' : 'PLAYBACK_TRAIT');
+  static const ExtensionKind USER_PROFILE_V2 =
+      ExtensionKind._(215, _omitEnumNames ? '' : 'USER_PROFILE_V2');
 
   static const $core.List<ExtensionKind> values = <ExtensionKind>[
     UNKNOWN_EXTENSION,
@@ -605,10 +607,11 @@ class ExtensionKind extends $pb.ProtobufEnum {
     THREE_OH_THREE_PLAY_TRAIT,
     ARTIST_WRAPPED_2024_VIDEO,
     PLAYBACK_TRAIT,
+    USER_PROFILE_V2,
   ];
 
   static final $core.List<ExtensionKind?> _byValue =
-      $pb.ProtobufEnum.$_initByValueList(values, 212);
+      $pb.ProtobufEnum.$_initByValueList(values, 215);
   static ExtensionKind? valueOf($core.int value) =>
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
