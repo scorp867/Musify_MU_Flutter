@@ -1,5 +1,6 @@
 package um.musify.mu.musify_mu
 
+import android.content.res.Configuration
 import android.database.ContentObserver
 import android.net.Uri
 import android.os.Handler
@@ -12,6 +13,9 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugins.webviewflutter.WebViewFlutterAndroidExternalApi
+import um.musify.mu.musify_mu.betamax.BetamaxOrientationBridge
+import um.musify.mu.musify_mu.betamax.BetamaxPipBridge
+import um.musify.mu.musify_mu.betamax.BetamaxPlatformChannel
 import um.musify.mu.musify_mu.connect.AudioRouteMonitor
 import um.musify.mu.musify_mu.connect.ConnectNsdDiscovery
 import um.musify.mu.musify_mu.connect.DeviceEnvironmentBridge
@@ -26,6 +30,9 @@ class MainActivity : FlutterFragmentActivity() {
     private var audioRouteMonitor: AudioRouteMonitor? = null
     private var systemVolumeBridge: SystemVolumeBridge? = null
     private var connectNsdDiscovery: ConnectNsdDiscovery? = null
+    private var betamaxPlatformChannel: BetamaxPlatformChannel? = null
+    private var betamaxPipBridge: BetamaxPipBridge? = null
+    private var betamaxOrientationBridge: BetamaxOrientationBridge? = null
 
     private var cookieChannel: MethodChannel? = null
     private var screenPrivacyChannel: MethodChannel? = null
@@ -101,6 +108,21 @@ class MainActivity : FlutterFragmentActivity() {
         val nsdBridge = ConnectNsdDiscovery(applicationContext)
         nsdBridge.register(messenger)
         connectNsdDiscovery = nsdBridge
+
+        // Register Betamax Media3 Video, PiP & Orientation Platform Bridges
+        detachBetamaxBridges()
+
+        val videoChannel = BetamaxPlatformChannel(this, flutterEngine.renderer)
+        videoChannel.register(messenger)
+        betamaxPlatformChannel = videoChannel
+
+        val pipBridge = BetamaxPipBridge(this)
+        pipBridge.register(messenger)
+        betamaxPipBridge = pipBridge
+
+        val orientationBridge = BetamaxOrientationBridge(this)
+        orientationBridge.register(messenger)
+        betamaxOrientationBridge = orientationBridge
 
         // Cookie method channel - reads HttpOnly cookies, clears WebView sessions,
         // and configures native WebView cookie/viewport/window settings for Spotify login.
@@ -296,6 +318,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        detachBetamaxBridges()
         detachConnectBridges()
         vaultBridge?.detach()
         vaultBridge = null
@@ -307,6 +330,19 @@ class MainActivity : FlutterFragmentActivity() {
         localArtworkChannel = null
         unregisterObserver()
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        betamaxPipBridge?.onPictureInPictureModeChanged(isInPictureInPictureMode)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        betamaxPipBridge?.onUserLeaveHint()
     }
 
     @Suppress("DEPRECATION")
@@ -417,6 +453,17 @@ class MainActivity : FlutterFragmentActivity() {
         connectNsdDiscovery = null
     }
 
+    private fun detachBetamaxBridges() {
+        betamaxPlatformChannel?.detach()
+        betamaxPlatformChannel = null
+
+        betamaxPipBridge?.detach()
+        betamaxPipBridge = null
+
+        betamaxOrientationBridge?.detach()
+        betamaxOrientationBridge = null
+    }
+
     private fun setWindowSecureFlag(enable: Boolean, result: MethodChannel.Result) {
         runOnUiThread {
             try {
@@ -505,6 +552,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onDestroy() {
+        detachBetamaxBridges()
         detachConnectBridges()
         localArtworkChannel?.setMethodCallHandler(null)
         localArtworkChannel = null
