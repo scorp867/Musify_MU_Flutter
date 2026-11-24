@@ -12,6 +12,12 @@ import 'package:musify_mu/features/shell/presentation/widgets/drawer_menu.dart';
 
 /// Root drawer container forwarding composition-root dependencies (including
 /// Spotify Connect `ConnectMobiusController`, `p199p/yrq.java`) to [MainScreen].
+///
+/// Matches Spotify Android's live side drawer (`z561.java`):
+/// - Drawer width: `90.0%` of screen width (`10%` right reveal).
+/// - Drawer surface: `#FF1F1F1F`.
+/// - Main content push offset: `drawerWidth * slideOffset`.
+/// - Scrim: `#B3000000` (`70.2%` black at full reveal).
 class HiddenDrawerScaffold extends StatefulWidget {
   final ModePersistence modePersistence;
   final HomeFeedBloc Function() createHomeFeedBloc;
@@ -40,6 +46,9 @@ class HiddenDrawerScaffold extends StatefulWidget {
 
 class _HiddenDrawerScaffoldState extends State<HiddenDrawerScaffold>
     with SingleTickerProviderStateMixin {
+  static const double _drawerWidthFraction = 0.90;
+  static const double _scrimMaxAlpha = 0xB3 / 0xFF;
+
   AnimationController? _animationController;
   Animation<double>? _curvedAnimation;
   Widget? _mainScreen;
@@ -98,6 +107,7 @@ class _HiddenDrawerScaffoldState extends State<HiddenDrawerScaffold>
       key: const ValueKey('hidden_drawer_main_screen'),
       child: MainScreen(
         onMenuPressed: _toggleDrawer,
+        onCloseDrawer: _closeDrawer,
         isDrawerOpen: false,
         modePersistence: widget.modePersistence,
         createHomeFeedBloc: widget.createHomeFeedBloc,
@@ -141,17 +151,25 @@ class _HiddenDrawerScaffoldState extends State<HiddenDrawerScaffold>
     }
   }
 
+  void _closeDrawer() {
+    final ctrl = _requireAnimationController;
+    if (ctrl.status == AnimationStatus.forward ||
+        ctrl.status == AnimationStatus.completed ||
+        ctrl.value > 0.0) {
+      ctrl.reverse();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final screenWidth = MediaQuery.sizeOf(context).width;
-    // Push the screen 83% (in the 80% - 85% range requested)
-    final drawerWidth = screenWidth * 0.83;
+    final drawerWidth = screenWidth * _drawerWidthFraction;
 
     final cachedDrawer = RepaintBoundary(
       child: SizedBox(
         width: drawerWidth,
         height: double.infinity,
-        child: const DrawerMenu(),
+        child: DrawerMenu(onCloseDrawer: _closeDrawer),
       ),
     );
 
@@ -170,11 +188,11 @@ class _HiddenDrawerScaffoldState extends State<HiddenDrawerScaffold>
           canPop: !isDrawerOpen,
           onPopInvokedWithResult: (didPop, _) {
             if (!didPop && isDrawerOpen) {
-              _toggleDrawer();
+              _closeDrawer();
             }
           },
           child: Material(
-            color: const Color(0xFF1E293B),
+            color: const Color(0xFF1F1F1F),
             child: Stack(
               children: [
                 // 1. Drawer Menu sliding in from left, pushing the screen
@@ -218,16 +236,16 @@ class _HiddenDrawerScaffoldState extends State<HiddenDrawerScaffold>
                         ),
                       ),
 
-                      // Child 2 is ALWAYS the scrim overlay dims the main screen
+                      // Child 2 is ALWAYS the scrim overlay dimming the main screen
                       Positioned.fill(
                         child: IgnorePointer(
                           ignoring: progress == 0.0,
                           child: GestureDetector(
-                            onTap: _toggleDrawer,
+                            onTap: _closeDrawer,
                             behavior: HitTestBehavior.opaque,
                             child: ColoredBox(
                               color: Colors.black.withValues(
-                                alpha: 0.70 * progress,
+                                alpha: _scrimMaxAlpha * progress,
                               ),
                             ),
                           ),

@@ -45,6 +45,11 @@ abstract interface class DataPool {
     required DataStatement statement,
   });
 
+  /// Flushes all user-scoped in-memory traits, raw payloads, resolved kinds,
+  /// pending batch timers, and disk-load state on logout or account switch
+  /// while keeping the pool active for subsequent sessions.
+  void resetForUserChange();
+
   /// Releases resources and closes stream controllers.
   void dispose();
 }

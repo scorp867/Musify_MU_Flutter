@@ -181,13 +181,15 @@ void main() {
       expect(expandedAncestor, findsWidgets);
 
       // Verify navigation items exist
-      expect(find.text('Profile'), findsOneWidget);
+      expect(find.text('Listening stats'), findsOneWidget);
+      expect(find.text('Recents'), findsOneWidget);
+      expect(find.text('Settings and privacy'), findsOneWidget);
       expect(find.text('Equalizer'), findsOneWidget);
       expect(find.text('Connect Spotify'), findsOneWidget);
     });
 
     testWidgets(
-        'StealthGesturePad occupies the vertical space between Equalizer and bottom item',
+        'StealthGesturePad occupies the vertical space between Debug: NowPlaying and bottom item',
         (WidgetTester tester) async {
       const user = SpotifyUser(id: 'musify_user', displayName: 'Jane Doe');
 
@@ -199,23 +201,23 @@ void main() {
       );
       await tester.pump();
 
-      final equalizerFinder = find.text('Equalizer');
+      final debugFinder = find.text('Debug: NowPlaying');
       final padFinder = find.byType(StealthGesturePad);
-      final logoutFinder = find.text('Log Out');
+      final logoutFinder = find.text('Log out');
 
-      expect(equalizerFinder, findsOneWidget);
+      expect(debugFinder, findsOneWidget);
       expect(padFinder, findsOneWidget);
       expect(logoutFinder, findsOneWidget);
 
-      final equalizerBottom = tester.getBottomLeft(equalizerFinder).dy;
+      final debugBottom = tester.getBottomLeft(debugFinder).dy;
       final padTop = tester.getTopLeft(padFinder).dy;
       final padBottom = tester.getBottomLeft(padFinder).dy;
       final logoutTop = tester.getTopLeft(logoutFinder).dy;
 
-      expect(padTop, greaterThanOrEqualTo(equalizerBottom),
-          reason: 'StealthGesturePad must be below Equalizer');
+      expect(padTop, greaterThanOrEqualTo(debugBottom),
+          reason: 'StealthGesturePad must be below Debug: NowPlaying');
       expect(logoutTop, greaterThanOrEqualTo(padBottom),
-          reason: 'StealthGesturePad must be above Log Out');
+          reason: 'StealthGesturePad must be above Log out');
     });
 
     testWidgets(
@@ -317,8 +319,8 @@ void main() {
       await tester.pump();
 
       expect(find.text('Alice Musician'), findsOneWidget);
-      expect(find.text('@alice_123'), findsOneWidget);
-      expect(find.text('Log Out'), findsOneWidget);
+      expect(find.text('View profile'), findsOneWidget);
+      expect(find.text('Log out'), findsOneWidget);
       expect(find.byType(StealthGesturePad), findsOneWidget);
     });
   });

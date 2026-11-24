@@ -21,6 +21,18 @@ constexpr auto kCdnUrlTtl = std::chrono::minutes(45);
 StorageResolveClient::StorageResolveClient(network::NativeHttpClient& http_client)
     : http_client_(http_client) {}
 
+void StorageResolveClient::clearCache() {
+    size_t evicted = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        evicted = cache_.size();
+        cache_.clear();
+        cache_generation_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    network::NativeTrafficController::instance().cancelByTagPrefix("storage:");
+    SR_LOGI("Cleared StorageResolveClient RAM cache (%zu entries evicted)", evicted);
+}
+
 StorageResolveResult StorageResolveClient::tryGetCached(
     int32_t format_code,
     const std::string& file_id_hex) {
@@ -77,13 +89,20 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
             : network::OfflinePolicy::FailFastOffline;
     const std::string tag = "storage:" + file_id_hex;
 
-    while (!cancel_pred || !cancel_pred()) {
+    const uint64_t start_generation = cache_generation_.load(std::memory_order_acquire);
+    const network::CancelPredicate effective_cancel_pred =
+        [this, start_generation, &cancel_pred]() -> bool {
+            return cache_generation_.load(std::memory_order_acquire) != start_generation ||
+                   (cancel_pred && cancel_pred());
+        };
+
+    while (!effective_cancel_pred()) {
         auto permit = network::NativeTrafficController::instance().acquirePermit(
             priority,
             offline_policy,
             tag,
             nullptr,
-            cancel_pred);
+            effective_cancel_pred);
         if (!permit) {
             return result;
         }
@@ -100,7 +119,7 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
         const char* hosts[2] = {kPrimarySpclient, kFallbackSpclient};
 
         for (const char* host : hosts) {
-            if (cancel_pred && cancel_pred()) {
+            if (effective_cancel_pred()) {
                 permit.complete(network::TransferOutcome::TransportFailure);
                 return result;
             }
@@ -115,7 +134,7 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
                 6000,
                 10000,
                 true,
-                cancel_pred);
+                effective_cancel_pred);
 
             if (resp.transport_ok) {
                 batch_outcome = network::TransferOutcome::Success;
@@ -145,17 +164,25 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
             }
 
             if (parsed.isResolved()) {
+                bool stale_after_reset = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (cache_.size() > 512) {
-                        cache_.clear();
+                    if (cache_generation_.load(std::memory_order_acquire) != start_generation) {
+                        stale_after_reset = true;
+                    } else {
+                        if (cache_.size() > 512) {
+                            cache_.clear();
+                        }
+                        cache_[cache_key] = CachedEntry{
+                            parsed.cdn_urls,
+                            std::chrono::steady_clock::now() + kCdnUrlTtl,
+                        };
                     }
-                    cache_[cache_key] = CachedEntry{
-                        parsed.cdn_urls,
-                        std::chrono::steady_clock::now() + kCdnUrlTtl,
-                    };
                 }
                 permit.complete(network::TransferOutcome::Success);
+                if (stale_after_reset) {
+                    return StorageResolveResult{};
+                }
                 SR_LOGI("Resolved %zu CDN URLs for fileId=%s (format=%d)",
                         parsed.cdn_urls.size(),
                         file_id_hex.c_str(),
@@ -169,16 +196,16 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
         if (intent == network::AcquisitionIntent::BackgroundPrefetch || saw_unrecoverable_http) {
             break;
         }
-        if (cancel_pred && cancel_pred()) {
+        if (effective_cancel_pred()) {
             break;
         }
 
-        if (!network::NativeTrafficController::instance().waitForOnline(nullptr, cancel_pred)) {
+        if (!network::NativeTrafficController::instance().waitForOnline(nullptr, effective_cancel_pred)) {
             break;
         }
 
         for (int slice = 0; slice < 6; ++slice) {
-            if (cancel_pred && cancel_pred()) {
+            if (effective_cancel_pred()) {
                 return result;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(40));

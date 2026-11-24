@@ -64,6 +64,55 @@ enum _BridgeLifecycle {
   disposed,
 }
 
+@immutable
+final class _NativeSessionSnapshot {
+  final AuthClientProfileConfig profileConfig;
+  final String accessToken;
+  final String clientToken;
+  final String spDc;
+  final String country;
+  final String catalogue;
+  final String acceptLanguage;
+  final String cacheDir;
+
+  const _NativeSessionSnapshot({
+    required this.profileConfig,
+    required this.accessToken,
+    required this.clientToken,
+    required this.spDc,
+    required this.country,
+    required this.catalogue,
+    required this.acceptLanguage,
+    required this.cacheDir,
+  });
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is _NativeSessionSnapshot &&
+        other.profileConfig == profileConfig &&
+        other.accessToken == accessToken &&
+        other.clientToken == clientToken &&
+        other.spDc == spDc &&
+        other.country == country &&
+        other.catalogue == catalogue &&
+        other.acceptLanguage == acceptLanguage &&
+        other.cacheDir == cacheDir;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        profileConfig,
+        accessToken,
+        clientToken,
+        spDc,
+        country,
+        catalogue,
+        acceptLanguage,
+        cacheDir,
+      );
+}
+
 /// Bridges Dart authentication, active client header profile, market context,
 /// cache directory, and Kodiak binary metadata extensions (`10`, `12`, `212`)
 /// into `libmusify_audio.so`.
@@ -100,6 +149,8 @@ class NativePlaybackSessionBridge {
   Future<void>? _inFlightAccessTokenRefresh;
   Future<void>? _inFlightClientTokenRefresh;
   Future<void>? _kodiakDiskWarmFuture;
+  _NativeSessionSnapshot? _lastPushedSnapshot;
+  bool _credentialSyncScheduled = false;
 
   final StreamController<NativeAuthRefreshFailure> _refreshFailureController =
       StreamController<NativeAuthRefreshFailure>.broadcast();
@@ -225,19 +276,25 @@ class NativePlaybackSessionBridge {
 
   void _handleCredentialsChanged() {
     if (_lifecycle != _BridgeLifecycle.active) return;
-    unawaited(
-      syncSessionToNative().then(
-        (_) {},
-        onError: (Object error, StackTrace stackTrace) {
-          dev.log(
-            'NativePlaybackSessionBridge: credential-change sync failed: $error',
-            name: 'NativePlaybackSessionBridge',
-            error: error,
-            stackTrace: stackTrace,
-          );
-        },
-      ),
-    );
+    if (_credentialSyncScheduled) return;
+    _credentialSyncScheduled = true;
+    scheduleMicrotask(() {
+      _credentialSyncScheduled = false;
+      if (_lifecycle != _BridgeLifecycle.active) return;
+      unawaited(
+        syncSessionToNative().then(
+          (_) {},
+          onError: (Object error, StackTrace stackTrace) {
+            dev.log(
+              'NativePlaybackSessionBridge: credential-change sync failed: $error',
+              name: 'NativePlaybackSessionBridge',
+              error: error,
+              stackTrace: stackTrace,
+            );
+          },
+        ),
+      );
+    });
   }
 
   /// Alias for [syncSessionToNative] for Wave 3 login/session lifecycle wiring.
@@ -250,17 +307,28 @@ class NativePlaybackSessionBridge {
     if (_lifecycle != _BridgeLifecycle.active) {
       return Future<void>.value();
     }
-    return _enqueueSync(_executeSyncSessionToNative);
+    return _enqueueSync(() => _executeSyncSessionToNative(force: false));
   }
 
   /// Deterministically clears credentials in native `AuthSessionStore` and
   /// resets the native client profile to [AuthClientProfileConfig.webPlayerDefault]
-  /// (used during logout teardown).
+  /// with neutral/empty market context (used during logout and account switch).
   Future<void> clearNativeAuthSession() {
     if (_lifecycle != _BridgeLifecycle.active) {
       return Future<void>.value();
     }
     return _enqueueSync(_executeClearNativeAuthSession);
+  }
+
+  /// Thread-safely clears all user-scoped native C++ caches (`TrackInfoProvider`,
+  /// `StorageResolveClient`, `WidevineLicenseClient` DRM sessions,
+  /// `HeadFileManager`, and `DiskCache`) and resets Kodiak warm-up state in
+  /// strict FIFO order relative to native session updates.
+  Future<void> resetUserCaches() {
+    if (_lifecycle != _BridgeLifecycle.active) {
+      return Future<void>.value();
+    }
+    return _enqueueSync(_executeResetUserCaches);
   }
 
   Future<void> _enqueueSync(Future<void> Function() task) {
@@ -297,16 +365,11 @@ class NativePlaybackSessionBridge {
     return resultCompleter.future;
   }
 
-  Future<void> _executeSyncSessionToNative() async {
+  Future<void> _executeSyncSessionToNative({required bool force}) async {
     if (_lifecycle != _BridgeLifecycle.active) return;
     final ffi = _ffi;
     if (ffi == null) return;
 
-    await _ensureKodiakDiskWarmed();
-    if (_lifecycle != _BridgeLifecycle.active) return;
-
-    final profileConfig =
-        await _authSessionProvider.getActiveClientProfileConfig();
     final rawAccessToken = await _tokenStore.getAccessToken();
     final rawClientToken = await _tokenStore.getClientToken();
     final rawSpDc = await _tokenStore.getSpDc();
@@ -326,6 +389,39 @@ class NativePlaybackSessionBridge {
       null => '',
     };
 
+    final hasCredentials =
+        accessToken.isNotEmpty || clientToken.isNotEmpty || spDc.isNotEmpty;
+
+    final AuthClientProfileConfig profileConfig;
+    final String country;
+    final String catalogue;
+    if (hasCredentials) {
+      await _ensureKodiakDiskWarmed();
+      if (_lifecycle != _BridgeLifecycle.active) return;
+      profileConfig = await _authSessionProvider.getActiveClientProfileConfig();
+      if (_lifecycle != _BridgeLifecycle.active) return;
+      country = _runtimeContext.country;
+      catalogue = _runtimeContext.catalogue;
+    } else {
+      profileConfig = AuthClientProfileConfig.webPlayerDefault;
+      country = '';
+      catalogue = '';
+    }
+
+    final snapshot = _NativeSessionSnapshot(
+      profileConfig: profileConfig,
+      accessToken: accessToken,
+      clientToken: clientToken,
+      spDc: spDc,
+      country: country,
+      catalogue: catalogue,
+      acceptLanguage: _runtimeContext.acceptLanguage,
+      cacheDir: _resolvedCacheDir,
+    );
+    if (!force && _lastPushedSnapshot == snapshot) {
+      return;
+    }
+
     // Push client profile strictly BEFORE auth session so any native listener
     // woken by `musify_set_auth_session` observes the coherent client profile.
     _pushClientProfileToNative(ffi, profileConfig);
@@ -334,7 +430,10 @@ class NativePlaybackSessionBridge {
       accessToken: accessToken,
       clientToken: clientToken,
       spDc: spDc,
+      country: country,
+      catalogue: catalogue,
     );
+    _lastPushedSnapshot = snapshot;
   }
 
   Future<void> _executeClearNativeAuthSession() async {
@@ -342,13 +441,36 @@ class NativePlaybackSessionBridge {
     final ffi = _ffi;
     if (ffi == null) return;
 
+    _kodiakDiskWarmFuture = null;
+    final clearedSnapshot = _NativeSessionSnapshot(
+      profileConfig: AuthClientProfileConfig.webPlayerDefault,
+      accessToken: '',
+      clientToken: '',
+      spDc: '',
+      country: '',
+      catalogue: '',
+      acceptLanguage: _runtimeContext.acceptLanguage,
+      cacheDir: _resolvedCacheDir,
+    );
+
     _pushClientProfileToNative(ffi, AuthClientProfileConfig.webPlayerDefault);
     _pushAuthSessionToNative(
       ffi: ffi,
       accessToken: '',
       clientToken: '',
       spDc: '',
+      country: '',
+      catalogue: '',
     );
+    _lastPushedSnapshot = clearedSnapshot;
+  }
+
+  Future<void> _executeResetUserCaches() async {
+    if (_lifecycle != _BridgeLifecycle.active) return;
+    final ffi = _ffi;
+    if (ffi == null) return;
+    _kodiakDiskWarmFuture = null;
+    ffi.resetUserCaches();
   }
 
   void _pushClientProfileToNative(
@@ -386,6 +508,8 @@ class NativePlaybackSessionBridge {
     required String accessToken,
     required String clientToken,
     required String spDc,
+    required String country,
+    required String catalogue,
   }) {
     Pointer<Utf8> accessPtr = nullptr;
     Pointer<Utf8> clientPtr = nullptr;
@@ -399,8 +523,8 @@ class NativePlaybackSessionBridge {
       accessPtr = accessToken.toNativeUtf8();
       clientPtr = clientToken.toNativeUtf8();
       spDcPtr = spDc.toNativeUtf8();
-      countryPtr = _runtimeContext.country.toNativeUtf8();
-      cataloguePtr = _runtimeContext.catalogue.toNativeUtf8();
+      countryPtr = country.toNativeUtf8();
+      cataloguePtr = catalogue.toNativeUtf8();
       langPtr = _runtimeContext.acceptLanguage.toNativeUtf8();
       cachePtr = _resolvedCacheDir.toNativeUtf8();
 
@@ -522,7 +646,7 @@ class NativePlaybackSessionBridge {
         return;
       }
 
-      await syncSessionToNative();
+      await _enqueueSync(() => _executeSyncSessionToNative(force: true));
     } catch (error, stackTrace) {
       _recordRefreshFailure(
         reason: reason,
@@ -555,7 +679,7 @@ class NativePlaybackSessionBridge {
       await _authSessionProvider.getClientToken();
       if (_lifecycle != _BridgeLifecycle.active) return;
 
-      await syncSessionToNative();
+      await _enqueueSync(() => _executeSyncSessionToNative(force: true));
     } catch (error, stackTrace) {
       _recordRefreshFailure(
         reason: reason,
@@ -625,6 +749,8 @@ class NativePlaybackSessionBridge {
     final wasActive = _lifecycle == _BridgeLifecycle.active;
     _lifecycle = _BridgeLifecycle.disposed;
     _kodiakDiskWarmFuture = null;
+    _lastPushedSnapshot = null;
+    _credentialSyncScheduled = false;
 
     if (wasActive) {
       _tokenStore.removeChangeListener(_handleCredentialsChanged);

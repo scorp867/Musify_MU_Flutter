@@ -66,6 +66,7 @@ struct InFlightHeadState {
     std::condition_variable cv;
     HeadDownloadPhase phase{HeadDownloadPhase::Connecting};
     int64_t written_bytes{0};
+    std::atomic<bool> canceled{false};
 };
 
 std::mutex& registryMutex() {
@@ -83,10 +84,18 @@ std::unordered_map<std::string, std::shared_ptr<InFlightHeadState>>& activeDownl
     return map;
 }
 
-void unregisterDownload(const std::string& file_id_hex, const std::string& target_path) {
+void unregisterDownload(const std::string& file_id_hex,
+                        const std::string& target_path,
+                        const std::shared_ptr<InFlightHeadState>& state) {
     std::lock_guard<std::mutex> reg_lk(registryMutex());
-    activeDownloadsById().erase(file_id_hex);
-    activeDownloadsByPath().erase(target_path);
+    auto id_it = activeDownloadsById().find(file_id_hex);
+    if (id_it != activeDownloadsById().end() && id_it->second == state) {
+        activeDownloadsById().erase(id_it);
+    }
+    auto path_it = activeDownloadsByPath().find(target_path);
+    if (path_it != activeDownloadsByPath().end() && path_it->second == state) {
+        activeDownloadsByPath().erase(path_it);
+    }
 }
 
 void runHeadDownloadWorker(network::NativeHttpClient* http_client,
@@ -97,6 +106,16 @@ void runHeadDownloadWorker(network::NativeHttpClient* http_client,
     const std::string part_path = target_path + ".part";
     int fd = -1;
 
+    if (state->canceled.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> lk(state->mutex);
+            state->phase = HeadDownloadPhase::Failed;
+            state->cv.notify_all();
+        }
+        unregisterDownload(file_id_hex, target_path, state);
+        return;
+    }
+
     struct stat existing_st{};
     if (::stat(target_path.c_str(), &existing_st) == 0 && existing_st.st_size >= kMinHeadFileSize) {
         {
@@ -105,7 +124,7 @@ void runHeadDownloadWorker(network::NativeHttpClient* http_client,
             state->phase = HeadDownloadPhase::Completed;
             state->cv.notify_all();
         }
-        unregisterDownload(file_id_hex, target_path);
+        unregisterDownload(file_id_hex, target_path, state);
         return;
     }
 
@@ -115,14 +134,15 @@ void runHeadDownloadWorker(network::NativeHttpClient* http_client,
             ? network::RequestPriority::P3_BackgroundBatch
             : network::RequestPriority::P0_PlaybackCritical,
         network::OfflinePolicy::FailFastOffline,
-        "head:" + file_id_hex);
-    if (!permit) {
+        "head:" + file_id_hex,
+        &state->canceled);
+    if (!permit || state->canceled.load(std::memory_order_acquire)) {
         {
             std::lock_guard<std::mutex> lk(state->mutex);
             state->phase = HeadDownloadPhase::Failed;
             state->cv.notify_all();
         }
-        unregisterDownload(file_id_hex, target_path);
+        unregisterDownload(file_id_hex, target_path, state);
         return;
     }
 
@@ -136,7 +156,7 @@ void runHeadDownloadWorker(network::NativeHttpClient* http_client,
             state->phase = HeadDownloadPhase::Failed;
             state->cv.notify_all();
         }
-        unregisterDownload(file_id_hex, target_path);
+        unregisterDownload(file_id_hex, target_path, state);
         return;
     }
 
@@ -147,6 +167,9 @@ void runHeadDownloadWorker(network::NativeHttpClient* http_client,
     const auto res = http_client->downloadToStream(
         url,
         [&](const uint8_t* data, size_t len, int64_t /*expected_total*/) -> bool {
+            if (state->canceled.load(std::memory_order_acquire)) {
+                return false;
+            }
             size_t offset = 0;
             while (offset < len) {
                 const ssize_t n = ::write(fd, data + offset, len - offset);
@@ -169,7 +192,7 @@ void runHeadDownloadWorker(network::NativeHttpClient* http_client,
             return true;
         },
         {},
-        nullptr,
+        &state->canceled,
         5000,
         10000);
 
@@ -179,8 +202,9 @@ void runHeadDownloadWorker(network::NativeHttpClient* http_client,
     struct stat part_st{};
     const bool part_ok = (::stat(part_path.c_str(), &part_st) == 0);
     const int64_t final_len = part_ok ? static_cast<int64_t>(part_st.st_size) : 0;
+    const bool was_canceled = state->canceled.load(std::memory_order_acquire);
     const bool expected_match =
-        res.ok && part_ok &&
+        !was_canceled && res.ok && part_ok &&
         (res.content_length > 0 ? (final_len == res.content_length) : (final_len >= kMinHeadFileSize));
 
     HeadDownloadPhase final_phase = HeadDownloadPhase::Failed;
@@ -198,12 +222,16 @@ void runHeadDownloadWorker(network::NativeHttpClient* http_client,
             ::unlink(part_path.c_str());
         }
     } else {
-        permit.complete(network::TransferOutcome::TransportFailure);
-        HF_LOGE("Head stream invalid/failed for %s (http=%d, len=%lld, expected=%lld)",
-                file_id_hex.c_str(),
-                res.status_code,
-                static_cast<long long>(final_len),
-                static_cast<long long>(res.content_length));
+        if (was_canceled) {
+            permit.release();
+        } else {
+            permit.complete(network::TransferOutcome::TransportFailure);
+            HF_LOGE("Head stream invalid/failed for %s (http=%d, len=%lld, expected=%lld)",
+                    file_id_hex.c_str(),
+                    res.status_code,
+                    static_cast<long long>(final_len),
+                    static_cast<long long>(res.content_length));
+        }
         ::unlink(part_path.c_str());
     }
 
@@ -214,7 +242,7 @@ void runHeadDownloadWorker(network::NativeHttpClient* http_client,
         state->cv.notify_all();
     }
 
-    unregisterDownload(file_id_hex, target_path);
+    unregisterDownload(file_id_hex, target_path, state);
 }
 
 } // namespace
@@ -337,6 +365,33 @@ void HeadFileManager::wakeAllWaiters() {
         std::lock_guard<std::mutex> lk(st->mutex);
         st->cv.notify_all();
     }
+}
+
+void HeadFileManager::resetSessionState() {
+    std::vector<std::shared_ptr<InFlightHeadState>> snapshot;
+    {
+        std::lock_guard<std::mutex> reg_lk(registryMutex());
+        snapshot.reserve(activeDownloadsById().size());
+        for (const auto& [id, st] : activeDownloadsById()) {
+            (void)id;
+            if (st) {
+                st->canceled.store(true, std::memory_order_release);
+                snapshot.push_back(st);
+            }
+        }
+        activeDownloadsById().clear();
+        activeDownloadsByPath().clear();
+    }
+    network::NativeTrafficController::instance().cancelByTagPrefix("head:");
+    for (const auto& st : snapshot) {
+        std::lock_guard<std::mutex> lk(st->mutex);
+        if (st->phase != HeadDownloadPhase::Completed) {
+            st->phase = HeadDownloadPhase::Failed;
+        }
+        st->cv.notify_all();
+    }
+    HF_LOGI("Reset HeadFileManager session state (%zu active head downloads canceled)",
+            snapshot.size());
 }
 
 void HeadFileManager::syncCacheDir() {

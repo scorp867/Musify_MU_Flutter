@@ -40,6 +40,9 @@ enum DeviceProfile {
 /// (country, catalogue tier). All repositories, transports, and metadata
 /// fetchers read from this single source instead of hardcoding values.
 class RuntimeContext {
+  static const String defaultCountry = 'US';
+  static const String defaultCatalogue = 'free';
+
   String country;
   String catalogue;
   String timezone;
@@ -49,8 +52,8 @@ class RuntimeContext {
   final Set<void Function()> _changeListeners = <void Function()>{};
 
   RuntimeContext({
-    this.country = 'US',
-    this.catalogue = 'free',
+    this.country = defaultCountry,
+    this.catalogue = defaultCatalogue,
     this.timezone = 'UTC',
     this.timezoneInfo,
     this.acceptLanguage = 'en-US',
@@ -109,6 +112,17 @@ class RuntimeContext {
       catalogue = product;
       changed = true;
     }
+    if (changed) {
+      _notifyChanged();
+    }
+  }
+
+  /// Resets user-specific market and catalogue tier back to neutral defaults
+  /// on logout or account switch while preserving system timezone and locale.
+  void resetProfile() {
+    final changed = country != defaultCountry || catalogue != defaultCatalogue;
+    country = defaultCountry;
+    catalogue = defaultCatalogue;
     if (changed) {
       _notifyChanged();
     }

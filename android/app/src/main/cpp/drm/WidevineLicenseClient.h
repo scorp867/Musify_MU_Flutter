@@ -6,6 +6,7 @@
 
 #include <media/NdkMediaDrm.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <list>
@@ -63,6 +64,11 @@ public:
     /// Closes all cached `AMediaDrm` sessions.
     void closeAllSessions();
 
+    /// Evicts all cached `AMediaDrm` sessions, clears cached license endpoint URL,
+    /// and cancels pending DRM setup permits on logout or user switch without
+    /// destroying the underlying `AMediaDrm` handle.
+    void clearUserState();
+
     /// Executes a binary Widevine license challenge POST using the native C++ HTTP/2 client.
     [[nodiscard]] network::HttpResponse executeLicensePost(
         const std::string& license_url,
@@ -95,10 +101,12 @@ private:
     std::mutex mutex_;
     std::string cached_url_;
     std::chrono::steady_clock::time_point expires_at_{};
+    std::atomic<uint64_t> url_generation_{0};
 
     std::mutex drm_mutex_;
     AMediaDrm* media_drm_{nullptr};
     std::list<CachedSessionEntry> session_lru_;
+    std::atomic<uint64_t> drm_generation_{0};
 };
 
 } // namespace spotify::drm

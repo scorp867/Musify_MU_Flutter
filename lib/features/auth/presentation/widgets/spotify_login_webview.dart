@@ -1,23 +1,45 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:developer' as dev;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'dart:developer';
+import 'package:musify_mu/core/network/spotify/auth/platform_cookie_service.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 /// Inline WebView that loads Spotify's login page.
 ///
-/// Captures the `sp_dc` cookie and Bearer token after successful login.
-/// Embedded as a widget — NOT a full-screen route.
+/// Deterministically clears Android `CookieManager` + `WebStorage` + WebView
+/// cache/localStorage BEFORE loading `accounts.spotify.com` so Add Account and
+/// post-Logout logins never auto-relog a previous account.
+///
+/// Captures the `sp_dc` cookie and Bearer token (from both `fetch` headers and
+/// `/api/token` JSON payloads) after successful login.
 class SpotifyLoginWebView extends StatefulWidget {
-  /// Called when both sp_dc cookie and Bearer token have been captured.
-  final void Function(String spDcCookie, String bearerToken) onLoginSuccess;
+  /// Called when both `sp_dc` cookie and Bearer token have been captured.
+  final void Function(
+    String spDcCookie,
+    String bearerToken, {
+    String? clientId,
+    int? accessTokenExpiryMs,
+  }) onLoginSuccess;
 
-  /// Called when the user cancels or an error occurs.
+  /// Called when the user closes or presses back to cancel login.
   final VoidCallback onCancel;
+
+  /// Header title shown in the inline WebView bar.
+  final String title;
+
+  /// Injectable cookie service for clearing/reading native Android WebView
+  /// cookies. Defaults to [PlatformCookieService].
+  final PlatformCookieService? cookieService;
 
   const SpotifyLoginWebView({
     super.key,
     required this.onLoginSuccess,
     required this.onCancel,
+    this.title = 'Connect to Spotify',
+    this.cookieService,
   });
 
   @override
@@ -25,17 +47,11 @@ class SpotifyLoginWebView extends StatefulWidget {
 }
 
 class _SpotifyLoginWebViewState extends State<SpotifyLoginWebView> {
-  late final WebViewController _controller;
-  bool _isLoading = true;
-  String? _capturedSpDc;
-  String? _capturedToken;
-  bool _loginCompleted = false;
-
-  static const _loginUrl =
+  static const String _loginUrl =
       'https://accounts.spotify.com/en/login?continue=https://open.spotify.com/';
 
   /// JS fetch interceptor — captures the first Bearer token from network calls.
-  static const _fetchInterceptorJs = '''
+  static const String _fetchInterceptorJs = '''
     (function() {
       if (window._muIntercept) return;
       window._muIntercept = true;
@@ -78,11 +94,39 @@ class _SpotifyLoginWebViewState extends State<SpotifyLoginWebView> {
     })();
   ''';
 
+  WebViewController? _controller;
+  PlatformCookieService? _cookieService;
+  bool _isLoading = true;
+  String? _capturedSpDc;
+  String? _capturedToken;
+  String? _capturedClientId;
+  int? _capturedExpiryMs;
+  bool _loginCompleted = false;
+
+  PlatformCookieService get _requireCookieService {
+    if (_cookieService case final service?) {
+      return service;
+    }
+    throw StateError('SpotifyLoginWebView PlatformCookieService not initialized');
+  }
+
+  WebViewController get _requireController {
+    if (_controller case final controller?) {
+      return controller;
+    }
+    throw StateError('SpotifyLoginWebView WebViewController not initialized');
+  }
+
   @override
   void initState() {
     super.initState();
 
-    _controller = WebViewController()
+    _cookieService = switch (widget.cookieService) {
+      final provided? => provided,
+      null => PlatformCookieService(),
+    };
+
+    final controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setUserAgent(
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -96,56 +140,157 @@ class _SpotifyLoginWebViewState extends State<SpotifyLoginWebView> {
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageStarted: (_) {
-            if (mounted) setState(() => _isLoading = true);
-            _controller.runJavaScript(_fetchInterceptorJs);
+            if (mounted) {
+              setState(() => _isLoading = true);
+            }
+            unawaited(_runJsSafely(_fetchInterceptorJs));
           },
           onPageFinished: (url) {
-            if (mounted) setState(() => _isLoading = false);
-            _controller.runJavaScript(_fetchInterceptorJs);
-            _checkForLoginRedirect(url);
+            if (mounted) {
+              setState(() => _isLoading = false);
+            }
+            unawaited(_runJsSafely(_fetchInterceptorJs));
+            unawaited(_checkForLoginRedirect(url));
           },
         ),
-      )
-      ..loadRequest(Uri.parse(_loginUrl));
-  }
-  
-  @override
-  void dispose() {
-    super.dispose();
+      );
+
+    _controller = controller;
+    unawaited(_prepareAndLoadLoginPage(controller));
   }
 
-  void _onJsBridgeMessage(JavaScriptMessage message) {
-    if (_loginCompleted) return;
+  Future<void> _prepareAndLoadLoginPage(WebViewController controller) async {
     try {
-      final body = message.message;
-      if (body.contains('"token"')) {
-        final start = body.indexOf('"value":"') + 9;
-        final end = body.indexOf('"', start);
-        if (start > 8 && end > start) {
-          _capturedToken = body.substring(start, end);
-          _tryComplete();
-        }
-      }
-    } catch (e) {
-      log('WebView error: $e');
+      await _requireCookieService.clearWebSession();
+    } on PlatformException catch (error, stackTrace) {
+      dev.log(
+        'SpotifyLoginWebView: native clearWebSession failed: $error',
+        name: 'AuthWebView',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+
+    try {
+      await WebViewCookieManager().clearCookies();
+    } on Object catch (error, stackTrace) {
+      dev.log(
+        'SpotifyLoginWebView: WebViewCookieManager.clearCookies failed: $error',
+        name: 'AuthWebView',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+
+    try {
+      await controller.clearCache();
+      await controller.clearLocalStorage();
+    } on Object catch (error, stackTrace) {
+      dev.log(
+        'SpotifyLoginWebView: WebView cache/storage clear failed: $error',
+        name: 'AuthWebView',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+
+    if (!mounted) {
+      return;
+    }
+
+    await controller.loadRequest(Uri.parse(_loginUrl));
+  }
+
+  Future<void> _runJsSafely(String script) async {
+    if (!mounted) {
+      return;
+    }
+    try {
+      await _requireController.runJavaScript(script);
+    } on Object catch (error, stackTrace) {
+      dev.log(
+        'SpotifyLoginWebView: runJavaScript failed: $error',
+        name: 'AuthWebView',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
   }
 
-  /// Detects when Spotify redirects to open.spotify.com after login.
-  /// Then extracts the sp_dc cookie from the native cookie store.
+  void _onJsBridgeMessage(JavaScriptMessage message) {
+    if (_loginCompleted) {
+      return;
+    }
+
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(message.message);
+    } on FormatException catch (error, stackTrace) {
+      dev.log(
+        'SpotifyLoginWebView: invalid JS bridge JSON: $error',
+        name: 'AuthWebView',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return;
+    }
+
+    if (decoded is! Map<String, Object?>) {
+      return;
+    }
+
+    final type = decoded['type'];
+    if (type == 'token') {
+      final rawValue = decoded['value'];
+      if (rawValue is String && rawValue.isNotEmpty) {
+        _capturedToken = rawValue;
+        _tryComplete();
+      }
+      return;
+    }
+
+    if (type == 'session') {
+      final isAnonymous = decoded['isAnonymous'];
+      if (isAnonymous == true) {
+        return;
+      }
+
+      final rawToken = decoded['token'];
+      if (rawToken is String && rawToken.isNotEmpty) {
+        _capturedToken = rawToken;
+      }
+
+      final rawClientId = decoded['clientId'];
+      if (rawClientId is String && rawClientId.isNotEmpty) {
+        _capturedClientId = rawClientId;
+      }
+
+      final rawExpiry = decoded['accessTokenExpirationTimestampMs'];
+      if (rawExpiry is int && rawExpiry > 0) {
+        _capturedExpiryMs = rawExpiry;
+      }
+
+      _tryComplete();
+    }
+  }
+
+  /// Detects when Spotify redirects to `open.spotify.com` after login, extracts
+  /// the HttpOnly `sp_dc` cookie from Android's `CookieManager`, and queries
+  /// `/api/token` for an authenticated Bearer token.
   Future<void> _checkForLoginRedirect(String url) async {
-    if (_loginCompleted) return;
-    if (!url.startsWith('https://open.spotify.com')) return;
+    if (_loginCompleted) {
+      return;
+    }
+    if (!url.startsWith('https://open.spotify.com')) {
+      return;
+    }
 
-    // The WebView has navigated to open.spotify.com — login succeeded.
-    // sp_dc is HttpOnly so JS can't read it.
-    // Use the native WebViewCookieManager to read it from the platform cookie store.
     await _extractSpDcCookie();
-    
-    if (!mounted) return;
+    if (!mounted || _loginCompleted) {
+      return;
+    }
 
-    // Also call /api/token via XHR to get a fresh bearer token.
-    _controller.runJavaScript('''
+    await _runJsSafely('''
       (function() {
         var xhr = new XMLHttpRequest();
         xhr.open('GET', 'https://open.spotify.com/api/token?reason=init&productType=web-player', true);
@@ -157,7 +302,12 @@ class _SpotifyLoginWebViewState extends State<SpotifyLoginWebView> {
               MuBridge.postMessage(JSON.stringify({
                 type: 'session',
                 token: data.accessToken || '',
-                isAnonymous: data.isAnonymous || true,
+                clientId: data.clientId || '',
+                accessTokenExpirationTimestampMs:
+                    typeof data.accessTokenExpirationTimestampMs === 'number'
+                        ? data.accessTokenExpirationTimestampMs
+                        : null,
+                isAnonymous: Boolean(data.isAnonymous),
               }));
             } catch(e) {}
           }
@@ -167,141 +317,137 @@ class _SpotifyLoginWebViewState extends State<SpotifyLoginWebView> {
     ''');
   }
 
-  /// Reads the sp_dc cookie from the platform's native cookie store.
-  /// On Android, CookieManager.getInstance().getCookie() returns ALL cookies
-  /// including HttpOnly ones (unlike document.cookie in JS).
   Future<void> _extractSpDcCookie() async {
     try {
-      // On Android, we can use the platform's native CookieManager.
-      // webview_flutter_android exposes this through the platform interface.
-      // However, the simplest cross-platform approach is to use a JS trick:
-      // make a fetch to /api/token and read the response which proves the
-      // cookie is set. But we need the actual cookie VALUE for later refresh.
-      //
-      // Use Android's CookieManager via a method channel.
-      final cookieStr = await _getNativeCookies('https://open.spotify.com');
-      if (!mounted) return;
-      if (cookieStr != null) {
-        for (final part in cookieStr.split(';')) {
-          final trimmed = part.trim();
-          if (trimmed.startsWith('sp_dc=')) {
-            final value = trimmed.substring(6);
-            if (value.isNotEmpty && value.length > 10) {
-              _capturedSpDc = 'sp_dc=$value';
-              _tryComplete();
-              return;
-            }
-          }
-        }
+      final cookieStr = await _requireCookieService
+          .getCookies('https://open.spotify.com');
+      if (!mounted) {
+        return;
+      }
+      if (cookieStr != null && _parseAndStoreSpDc(cookieStr)) {
+        return;
       }
 
-      // Fallback: try document.cookie (works if sp_dc is not HttpOnly
-      // in some WebView configurations).
-      final allCookiesJs = await _controller
-          .runJavaScriptReturningResult('document.cookie') as String;
-      if (!mounted) return;
-      final allCookies = allCookiesJs.replaceAll('"', '');
-      for (final part in allCookies.split(';')) {
-        final trimmed = part.trim();
-        if (trimmed.startsWith('sp_dc=')) {
-          final value = trimmed.substring(6);
-          if (value.isNotEmpty && value.length > 10) {
-            _capturedSpDc = 'sp_dc=$value';
-            _tryComplete();
-            return;
-          }
-        }
+      final rawCookies = await _requireController
+          .runJavaScriptReturningResult('document.cookie');
+      if (!mounted) {
+        return;
       }
-    } catch (e) {
-      log('WebView error: $e');
+      if (rawCookies is String) {
+        _parseAndStoreSpDc(rawCookies.replaceAll('"', ''));
+      }
+    } on Object catch (error, stackTrace) {
+      dev.log(
+        'SpotifyLoginWebView: failed extracting sp_dc cookie: $error',
+        name: 'AuthWebView',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
   }
 
-  /// Uses Android's native CookieManager to get all cookies for a URL.
-  /// This includes HttpOnly cookies that JS can't access.
-  Future<String?> _getNativeCookies(String url) async {
-    try {
-      // webview_flutter_android's underlying Android CookieManager
-      // is accessible through the platform controller.
-      // On Android, we use a JS XMLHttpRequest to read the cookies
-      // from a same-origin request's getAllResponseHeaders().
-      //
-      // Better approach: use the platform-specific Android CookieManager.
-      const channel = MethodChannel('com.musify.mu/cookies');
-      final result = await channel.invokeMethod<String>('getCookies', url);
-      return result;
-    } catch (e) {
-      // Method channel not registered — try alternative.
-      log('WebView error: $e');
-      return null;
+  bool _parseAndStoreSpDc(String cookieHeader) {
+    for (final part in cookieHeader.split(';')) {
+      final trimmed = part.trim();
+      if (trimmed.startsWith('sp_dc=')) {
+        final value = trimmed.substring(6);
+        if (value.isNotEmpty && value.length > 10) {
+          _capturedSpDc = 'sp_dc=$value';
+          _tryComplete();
+          return true;
+        }
+      }
     }
+    return false;
   }
 
   void _tryComplete() {
-    if (_loginCompleted) return;
+    if (_loginCompleted) {
+      return;
+    }
 
-    if (_capturedToken != null && _capturedSpDc != null) {
+    if ((_capturedSpDc, _capturedToken) case (final spDc?, final token?)) {
       _loginCompleted = true;
-      widget.onLoginSuccess(_capturedSpDc!, _capturedToken!);
+      widget.onLoginSuccess(
+        spDc,
+        token,
+        clientId: _capturedClientId,
+        accessTokenExpiryMs: _capturedExpiryMs,
+      );
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      children: [
-        // Cancel bar
-        Padding(
-          padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
-          child: Row(
-            children: [
-              IconButton(
-                onPressed: widget.onCancel,
-                icon: const Icon(Icons.close, color: Colors.white70, size: 22),
-              ),
-              const Expanded(
-                child: Text(
-                  'Connect to Spotify',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                  ),
-                  textAlign: TextAlign.center,
-                ),
-              ),
-              const SizedBox(width: 48),
-            ],
-          ),
-        ),
+    final controller = _requireController;
 
-        // WebView in a rounded card
-        Expanded(
-          child: Container(
-            margin: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-            decoration: BoxDecoration(
-              color: const Color(0xFF1A1A1A),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: Colors.white.withValues(alpha: 0.08),
-              ),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Stack(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          widget.onCancel();
+        }
+      },
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8.0, 8.0, 8.0, 0.0),
+            child: Row(
               children: [
-                WebViewWidget(controller: _controller),
-                if (_isLoading)
-                  const Center(
-                    child: CircularProgressIndicator(
-                      color: Color(0xFF1DB954),
-                      strokeWidth: 2.5,
-                    ),
+                IconButton(
+                  key: const ValueKey<String>('spotify_login_webview_close'),
+                  onPressed: widget.onCancel,
+                  tooltip: 'Close',
+                  icon: const Icon(
+                    Icons.close,
+                    color: Color(0xFFB3B3B3),
+                    size: 22.0,
                   ),
+                ),
+                Expanded(
+                  child: Text(
+                    widget.title,
+                    style: const TextStyle(
+                      color: Color(0xFFFFFFFF),
+                      fontSize: 15.0,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 48.0),
               ],
             ),
           ),
-        ),
-      ],
+          Expanded(
+            child: Container(
+              margin: const EdgeInsets.fromLTRB(12.0, 8.0, 12.0, 12.0),
+              decoration: BoxDecoration(
+                color: const Color(0xFF1A1A1A),
+                borderRadius: BorderRadius.circular(12.0),
+                border: Border.all(
+                  color: const Color(0x14FFFFFF),
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Stack(
+                children: [
+                  WebViewWidget(controller: controller),
+                  if (_isLoading)
+                    const Center(
+                      child: CircularProgressIndicator(
+                        color: Color(0xFF1ED760),
+                        strokeWidth: 2.5,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

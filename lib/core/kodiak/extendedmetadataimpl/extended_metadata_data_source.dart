@@ -117,6 +117,23 @@ class ExtendedMetadataDataSourceImpl implements DataSource {
     return null;
   }
 
+  /// Flushes all user-scoped cells, raw binary payloads, and unavailable
+  /// markers on logout or account switch while keeping the data source usable.
+  void resetForUserChange() {
+    final keysToInvalidate = <CellKey>{
+      ..._cellStore.keys,
+      ..._unavailableCells,
+    };
+    _cellStore.clear();
+    _rawPayloads.clear();
+    _unavailableCells.clear();
+    if (keysToInvalidate.isNotEmpty) {
+      for (final sub in List<MetadataSubscription>.from(_subscriptions)) {
+        sub.invalidate(keysToInvalidate);
+      }
+    }
+  }
+
   void dispose() {
     _subscriptions.clear();
   }

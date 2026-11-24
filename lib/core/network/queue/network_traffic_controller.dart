@@ -1,10 +1,36 @@
 import 'dart:async';
+
 import 'package:dio/dio.dart';
 import 'package:musify_mu/core/network/priority/network_priority.dart';
 import 'package:musify_mu/core/network/queue/queued_request.dart';
 import 'package:musify_mu/core/network/result/network_result.dart';
 import 'package:musify_mu/core/network/status/network_monitor_service.dart';
 import 'package:musify_mu/core/network/status/network_status.dart';
+
+final class _ScheduledTask {
+  final String id;
+  final String? tag;
+  final NetworkPriority priority;
+  final DateTime createdAt;
+  final bool Function() isCompleted;
+  final void Function(String reason) cancel;
+  final void Function(
+    void Function() onExpired,
+    void Function() onCancelled,
+  ) armTimers;
+  final void Function(_ScheduledTask self) executeDirectly;
+
+  const _ScheduledTask({
+    required this.id,
+    required this.tag,
+    required this.priority,
+    required this.createdAt,
+    required this.isCompleted,
+    required this.cancel,
+    required this.armTimers,
+    required this.executeDirectly,
+  });
+}
 
 /// Central traffic controller that schedules, prioritizes, and pauses outbound
 /// network requests based on device connectivity and priority levels.
@@ -20,7 +46,8 @@ class NetworkTrafficController {
   final int maxConcurrent;
   final int maxQueueCapacity;
 
-  final List<QueuedRequest<dynamic>> _queue = [];
+  final List<_ScheduledTask> _queue = <_ScheduledTask>[];
+  final Set<_ScheduledTask> _inFlight = <_ScheduledTask>{};
   int _activeExecutions = 0;
   int _counter = 0;
 
@@ -80,7 +107,10 @@ class NetworkTrafficController {
       );
     }
 
-    final effectiveTtl = ttl ?? _defaultTtlFor(priority);
+    final effectiveTtl = switch (ttl) {
+      final providedTtl? => providedTtl,
+      null => _defaultTtlFor(priority),
+    };
     final request = QueuedRequest<T>(
       id: 'req_${++_counter}',
       tag: tag,
@@ -89,15 +119,33 @@ class NetworkTrafficController {
       execution: execution,
       cancelToken: cancelToken,
     );
+    final task = _ScheduledTask(
+      id: request.id,
+      tag: request.tag,
+      priority: request.priority,
+      createdAt: request.createdAt,
+      isCompleted: () => request.isCompleted,
+      cancel: request.cancel,
+      armTimers: (onExpired, onCancelled) {
+        request.startTtlTimer(
+          (_) {
+            onExpired();
+            request.expire();
+          },
+          onCancelled: (_) => onCancelled(),
+        );
+      },
+      executeDirectly: (self) => _executeDirectly<T>(request, self),
+    );
 
     // If device is offline:
     if (isOffline) {
       if (bufferIfOffline) {
-        _enqueue(request);
+        _enqueue(task);
         return request.completer.future;
       } else {
         // Direct execution for fail-fast reads: lets socket verify or fail immediately.
-        _executeDirectly(request);
+        _executeDirectly<T>(request, task);
         return request.completer.future;
       }
     }
@@ -107,25 +155,45 @@ class NetworkTrafficController {
     if (_queue.isEmpty) {
       if (priority == NetworkPriority.playback ||
           _activeExecutions < maxConcurrent) {
-        _executeDirectly(request);
+        _executeDirectly<T>(request, task);
         return request.completer.future;
       }
     }
 
     // Otherwise, join queue and trigger drain
-    _enqueue(request);
+    _enqueue(task);
     _drainQueue();
     return request.completer.future;
   }
 
-  void _enqueue<T>(QueuedRequest<T> request) {
+  /// Cancels all queued and in-flight requests cleanly on logout or user switch
+  /// while keeping the traffic controller active for subsequent sessions.
+  void clearPending({
+    String reason = 'Pending network requests cleared for user change',
+  }) {
+    if (_isDisposed) return;
+
+    final queuedSnapshot = List<_ScheduledTask>.of(_queue);
+    _queue.clear();
+    for (final task in queuedSnapshot) {
+      task.cancel(reason);
+    }
+
+    final inFlightSnapshot = List<_ScheduledTask>.of(_inFlight);
+    _inFlight.clear();
+    for (final task in inFlightSnapshot) {
+      task.cancel(reason);
+    }
+  }
+
+  void _enqueue(_ScheduledTask task) {
     // 1. Tag-based superseding: cancel and evict existing request with identical tag
-    if (request.tag != null) {
+    if (task.tag case final taskTag?) {
       for (var i = _queue.length - 1; i >= 0; i--) {
         final existing = _queue[i];
-        if (existing.tag == request.tag) {
+        if (existing.tag == taskTag) {
           _queue.removeAt(i);
-          existing.cancel('Superseded by newer request with tag "${request.tag}"');
+          existing.cancel('Superseded by newer request with tag "$taskTag"');
         }
       }
     }
@@ -142,26 +210,25 @@ class NetworkTrafficController {
     }
 
     // 3. Add to queue and arm TTL timer + cancellation listener
-    _queue.add(request);
-    request.startTtlTimer(
-      (expiredReq) {
-        _queue.remove(expiredReq);
-        expiredReq.expire();
+    _queue.add(task);
+    task.armTimers(
+      () {
+        _queue.remove(task);
       },
-      onCancelled: (cancelledReq) {
-        _queue.remove(cancelledReq);
+      () {
+        _queue.remove(task);
       },
     );
   }
 
-  void _executeDirectly<T>(QueuedRequest<T> request) {
+  void _executeDirectly<T>(QueuedRequest<T> request, _ScheduledTask task) {
     final isPlayback = request.priority == NetworkPriority.playback;
     if (!isPlayback) {
       _activeExecutions++;
     }
 
-    if (request.cancelToken != null) {
-      if (request.cancelToken!.isCancelled) {
+    if (request.cancelToken case final token?) {
+      if (token.isCancelled) {
         request.cancel('Request cancelled via CancelToken');
         if (!isPlayback) {
           _activeExecutions--;
@@ -169,16 +236,19 @@ class NetworkTrafficController {
         _drainQueue();
         return;
       }
-      request.cancelToken!.whenCancel.then((_) {
-        if (!request.isCompleted) {
-          request.cancel('Request cancelled via CancelToken');
-        }
-      });
+      unawaited(
+        token.whenCancel.then((_) {
+          if (!request.isCompleted) {
+            request.cancel('Request cancelled via CancelToken');
+          }
+        }),
+      );
     }
 
+    _inFlight.add(task);
     request.execution().then((result) {
       request.complete(result);
-    }).catchError((e, stack) {
+    }).catchError((Object e, StackTrace stack) {
       request.complete(
         NetworkResult.failure(
           NetworkException(
@@ -189,6 +259,7 @@ class NetworkTrafficController {
         ),
       );
     }).whenComplete(() {
+      _inFlight.remove(task);
       if (!isPlayback) {
         _activeExecutions--;
       }
@@ -209,7 +280,7 @@ class NetworkTrafficController {
 
     for (var i = 0; i < _queue.length; i++) {
       final candidate = _queue[i];
-      if (candidate.isCompleted) {
+      if (candidate.isCompleted()) {
         _queue.removeAt(i);
         i--;
         continue;
@@ -221,7 +292,7 @@ class NetworkTrafficController {
       if (hasSlot) {
         _queue.removeAt(i);
         i--;
-        _executeDirectly(candidate);
+        candidate.executeDirectly(candidate);
       } else {
         // Since queue is sorted by priority, if no slot for interactive/background, break
         break;
@@ -232,9 +303,13 @@ class NetworkTrafficController {
   void dispose() {
     _isDisposed = true;
     _statusSubscription?.cancel();
-    for (final req in _queue) {
-      req.cancel('NetworkTrafficController was disposed');
+    for (final task in List<_ScheduledTask>.of(_queue)) {
+      task.cancel('NetworkTrafficController was disposed');
     }
     _queue.clear();
+    for (final task in List<_ScheduledTask>.of(_inFlight)) {
+      task.cancel('NetworkTrafficController was disposed');
+    }
+    _inFlight.clear();
   }
 }

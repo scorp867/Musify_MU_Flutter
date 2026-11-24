@@ -321,6 +321,37 @@ void DiskCache::writeStreamBlock(
     }
 }
 
+void DiskCache::clearSessionCache() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    head_writes_since_prune_ = 0;
+    stream_writes_since_prune_ = 0;
+    clearDirectoryLocked(heads_dir_, true);
+    clearDirectoryLocked(streams_dir_, false);
+    ensureDirsLocked();
+}
+
+void DiskCache::clearDirectoryLocked(const std::string& dir_path, bool is_heads_dir) {
+    if (dir_path.empty()) return;
+
+    DIR* dir = opendir(dir_path.c_str());
+    if (!dir) return;
+
+    while (struct dirent* ent = readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        const bool is_temp =
+            endsWith(ent->d_name, ".part") || containsSubstring(ent->d_name, ".tmp.");
+        const bool is_cache_file = is_heads_dir
+            ? endsWith(ent->d_name, ".ogg")
+            : (endsWith(ent->d_name, ".blk") || endsWith(ent->d_name, ".meta"));
+        if (!is_temp && !is_cache_file) {
+            continue;
+        }
+        const std::string full_path = dir_path + "/" + ent->d_name;
+        (void)std::remove(full_path.c_str());
+    }
+    closedir(dir);
+}
+
 void DiskCache::evictHeadsIfNeededLocked() {
     evictDirectoryLocked(heads_dir_, max_head_bytes_, true);
 }

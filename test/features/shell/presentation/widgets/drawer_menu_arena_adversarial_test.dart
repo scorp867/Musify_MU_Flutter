@@ -400,8 +400,8 @@ void main() {
           final padFinder = find.byType(StealthGesturePad);
           final padSize = tester.getSize(padFinder);
 
-          // Drawer horizontal padding is 20 on left and 20 on right = 40px total
-          final expectedWidth = viewport.width - 40.0;
+          // Drawer StealthGesturePad spans the full drawer width in Spotify-parity layout.
+          final expectedWidth = viewport.width;
           expect(padSize.width, equals(expectedWidth),
               reason: 'Pad width must match full available column width for ${viewport.width}');
           expect(padSize.height, greaterThan(50.0),
@@ -496,7 +496,7 @@ void main() {
         expect(recognizer.evaluateCount, equals(0));
         expect(vaultGestureMatched, isFalse);
 
-        // Test with authenticated user (Log Out)
+        // Test with authenticated user (Log out)
         await tester.pumpWidget(
           createTestBed(
             user: const SpotifyUser(id: 'auth_usr', displayName: 'Auth User'),
@@ -510,7 +510,7 @@ void main() {
         );
         await tester.pump();
 
-        final logoutFinder = find.text('Log Out');
+        final logoutFinder = find.text('Log out');
         expect(logoutFinder, findsOneWidget);
 
         final gesture2 = await tester.startGesture(tester.getCenter(logoutFinder));

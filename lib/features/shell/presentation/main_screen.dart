@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -10,6 +12,9 @@ import 'package:musify_mu/core/ui/animations/mode_transition.dart';
 import 'package:musify_mu/core/ui/widgets/app_header.dart';
 import 'package:musify_mu/core/ui/widgets/auth_gated_bloc_provider.dart';
 import 'package:musify_mu/core/ui/widgets/connect_spotify_prompt.dart';
+import 'package:musify_mu/features/auth/application/auth_bloc.dart';
+import 'package:musify_mu/features/auth/domain/entities/auth_state.dart';
+import 'package:musify_mu/features/auth/presentation/widgets/account_switcher_overlay.dart';
 import 'package:musify_mu/features/browse/application/browse_bloc.dart';
 import 'package:musify_mu/features/browse/presentation/browse_view.dart';
 import 'package:musify_mu/features/browse/presentation/offline_browse_view.dart';
@@ -65,11 +70,14 @@ class _MainTabScope extends InheritedWidget {
 }
 
 /// Main tab shell forwarding composition-root Connect state
-/// ([ConnectMobiusController], `p199p/yrq.java`) to [MiniPlayer] and rendering
+/// ([ConnectMobiusController], `p199p/yrq.java`) to [MiniPlayer], rendering
 /// the remote-active fallback Connect bar when remote playback is active while
-/// local `nowPlaying` is empty (`#47 §5`).
+/// local `nowPlaying` is empty (`#47 §5`), and listening to [AuthBloc] state
+/// transitions to reset navigation stacks, close the drawer, and show Spotify's
+/// post-switch confirmation or error snackbars.
 class MainScreen extends StatefulWidget {
   final VoidCallback onMenuPressed;
+  final VoidCallback? onCloseDrawer;
   final bool isDrawerOpen;
   final ModePersistence modePersistence;
   final HomeFeedBloc Function() createHomeFeedBloc;
@@ -83,6 +91,7 @@ class MainScreen extends StatefulWidget {
   const MainScreen({
     super.key,
     required this.onMenuPressed,
+    this.onCloseDrawer,
     required this.isDrawerOpen,
     required this.modePersistence,
     required this.createHomeFeedBloc,
@@ -104,6 +113,10 @@ class _MainScreenState extends State<MainScreen> {
   bool _isOnlineMode = false;
   bool _modeLoaded = false;
   bool _iconVisible = true;
+
+  int _lastSwitchAnnouncementId = 0;
+  int _lastTransientErrorId = 0;
+  int _lastUnauthErrorId = 0;
 
   /// Dedicated navigator keys for nested tab routing (Option B).
   /// Enables playlist and detail screens to push within the active tab,
@@ -169,6 +182,207 @@ class _MainScreenState extends State<MainScreen> {
 
   Future<void> _saveMode(bool isOnline) async {
     await widget.modePersistence.saveMode(isOnline);
+  }
+
+  static bool _shouldResetNavigationOnAuthTransition(
+    AuthState prev,
+    AuthState curr,
+  ) {
+    if (prev is Authenticated && curr is Authenticated) {
+      return prev.user.id != curr.user.id;
+    }
+    if (prev is Authenticated && curr is Unauthenticated) {
+      return true;
+    }
+    if (prev is! SwitchingAccount && curr is SwitchingAccount) {
+      return true;
+    }
+    if (prev is! Authenticating && curr is Authenticating) {
+      return true;
+    }
+    return false;
+  }
+
+  static bool _hasNewSwitchAnnouncement(AuthState prev, AuthState curr) {
+    if (curr case Authenticated(
+      :final switchAnnouncementName?,
+      :final switchAnnouncementId,
+    )) {
+      if (switchAnnouncementName.isEmpty) {
+        return false;
+      }
+      return switch (prev) {
+        Authenticated(switchAnnouncementId: final prevId) =>
+          prevId != switchAnnouncementId,
+        Unauthenticated() ||
+        Authenticating() ||
+        SwitchingAccount() ||
+        AuthError() =>
+          true,
+      };
+    }
+    return false;
+  }
+
+  static bool _hasNewErrorSnackbar(AuthState prev, AuthState curr) {
+    return switch (curr) {
+      Authenticated(
+        :final transientErrorMessage?,
+        :final transientErrorId,
+      ) =>
+        transientErrorMessage.isNotEmpty &&
+            switch (prev) {
+              Authenticated(transientErrorId: final prevId) =>
+                prevId != transientErrorId,
+              Unauthenticated() ||
+              Authenticating() ||
+              SwitchingAccount() ||
+              AuthError() =>
+                true,
+            },
+      Unauthenticated(
+        :final errorMessage?,
+        :final errorEventId,
+      ) =>
+        errorMessage.isNotEmpty &&
+            switch (prev) {
+              Unauthenticated(errorEventId: final prevId) =>
+                prevId != errorEventId,
+              Authenticated() ||
+              Authenticating() ||
+              SwitchingAccount() ||
+              AuthError() =>
+                true,
+            },
+      Authenticated() ||
+      Unauthenticated() ||
+      Authenticating() ||
+      SwitchingAccount() ||
+      AuthError() =>
+        false,
+    };
+  }
+
+  void _resetShellForAuthTransition(AuthState curr) {
+    _closeDrawerIfPossible();
+    for (final key in _navigatorKeys) {
+      key.currentState?.popUntil((route) => route.isFirst);
+    }
+
+    final bool activateOnlineMode =
+        !_isOnlineMode && (curr is Authenticating || curr is SwitchingAccount);
+
+    setState(() {
+      _currentIndex = 0;
+      _visitedTabs
+        ..clear()
+        ..add(0);
+      if (activateOnlineMode) {
+        _isOnlineMode = true;
+      }
+    });
+
+    if (activateOnlineMode) {
+      unawaited(_saveMode(true));
+    }
+  }
+
+  void _handleAuthSnackbar(BuildContext context, AuthState curr) {
+    switch (curr) {
+      case Authenticated(
+          :final switchAnnouncementName,
+          :final switchAnnouncementId,
+          :final transientErrorMessage,
+          :final transientErrorId,
+        ):
+        if (switchAnnouncementName != null &&
+            switchAnnouncementName.isNotEmpty &&
+            switchAnnouncementId != _lastSwitchAnnouncementId) {
+          _lastSwitchAnnouncementId = switchAnnouncementId;
+          _showSwitchSuccessSnackbar(context, switchAnnouncementName);
+        }
+        if (transientErrorMessage != null &&
+            transientErrorMessage.isNotEmpty &&
+            transientErrorId != _lastTransientErrorId) {
+          _lastTransientErrorId = transientErrorId;
+          _showErrorSnackbar(context, transientErrorMessage);
+        }
+      case Unauthenticated(:final errorMessage, :final errorEventId):
+        if (errorMessage != null &&
+            errorMessage.isNotEmpty &&
+            errorEventId != _lastUnauthErrorId) {
+          _lastUnauthErrorId = errorEventId;
+          _showErrorSnackbar(context, errorMessage);
+        }
+      case Authenticating() || SwitchingAccount() || AuthError():
+        break;
+    }
+  }
+
+  void _closeDrawerIfPossible() {
+    if (widget.onCloseDrawer case final closeDrawer?) {
+      closeDrawer();
+      return;
+    }
+    if (widget.isDrawerOpen) {
+      widget.onMenuPressed();
+    }
+  }
+
+  void _showSwitchSuccessSnackbar(BuildContext context, String displayName) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) {
+      return;
+    }
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            'You\u2019re now logged in as $displayName',
+            style: const TextStyle(
+              color: Color(0xFF000000),
+              fontSize: 14.0,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          backgroundColor: const Color(0xFFFFFFFF),
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(8.0),
+          ),
+          margin: const EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 16.0),
+          duration: const Duration(seconds: 3),
+        ),
+      );
+  }
+
+  void _showErrorSnackbar(BuildContext context, String message) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) {
+      return;
+    }
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            message,
+            style: const TextStyle(
+              color: Color(0xFFFFFFFF),
+              fontSize: 14.0,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          backgroundColor: const Color(0xFF2A2A2A),
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(8.0),
+          ),
+          margin: const EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 16.0),
+          duration: const Duration(seconds: 4),
+        ),
+      );
   }
 
   void _toggleMode() {
@@ -265,7 +479,6 @@ class _MainScreenState extends State<MainScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // Show nothing until the saved mode preference is loaded.
     if (!_modeLoaded) {
       return const Scaffold(
         backgroundColor: Color(0xFF121212),
@@ -273,158 +486,203 @@ class _MainScreenState extends State<MainScreen> {
       );
     }
 
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: const SystemUiOverlayStyle(
-        statusBarColor: Colors.transparent,
-        statusBarIconBrightness: Brightness.light,
-        statusBarBrightness: Brightness.dark,
-        systemStatusBarContrastEnforced: false,
-        systemNavigationBarColor: Colors.transparent,
-        systemNavigationBarDividerColor: Colors.transparent,
-        systemNavigationBarIconBrightness: Brightness.light,
-        systemNavigationBarContrastEnforced: false,
-      ),
-      child: PopScope(
-        canPop: false,
-        onPopInvokedWithResult: (didPop, result) {
-          if (didPop) return;
+    return MultiBlocListener(
+      listeners: [
+        BlocListener<AuthBloc, AuthState>(
+          listenWhen: _shouldResetNavigationOnAuthTransition,
+          listener: (_, curr) => _resetShellForAuthTransition(curr),
+        ),
+        BlocListener<AuthBloc, AuthState>(
+          listenWhen: (prev, curr) =>
+              _hasNewSwitchAnnouncement(prev, curr) ||
+              _hasNewErrorSnackbar(prev, curr),
+          listener: _handleAuthSnackbar,
+        ),
+      ],
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: const SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness: Brightness.light,
+          statusBarBrightness: Brightness.dark,
+          systemStatusBarContrastEnforced: false,
+          systemNavigationBarColor: Colors.transparent,
+          systemNavigationBarDividerColor: Colors.transparent,
+          systemNavigationBarIconBrightness: Brightness.light,
+          systemNavigationBarContrastEnforced: false,
+        ),
+        child: PopScope(
+          canPop: false,
+          onPopInvokedWithResult: (didPop, result) {
+            if (didPop) return;
 
-          if (widget.isDrawerOpen) {
-            widget.onMenuPressed();
-            return;
-          }
+            if (widget.isDrawerOpen) {
+              _closeDrawerIfPossible();
+              return;
+            }
 
-          final currentNav = _navigatorKeys[_currentIndex].currentState;
-          if (currentNav != null && currentNav.canPop()) {
-            currentNav.pop();
-            return;
-          }
+            final currentNav = _navigatorKeys[_currentIndex].currentState;
+            if (currentNav != null && currentNav.canPop()) {
+              currentNav.pop();
+              return;
+            }
 
-          if (_currentIndex != 0) {
-            setState(() {
-              _currentIndex = 0;
-              _visitedTabs.add(0);
-            });
-          } else {
-            SystemNavigator.pop();
-          }
-        },
-        child: Scaffold(
-          extendBody: true,
-          body: _MainTabScope(
-            currentIndex: _currentIndex,
-            isOnlineMode: _isOnlineMode,
-            isDrawerOpen: widget.isDrawerOpen,
-            iconVisible: _iconVisible,
-            iconKey: _iconKey,
-            child: Stack(
-              children: [
-                IndexedStack(
-                  index: _currentIndex,
-                  children: [
-                    if (_visitedTabs.contains(0))
-                      Navigator(
-                        key: _navigatorKeys[0],
-                        onGenerateRoute: (settings) => MaterialPageRoute<void>(
-                          settings: settings,
-                          builder: (context) => _HomeTabWrapper(
-                            onMenuPressed: widget.onMenuPressed,
-                            onToggleMode: _toggleMode,
-                            createHomeFeedBloc: widget.createHomeFeedBloc,
-                          ),
+            if (_currentIndex != 0) {
+              setState(() {
+                _currentIndex = 0;
+                _visitedTabs.add(0);
+              });
+            } else {
+              SystemNavigator.pop();
+            }
+          },
+          child: Stack(
+            children: [
+              Scaffold(
+                extendBody: true,
+                body: _MainTabScope(
+                  currentIndex: _currentIndex,
+                  isOnlineMode: _isOnlineMode,
+                  isDrawerOpen: widget.isDrawerOpen,
+                  iconVisible: _iconVisible,
+                  iconKey: _iconKey,
+                  child: Stack(
+                    children: [
+                      IndexedStack(
+                        index: _currentIndex,
+                        children: [
+                          if (_visitedTabs.contains(0))
+                            Navigator(
+                              key: _navigatorKeys[0],
+                              onGenerateRoute: (settings) =>
+                                  MaterialPageRoute<void>(
+                                settings: settings,
+                                builder: (context) => _HomeTabWrapper(
+                                  onMenuPressed: widget.onMenuPressed,
+                                  onToggleMode: _toggleMode,
+                                  createHomeFeedBloc: widget.createHomeFeedBloc,
+                                ),
+                              ),
+                            )
+                          else
+                            const SizedBox.shrink(),
+                          if (_visitedTabs.contains(1))
+                            Navigator(
+                              key: _navigatorKeys[1],
+                              onGenerateRoute: (settings) =>
+                                  MaterialPageRoute<void>(
+                                settings: settings,
+                                builder: (context) => _BrowseTabWrapper(
+                                  onMenuPressed: widget.onMenuPressed,
+                                  onToggleMode: _toggleMode,
+                                  createBrowseBloc: widget.createBrowseBloc,
+                                ),
+                              ),
+                            )
+                          else
+                            const SizedBox.shrink(),
+                          if (_visitedTabs.contains(2))
+                            Navigator(
+                              key: _navigatorKeys[2],
+                              onGenerateRoute: (settings) =>
+                                  MaterialPageRoute<void>(
+                                settings: settings,
+                                builder: (context) => _LibraryTabWrapper(
+                                  onMenuPressed: widget.onMenuPressed,
+                                  onToggleMode: _toggleMode,
+                                  createLibraryBloc: widget.createLibraryBloc,
+                                ),
+                              ),
+                            )
+                          else
+                            const SizedBox.shrink(),
+                        ],
+                      ),
+                      if (widget.isDrawerOpen)
+                        GestureDetector(
+                          onTap: _closeDrawerIfPossible,
+                          child: Container(color: Colors.transparent),
                         ),
-                      )
-                    else
-                      const SizedBox.shrink(),
-                    if (_visitedTabs.contains(1))
-                      Navigator(
-                        key: _navigatorKeys[1],
-                        onGenerateRoute: (settings) => MaterialPageRoute<void>(
-                          settings: settings,
-                          builder: (context) => _BrowseTabWrapper(
-                            onMenuPressed: widget.onMenuPressed,
-                            onToggleMode: _toggleMode,
-                            createBrowseBloc: widget.createBrowseBloc,
-                          ),
-                        ),
-                      )
-                    else
-                      const SizedBox.shrink(),
-                    if (_visitedTabs.contains(2))
-                      Navigator(
-                        key: _navigatorKeys[2],
-                        onGenerateRoute: (settings) => MaterialPageRoute<void>(
-                          settings: settings,
-                          builder: (context) => _LibraryTabWrapper(
-                            onMenuPressed: widget.onMenuPressed,
-                            onToggleMode: _toggleMode,
-                            createLibraryBloc: widget.createLibraryBloc,
-                          ),
-                        ),
-                      )
-                    else
-                      const SizedBox.shrink(),
-                  ],
+                    ],
+                  ),
                 ),
-                if (widget.isDrawerOpen)
-                  GestureDetector(
-                    onTap: widget.onMenuPressed,
-                    child: Container(color: Colors.transparent),
-                  ),
-              ],
-            ),
-          ),
-          bottomNavigationBar: BlocBuilder<NetworkStatusBloc, NetworkStatusState>(
-            builder: (context, networkState) {
-              final isNetworkVisible = networkState.isVisible;
+                bottomNavigationBar:
+                    BlocBuilder<NetworkStatusBloc, NetworkStatusState>(
+                  builder: (context, networkState) {
+                    final isNetworkVisible = networkState.isVisible;
 
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  RepaintBoundary(
-                    child: _buildBottomPlayerOrRemoteFallback(context),
-                  ),
-                  RepaintBoundary(
-                    child: AppBottomNavigation(
-                      currentIndex: _currentIndex,
-                      isNetworkBarVisible: isNetworkVisible,
-                      onTap: (index) {
-                        final ubiLogger = _resolveUbiLogger();
-                        if (_currentIndex == index) {
-                          if (ubiLogger != null) {
-                            final element = switch (index) {
-                              0 => const HomeTabUbiElement.quickScroll(),
-                              1 => const SearchTabUbiElement.quickScroll(),
-                              2 => const YourLibraryTabUbiElement.quickScroll(),
-                              _ => const TabBarUbiElement(actionName: 'quick_scroll'),
-                            };
-                            ubiLogger.logInteraction(element);
-                          }
-                          _navigatorKeys[index]
-                              .currentState
-                              ?.popUntil((route) => route.isFirst);
-                        } else {
-                          if (ubiLogger != null) {
-                            final element = switch (index) {
-                              0 => const HomeTabUbiElement.navigate(),
-                              1 => const SearchTabUbiElement.navigate(),
-                              2 => const YourLibraryTabUbiElement.navigate(),
-                              _ => const TabBarUbiElement(actionName: 'ui_navigate'),
-                            };
-                            ubiLogger.logInteraction(element);
-                          }
-                          setState(() {
-                            _currentIndex = index;
-                            _visitedTabs.add(index);
-                          });
-                        }
-                      },
-                    ),
-                  ),
-                  const NetworkStatusBottomBar(),
-                ],
-              );
-            },
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        RepaintBoundary(
+                          child: _buildBottomPlayerOrRemoteFallback(context),
+                        ),
+                        RepaintBoundary(
+                          child: AppBottomNavigation(
+                            currentIndex: _currentIndex,
+                            isNetworkBarVisible: isNetworkVisible,
+                            onTap: (index) {
+                              final ubiLogger = _resolveUbiLogger();
+                              if (_currentIndex == index) {
+                                if (ubiLogger != null) {
+                                  final element = switch (index) {
+                                    0 => const HomeTabUbiElement.quickScroll(),
+                                    1 =>
+                                      const SearchTabUbiElement.quickScroll(),
+                                    2 =>
+                                      const YourLibraryTabUbiElement.quickScroll(),
+                                    _ => const TabBarUbiElement(
+                                      actionName: 'quick_scroll',
+                                    ),
+                                  };
+                                  ubiLogger.logInteraction(element);
+                                }
+                                _navigatorKeys[index]
+                                    .currentState
+                                    ?.popUntil((route) => route.isFirst);
+                              } else {
+                                if (ubiLogger != null) {
+                                  final element = switch (index) {
+                                    0 => const HomeTabUbiElement.navigate(),
+                                    1 => const SearchTabUbiElement.navigate(),
+                                    2 =>
+                                      const YourLibraryTabUbiElement.navigate(),
+                                    _ => const TabBarUbiElement(
+                                      actionName: 'ui_navigate',
+                                    ),
+                                  };
+                                  ubiLogger.logInteraction(element);
+                                }
+                                setState(() {
+                                  _currentIndex = index;
+                                  _visitedTabs.add(index);
+                                });
+                              }
+                            },
+                          ),
+                        ),
+                        const NetworkStatusBottomBar(),
+                      ],
+                    );
+                  },
+                ),
+              ),
+              BlocSelector<AuthBloc, AuthState, bool>(
+                selector: (state) => switch (state) {
+                  SwitchingAccount() => true,
+                  Authenticating(:final isExchangingTokens) =>
+                    isExchangingTokens,
+                  Unauthenticated() || Authenticated() || AuthError() => false,
+                },
+                builder: (context, isSwitching) {
+                  if (!isSwitching) {
+                    return const SizedBox.shrink();
+                  }
+                  return const Positioned.fill(
+                    child: AccountSwitcherOverlay(),
+                  );
+                },
+              ),
+            ],
           ),
         ),
       ),

@@ -350,6 +350,15 @@ MUSIFY_EXPORT void musify_metadata_seed_extension(
         static_cast<size_t>(payload_len));
 }
 
+MUSIFY_EXPORT void musify_reset_user_caches() {
+    auto& services = NativePlaybackServices::instance();
+    services.head_file_manager.resetSessionState();
+    services.track_info_provider.clearCache();
+    services.storage_resolve_client.clearCache();
+    services.widevine_license_client.clearUserState();
+    services.disk_cache.clearSessionCache();
+}
+
 // ===========================================================================
 // Spotify ContextProcessor & Queue Delimiter Pagination (1:1 with liborbit.so)
 // ===========================================================================

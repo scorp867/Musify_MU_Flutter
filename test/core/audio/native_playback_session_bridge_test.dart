@@ -58,6 +58,13 @@ final class _BridgeFakeFfiBindings extends Fake implements MusifyFfiBindings {
   final List<_RecordedAuthSessionCall> authSessions =
       <_RecordedAuthSessionCall>[];
   int authRefreshPort = 0;
+  int resetUserCachesCalls = 0;
+
+  @override
+  void resetUserCaches() {
+    resetUserCachesCalls += 1;
+    callOrder.add('resetUserCaches');
+  }
 
   @override
   int initDartApiDl(Pointer<Void> data) {
@@ -278,6 +285,9 @@ final class _NoopDataPool implements DataPool {
   _NoopDataPool({this.eventLog});
 
   @override
+  void resetForUserChange() {}
+
+  @override
   void dispose() {}
 
   @override
@@ -414,7 +424,7 @@ void main() {
       expect(ffi.authSessions.last.accessToken, equals('android_at'));
       expect(ffi.authSessions.last.clientToken, equals('android_ct'));
 
-      // clearNativeAuthSession resets profile to webPlayerDefault and clears tokens
+      // clearNativeAuthSession resets profile to webPlayerDefault and clears tokens + market/catalogue
       await bridge.clearNativeAuthSession();
       expect(
         ffi.clientProfiles.last.clientId,
@@ -424,6 +434,13 @@ void main() {
       expect(ffi.authSessions.last.accessToken, isEmpty);
       expect(ffi.authSessions.last.clientToken, isEmpty);
       expect(ffi.authSessions.last.spDc, isEmpty);
+      expect(ffi.authSessions.last.country, isEmpty);
+      expect(ffi.authSessions.last.catalogue, isEmpty);
+
+      // resetUserCaches invokes FFI reset in FIFO order
+      await bridge.resetUserCaches();
+      expect(ffi.resetUserCachesCalls, equals(1));
+      expect(ffi.callOrder.last, equals('resetUserCaches'));
 
       bridge.dispose();
       expect(ffi.authRefreshPort, equals(0));
@@ -546,6 +563,56 @@ void main() {
       // Initial init failed warm-up -> reset future -> _executeSyncSessionToNative retried immediately!
       expect(dataPool2.ensureDiskLoadedCalls, equals(2));
       expect(ffi2.authSessions, hasLength(1));
+    });
+
+    test('coalesces burst credential + RuntimeContext changes and re-warms Kodiak after resetUserCaches()', () async {
+      final ffi = _BridgeFakeFfiBindings();
+      final tokenStore = _FakeTokenStore();
+      final authProvider = _FakeAuthSessionProvider(tokenStore);
+      final runtimeContext = RuntimeContext(
+        country: 'US',
+        catalogue: 'free',
+        acceptLanguage: 'en-US',
+      );
+      final dataPool = _NoopDataPool(eventLog: ffi.callOrder);
+      final bridge = NativePlaybackSessionBridge(
+        authSessionProvider: authProvider,
+        tokenStore: tokenStore,
+        runtimeContext: runtimeContext,
+        refreshMutex: TokenRefreshMutex(),
+        dataPool: dataPool,
+        ffi: ffi,
+        cacheDirResolver: () async => '/tmp/musify_test_cache',
+      );
+      addTearDown(bridge.dispose);
+
+      await bridge.init();
+      expect(ffi.authSessions, hasLength(1));
+      expect(dataPool.ensureDiskLoadedCalls, equals(1));
+
+      // Clear + reset caches for account switch
+      await bridge.clearNativeAuthSession();
+      await bridge.resetUserCaches();
+      expect(ffi.authSessions, hasLength(2));
+      expect(ffi.authSessions.last.country, isEmpty);
+      expect(ffi.authSessions.last.catalogue, isEmpty);
+      expect(ffi.resetUserCachesCalls, equals(1));
+
+      // Atomic account switch burst: tokenStore + runtimeContext + explicit sync
+      tokenStore.accessToken = 'user_b_at';
+      tokenStore.clientToken = 'user_b_ct';
+      tokenStore.spDc = 'user_b_sp_dc';
+      tokenStore.notify();
+      runtimeContext.updateFromProfile(userCountry: 'JP', product: 'premium');
+      await bridge.syncSessionToNative();
+      await pumpEventQueue();
+
+      // Must push Account B exactly ONCE (no double-sync!) and re-warm Kodiak disk cache
+      expect(ffi.authSessions, hasLength(3));
+      expect(ffi.authSessions.last.accessToken, equals('user_b_at'));
+      expect(ffi.authSessions.last.country, equals('JP'));
+      expect(ffi.authSessions.last.catalogue, equals('premium'));
+      expect(dataPool.ensureDiskLoadedCalls, equals(2));
     });
   });
 }

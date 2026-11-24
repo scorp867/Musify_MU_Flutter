@@ -127,6 +127,11 @@ public:
     /// Cancels a queued (not yet in-flight) metadata resolution request when superseded by a track switch.
     void cancelResolution(const std::string& entity_uri);
 
+    /// Thread-safely clears all cached track metadata, cancels queued/in-flight
+    /// metadata resolutions, and invalidates stale responses on logout or user switch
+    /// while preserving the worker thread and registered listeners.
+    void clearCache();
+
     int32_t addListener(MetadataChangedCallback callback);
     void removeListener(int32_t listener_id);
 
@@ -146,9 +151,11 @@ private:
     void workerLoop();
     [[nodiscard]] network::HttpResponse executePost(
         const std::string& url,
-        const std::vector<uint8_t>& body) const;
+        const std::vector<uint8_t>& body,
+        uint64_t expected_generation) const;
     BatchFetchResult fetchBatch(const std::vector<std::string>& uris,
-                                network::TrafficPermit& permit);
+                                network::TrafficPermit& permit,
+                                uint64_t expected_generation);
     bool applyExtensionLocked(int32_t extension_kind,
                               const std::string& entity_uri,
                               const uint8_t* payload,
@@ -172,6 +179,7 @@ private:
     std::unordered_set<std::string> queued_or_inflight_;
     std::unordered_set<std::string> promoted_while_inflight_;
     std::condition_variable worker_cv_;
+    std::atomic<uint64_t> cache_generation_{0};
     std::atomic<bool> stop_worker_{false};
     std::thread worker_thread_;
 

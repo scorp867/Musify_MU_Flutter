@@ -29,6 +29,7 @@ import 'package:musify_mu/core/network/client/network_client.dart';
 import 'package:musify_mu/core/network/client/queued_network_client.dart';
 import 'package:musify_mu/core/network/spotify/ap_resolve_service.dart';
 import 'package:musify_mu/core/network/spotify/auth/auth_session_provider.dart';
+import 'package:musify_mu/core/network/spotify/auth/platform_cookie_service.dart';
 import 'package:musify_mu/core/network/spotify/auth/spotify_client_token.dart';
 import 'package:musify_mu/core/network/spotify/auth/spotify_token_refresher.dart';
 import 'package:musify_mu/core/network/spotify/auth/spotify_token_store.dart';
@@ -42,12 +43,17 @@ import 'package:musify_mu/core/ubi/data/logging/ubi_logger_impl.dart';
 import 'package:musify_mu/core/ubi/domain/logging/ubi_logger.dart';
 import 'package:musify_mu/core/ubi/domain/providers/page_instance_id_provider.dart';
 import 'package:musify_mu/features/auth/application/auth_bloc.dart';
+import 'package:musify_mu/features/auth/application/session_teardown_orchestrator.dart';
+import 'package:musify_mu/features/auth/data/account_vault_repository.dart';
 import 'package:musify_mu/features/auth/data/spotify_profile_fetcher.dart';
+import 'package:musify_mu/features/auth/domain/entities/saved_account.dart';
 import 'package:musify_mu/features/auth/domain/entities/spotify_user.dart';
+import 'package:musify_mu/features/auth/domain/interfaces/session_teardown_service.dart';
 import 'package:musify_mu/features/browse/application/browse_bloc.dart';
 import 'package:musify_mu/features/browse/data/browse_repository.dart';
 import 'package:musify_mu/features/browse/domain/repositories/browse_repository.dart';
 import 'package:musify_mu/features/browse/domain/usecases/load_browse.dart';
+import 'package:musify_mu/features/connect/application/lifecycle/connect_session_coordinator.dart';
 import 'package:musify_mu/features/connect/domain/interfaces/connect_native_gateway.dart';
 import 'package:musify_mu/features/home_feed/application/home_feed_bloc.dart';
 import 'package:musify_mu/features/home_feed/data/home_repository.dart';
@@ -83,6 +89,9 @@ import 'package:musify_mu/features/player/data/esperanto/native_esperanto_transp
 import 'package:musify_mu/features/player/data/logging/player_logging_params_factory.dart';
 import 'package:musify_mu/features/player/data/repositories/color_lyrics_repository.dart';
 import 'package:musify_mu/features/player/data/repositories/scrollsita_repository.dart';
+import 'package:musify_mu/features/player/domain/commands/stop_command.dart';
+import 'package:musify_mu/features/player/domain/models/player_queue.dart';
+import 'package:musify_mu/features/player/domain/models/player_state.dart';
 import 'package:musify_mu/features/player/domain/repositories/lyrics_repository.dart';
 import 'package:musify_mu/features/player/domain/repositories/scrollsita_repository.dart';
 import 'package:musify_mu/features/playlist/data/client/playlist_data_client.dart';
@@ -107,11 +116,23 @@ Future<void> setupInjection() async {
   await cacheManager.init();
   getIt.registerSingleton<AppCacheManager>(cacheManager);
 
-  // Restore cached profile values from secure storage so RuntimeContext
-  // and AppCacheManager have correct values before the first network call.
+  // --- Token Store, Platform Cookie Service & Multi-Account Vault ---
   final tokenStore = SpotifyTokenStore();
   getIt.registerSingleton<SpotifyTokenStore>(tokenStore);
 
+  getIt.registerLazySingleton<PlatformCookieService>(
+    PlatformCookieService.new,
+  );
+
+  final accountVault = AccountVaultRepository();
+  getIt.registerSingleton<AccountVaultRepository>(accountVault);
+
+  // One-time transparent migration from legacy single-account storage so
+  // existing logged-in users upgrade seamlessly without losing their session.
+  await accountVault.migrateLegacySingleAccountIfNeeded(tokenStore);
+
+  // Restore cached profile values from secure storage so RuntimeContext
+  // and AppCacheManager have correct values before the first network call.
   final cachedProfile = await tokenStore.getCachedProfile();
   if (cachedProfile != null) {
     runtimeContext.updateFromProfile(
@@ -120,6 +141,23 @@ Future<void> setupInjection() async {
     );
     await cacheManager.setUser(cachedProfile.username);
   }
+
+  final SpotifyUser? initialUser = cachedProfile != null
+      ? SpotifyUser(
+          id: cachedProfile.username,
+          displayName: cachedProfile.displayName,
+          avatarUrl: cachedProfile.avatarUrl,
+          country: cachedProfile.country,
+          product: cachedProfile.product,
+        )
+      : null;
+
+  final List<SavedAccount> initialOtherAccounts = initialUser != null
+      ? await accountVault.getOtherAccounts(initialUser.id)
+      : const <SavedAccount>[];
+  final List<SavedAccount> initialSavedAccounts = initialUser == null
+      ? await accountVault.getAllAccounts()
+      : const <SavedAccount>[];
 
   getIt.registerLazySingleton<OnAudioQuery>(OnAudioQuery.new);
 
@@ -349,17 +387,61 @@ Future<void> setupInjection() async {
       transport: getIt<WebPlayerTransport>(),
       ctx: getIt<RuntimeContext>(),
       tokenStore: getIt<SpotifyTokenStore>(),
+      clientTokenProvider: () =>
+          getIt<SpotifyClientTokenFetcher>().getClientToken(),
     ),
   );
-  final SpotifyUser? initialUser = cachedProfile != null
-      ? SpotifyUser(
-          id: cachedProfile.username,
-          displayName: cachedProfile.displayName,
-          avatarUrl: cachedProfile.avatarUrl,
-          country: cachedProfile.country,
-          product: cachedProfile.product,
-        )
-      : null;
+
+  // --- Deterministic Session Teardown Orchestrator ---
+  getIt.registerLazySingleton<SessionTeardownService>(
+    () => SessionTeardownOrchestrator(
+      cookieService: getIt<PlatformCookieService>(),
+      tokenStore: getIt<SpotifyTokenStore>(),
+      accountVault: getIt<AccountVaultRepository>(),
+      cacheManager: getIt<AppCacheManager>(),
+      runtimeContext: getIt<RuntimeContext>(),
+      dataPool: getIt<DataPool>(),
+      nativePlaybackSessionBridge: getIt<NativePlaybackSessionBridge>(),
+      clearPendingNetworkRequests: () {
+        final client = getIt<NetworkClient>();
+        if (client is QueuedNetworkClient) {
+          client.clearPending();
+        }
+      },
+      stopPlaybackAndClearQueue: () async {
+        if (getIt.isRegistered<ContextPlayerControlClient>()) {
+          await getIt<ContextPlayerControlClient>().stop(StopCommand.create());
+        }
+        if (getIt.isRegistered<PlayerQueueBloc>()) {
+          final queueBloc = getIt<PlayerQueueBloc>();
+          queueBloc.dispatch(const QueueUpdatedEvent(PlayerQueue.empty));
+          queueBloc.dispatch(PlayerStateChangedEvent(PlayerState.empty));
+        }
+      },
+      teardownConnectSession: () async {
+        if (getIt.isRegistered<ConnectSessionCoordinator>()) {
+          await getIt<ConnectSessionCoordinator>()
+              .teardownActiveSession(wipeSortingDatabase: true);
+        }
+      },
+      clearPlaylistMemoryCache: () {
+        if (getIt.isRegistered<PlaylistRepository>()) {
+          final repo = getIt<PlaylistRepository>();
+          if (repo is PlaylistRepositoryImpl) {
+            repo.clearMemoryCache();
+          }
+        }
+      },
+      clearLyricsCache: () {
+        if (getIt.isRegistered<LyricsRepository>()) {
+          final repo = getIt<LyricsRepository>();
+          if (repo is ColorLyricsRepositoryImpl) {
+            repo.clearCache();
+          }
+        }
+      },
+    ),
+  );
 
   getIt.registerFactory<AuthBloc>(
     () => AuthBloc(
@@ -367,8 +449,13 @@ Future<void> setupInjection() async {
       refresher: getIt<SpotifyTokenRefresher>(),
       profileFetcher: getIt<SpotifyProfileFetcher>(),
       cacheManager: getIt<AppCacheManager>(),
+      accountVault: getIt<AccountVaultRepository>(),
+      teardownService: getIt<SessionTeardownService>(),
+      runtimeContext: getIt<RuntimeContext>(),
       networkMonitor: getIt<NetworkMonitorService>(),
       initialUser: initialUser,
+      initialOtherAccounts: initialOtherAccounts,
+      initialSavedAccounts: initialSavedAccounts,
     ),
   );
 
@@ -492,7 +579,11 @@ Future<void> setupInjection() async {
           ? getIt<LibraryCache>()
           : null,
       kodiakDecorator: getIt<PlaylistKodiakDecorator>(),
-      currentUsername: '',
+      currentUsernameProvider: () =>
+          switch (getIt<AppCacheManager>().currentUserId) {
+        final String userId => userId,
+        null => '',
+      },
     ),
   );
 

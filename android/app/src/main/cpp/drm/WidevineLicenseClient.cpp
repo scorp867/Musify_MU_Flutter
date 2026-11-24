@@ -355,9 +355,11 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
 
     std::vector<uint8_t> session_id;
     std::vector<uint8_t> challenge;
+    uint64_t start_drm_generation = 0;
 
     {
         std::lock_guard<std::mutex> lock(drm_mutex_);
+        start_drm_generation = drm_generation_.load(std::memory_order_acquire);
         if (!ensureMediaDrmLocked()) {
             return {};
         }
@@ -455,18 +457,23 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
 
     // 4. Execute license POST over C++ libcurl + mbedTLS governed by NativeTrafficController
     // (P1_PlaybackSetup, WaitForOnline), without holding drm_mutex_ across network waits.
+    const network::CancelPredicate effective_cancel_pred =
+        [this, start_drm_generation, &cancel_pred]() -> bool {
+            return drm_generation_.load(std::memory_order_acquire) != start_drm_generation ||
+                   (cancel_pred && cancel_pred());
+        };
     const int attempts_allowed = max_retries > 0 ? max_retries : 1;
     network::HttpResponse license_resp;
     int64_t delay_ms = kBaseBackoffMs;
     int http_attempt = 0;
 
-    while (!cancel_pred || !cancel_pred()) {
+    while (!effective_cancel_pred()) {
         auto permit = network::NativeTrafficController::instance().acquirePermit(
             network::RequestPriority::P1_PlaybackSetup,
             network::OfflinePolicy::WaitForOnline,
             "drm:" + cache_key,
             nullptr,
-            cancel_pred);
+            effective_cancel_pred);
         if (!permit) {
             break;
         }
@@ -487,13 +494,13 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
             break;
         }
 
-        if (cancel_pred && cancel_pred()) {
+        if (effective_cancel_pred()) {
             break;
         }
 
         if (!network::NativeHttpClient::hasActiveNetworkRoute()) {
             // Device went offline mid-request; wait for kernel route restoration without burning retry count.
-            if (!network::NativeTrafficController::instance().waitForOnline(nullptr, cancel_pred)) {
+            if (!network::NativeTrafficController::instance().waitForOnline(nullptr, effective_cancel_pred)) {
                 break;
             }
             continue;
@@ -502,7 +509,7 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
         if (!license_resp.transport_ok) {
             // Transient socket/DNS warm-up right after connectivity restoration; retry without burning HTTP attempt count.
             for (int64_t waited = 0; waited < kBaseBackoffMs; waited += 40) {
-                if (cancel_pred && cancel_pred()) {
+                if (effective_cancel_pred()) {
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -515,7 +522,7 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
             break;
         }
         for (int64_t waited = 0; waited < delay_ms; waited += 40) {
-            if (cancel_pred && cancel_pred()) {
+            if (effective_cancel_pred()) {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -528,8 +535,9 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
         return {};
     }
 
-    if ((cancel_pred && cancel_pred()) || !license_resp.isSuccess() || license_resp.body.empty()) {
-        if (!license_resp.isSuccess()) {
+    if (effective_cancel_pred() || !license_resp.isSuccess() || license_resp.body.empty()) {
+        if (!license_resp.isSuccess() &&
+            drm_generation_.load(std::memory_order_acquire) == start_drm_generation) {
             WV_LOGE("Widevine license exchange did not complete (canceled or failed)");
         }
         closeRawSessionLocked(media_drm_, session_id);
@@ -574,6 +582,25 @@ void WidevineLicenseClient::closeSession(const std::vector<uint8_t>& session_id)
 void WidevineLicenseClient::closeAllSessions() {
     std::lock_guard<std::mutex> lock(drm_mutex_);
     evictAllSessionsLocked();
+}
+
+void WidevineLicenseClient::clearUserState() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cached_url_.clear();
+        expires_at_ = std::chrono::steady_clock::time_point{};
+        url_generation_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    size_t evicted_sessions = 0;
+    {
+        std::lock_guard<std::mutex> lock(drm_mutex_);
+        evicted_sessions = session_lru_.size();
+        drm_generation_.fetch_add(1, std::memory_order_acq_rel);
+        evictAllSessionsLocked();
+    }
+    network::NativeTrafficController::instance().cancelByTagPrefix("drm:");
+    WV_LOGI("Cleared WidevineLicenseClient user state (%zu DRM sessions evicted)",
+            evicted_sessions);
 }
 
 WidevineLicenseContext WidevineLicenseClient::resolveLicenseContext() {
@@ -674,8 +701,10 @@ network::HttpResponse WidevineLicenseClient::executeProvisioningPost(
 
 std::string WidevineLicenseClient::resolveLicenseUrl() {
     const auto now = std::chrono::steady_clock::now();
+    uint64_t start_url_generation = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        start_url_generation = url_generation_.load(std::memory_order_acquire);
         if (!cached_url_.empty() && expires_at_ > now) {
             return cached_url_;
         }
@@ -739,8 +768,10 @@ std::string WidevineLicenseClient::resolveLicenseUrl() {
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            cached_url_ = uri;
-            expires_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(safe_ttl);
+            if (url_generation_.load(std::memory_order_acquire) == start_url_generation) {
+                cached_url_ = uri;
+                expires_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(safe_ttl);
+            }
         }
         permit.complete(network::TransferOutcome::Success);
         WV_LOGI("Resolved Widevine license URL: %s (ttl=%llds)",

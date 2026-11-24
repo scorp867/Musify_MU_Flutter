@@ -52,6 +52,7 @@ class DataPoolImpl implements DataPool {
   Timer? _debounceTimer;
   Timer? _retryDebounceTimer;
   Future<void>? _diskLoadFuture;
+  int _resetEpoch = 0;
   bool _isDisposed = false;
 
   ExtendedMetadataPluginRegistry get _effectiveRegistry {
@@ -110,9 +111,10 @@ class DataPoolImpl implements DataPool {
   Future<void> _loadDiskCache() async {
     final diskCache = _diskCache;
     if (diskCache == null) return;
+    final loadEpoch = _resetEpoch;
 
     final cached = await diskCache.load(_effectiveRegistry);
-    if (cached == null || _isDisposed) return;
+    if (cached == null || _isDisposed || loadEpoch != _resetEpoch) return;
 
     final hydratedCells = <CellKey, Trait>{};
     for (final entry in cached.traits.entries) {
@@ -188,8 +190,9 @@ class DataPoolImpl implements DataPool {
 
     final current = _store[uri];
     if (current != null) {
+      final snapshot = Map<String, Trait>.unmodifiable(current);
       Timer.run(() {
-        if (!controller.isClosed) controller.add(Map.unmodifiable(current));
+        if (!controller.isClosed) controller.add(snapshot);
       });
     }
     return controller.stream;
@@ -257,7 +260,9 @@ class DataPoolImpl implements DataPool {
     required List<String> uris,
     required DataStatement statement,
   }) async {
+    final loadEpoch = _resetEpoch;
     await ensureDiskLoaded();
+    if (_isDisposed || loadEpoch != _resetEpoch) return;
 
     final keysToRequest = <CellKey>{};
 
@@ -391,6 +396,44 @@ class DataPoolImpl implements DataPool {
         traits != null ? Map.unmodifiable(traits) : const <String, Trait>{},
       );
     }
+  }
+
+  @override
+  void resetForUserChange() {
+    if (_isDisposed) return;
+
+    _resetEpoch++;
+    _debounceTimer?.cancel();
+    _debounceTimer = null;
+    _retryDebounceTimer?.cancel();
+    _retryDebounceTimer = null;
+
+    // Cancel any pending debounced disk save before user cache dir switches.
+    _diskCache?.dispose();
+    _diskLoadFuture = null;
+
+    // Dispose active subscription so any in-flight HTTP batches from the
+    // outgoing user are discarded, then re-subscribe for the incoming session.
+    _subscription?.dispose();
+
+    _dataSource.resetForUserChange();
+    _store.clear();
+    _rawPayloads.clear();
+    _resolvedKinds.clear();
+    _pendingBatch.clear();
+    _failedRetryKeys.clear();
+
+    for (final c in _controllers.values) {
+      if (!c.isClosed) {
+        unawaited(c.close());
+      }
+    }
+    _controllers.clear();
+
+    _subscription = _dataSource.subscribe(
+      _onDataSourceUpdated,
+      onNetworkFailure: _onNetworkFailure,
+    );
   }
 
   @override

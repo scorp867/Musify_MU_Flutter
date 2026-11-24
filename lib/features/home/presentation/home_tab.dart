@@ -27,21 +27,40 @@ class HomeTab extends StatelessWidget {
     this.iconVisible = true,
   });
 
+  static (String, String, String?)? _extractHeaderIdentity(AuthState state) =>
+      switch (state) {
+        Authenticated(:final user) => (
+            user.id,
+            user.displayName,
+            user.avatarUrl,
+          ),
+        Unauthenticated() ||
+        Authenticating() ||
+        SwitchingAccount() ||
+        AuthError() =>
+          null,
+      };
+
   @override
   Widget build(BuildContext context) {
-    return Container(
+    return ColoredBox(
       color: const Color(0xFF121212),
       child: SafeArea(
         bottom: false,
         child: BlocBuilder<AuthBloc, AuthState>(
           buildWhen: (prev, curr) =>
-              prev.runtimeType != curr.runtimeType,
+              prev.runtimeType != curr.runtimeType ||
+              _extractHeaderIdentity(prev) != _extractHeaderIdentity(curr),
           builder: (context, authState) {
-            final user = authState is Authenticated
-                ? authState.user
-                : null;
+            final user = switch (authState) {
+              Authenticated(:final user) => user,
+              Unauthenticated() ||
+              Authenticating() ||
+              SwitchingAccount() ||
+              AuthError() =>
+                null,
+            };
 
-            // Build the title row widget (shared across states)
             final titleRow = HomeHeaderTitleRow(
               isOnlineMode: isOnlineMode,
               onMenuPressed: onMenuPressed,
@@ -53,8 +72,6 @@ class HomeTab extends StatelessWidget {
             );
 
             if (isOnlineMode) {
-              // Pass header widgets into OnlineHomeScreen so the feed
-              // can include them as slivers (title scrolls, chips pin).
               return OnlineHomeScreen(
                 headerTitleRow: titleRow,
                 createHomeFeedBloc: createHomeFeedBloc,
@@ -62,7 +79,6 @@ class HomeTab extends StatelessWidget {
               );
             }
 
-            // Offline: header stays fixed above the local music screen.
             return Column(
               children: [
                 titleRow,

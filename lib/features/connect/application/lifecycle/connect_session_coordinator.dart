@@ -339,6 +339,35 @@ final class ConnectSessionCoordinator with WidgetsBindingObserver {
     }
   }
 
+  /// Deterministically tears down the active Connect session and awaits
+  /// completion on the serialized FIFO queue.
+  ///
+  /// Invoked by `SessionTeardownOrchestrator` BEFORE writing the incoming
+  /// account's credentials during an account switch so Connect never clears
+  /// the newly committed account's native auth session.
+  Future<void> teardownActiveSession({bool wipeSortingDatabase = true}) {
+    if (_isDisposed) {
+      return Future<void>.value();
+    }
+    if (!_hasAuthenticatedSession && _state is ConnectSessionIdle) {
+      return _opTail;
+    }
+    _sessionEpoch += 1;
+    final teardownEpoch = _sessionEpoch;
+    _hasAuthenticatedSession = false;
+    _activeUserId = null;
+    _cancelPickerRefreshTimer();
+    return _enqueueOperation(() async {
+      if (_isDisposed || teardownEpoch != _sessionEpoch) {
+        return;
+      }
+      await _teardownSubsystems(wipeSortingDatabase: wipeSortingDatabase);
+      if (!_isDisposed && teardownEpoch == _sessionEpoch) {
+        _emitState(const ConnectSessionIdle());
+      }
+    });
+  }
+
   /// Permanently tears down active Connect subsystems, cancels all timers and
   /// stream subscriptions, removes the lifecycle observer, and closes
   /// [stateStream].
@@ -432,6 +461,7 @@ final class ConnectSessionCoordinator with WidgetsBindingObserver {
           }),
         );
       case Authenticating():
+      case SwitchingAccount():
       case AuthError():
         break;
     }

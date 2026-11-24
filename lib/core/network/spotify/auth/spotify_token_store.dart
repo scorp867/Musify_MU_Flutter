@@ -104,7 +104,12 @@ final Expando<String> _fakeStoreActiveClientIdExpando =
 final Expando<int> _fakeStoreAccessTokenExpiryExpando =
     Expando<int>('SpotifyTokenStore.accessTokenExpiry');
 
-/// Securely persists Spotify auth tokens using platform-level encryption.
+/// Securely persists the currently active Spotify auth session tokens using
+/// platform-level encryption.
+///
+/// Multi-account encrypted storage lives under a separate key
+/// (`spotify_account_vault_v1` in `AccountVaultRepository`) and is NEVER
+/// touched by [clearActiveSession] or [clearAll].
 ///
 /// - Android: AES-256 via EncryptedSharedPreferences
 /// - iOS: Keychain
@@ -230,15 +235,9 @@ class SpotifyTokenStore {
   }) async {
     await _storage.write(key: _kUsername, value: username);
     await _storage.write(key: _kDisplayName, value: displayName);
-    if (avatarUrl != null) {
-      await _storage.write(key: _kAvatarUrl, value: avatarUrl);
-    }
-    if (country != null) {
-      await _storage.write(key: _kCountry, value: country);
-    }
-    if (product != null) {
-      await _storage.write(key: _kProduct, value: product);
-    }
+    await _writeOrDelete(_kAvatarUrl, avatarUrl);
+    await _writeOrDelete(_kCountry, country);
+    await _writeOrDelete(_kProduct, product);
     _notifyChanged();
   }
 
@@ -252,10 +251,10 @@ class SpotifyTokenStore {
         String? product,
       })?> getCachedProfile() async {
     final username = await _storage.read(key: _kUsername);
-    if (username == null) return null;
+    if (username == null || username.trim().isEmpty) return null;
     final rawDisplayName = await _storage.read(key: _kDisplayName);
     final displayName =
-        (rawDisplayName != null && rawDisplayName.isNotEmpty)
+        (rawDisplayName != null && rawDisplayName.trim().isNotEmpty)
             ? rawDisplayName
             : username;
     final avatarUrl = await _storage.read(key: _kAvatarUrl);
@@ -298,9 +297,84 @@ class SpotifyTokenStore {
     _notifyChanged();
   }
 
-  // --- Clear all ---
+  // --- Clear active session ---
 
-  Future<void> clearAll() async {
+  Future<void> clearAll() => _clearActiveSessionInternal(notify: true);
+
+  Future<void> _writeOrDelete(String key, String? value) async {
+    if (value case final nonNull? when nonNull.trim().isNotEmpty) {
+      await _storage.write(key: key, value: nonNull.trim());
+    } else {
+      await _storage.delete(key: key);
+    }
+  }
+
+  /// Atomically replaces all active session keys in a single batch and fires
+  /// [_notifyChanged] ONCE at completion so `NativePlaybackSessionBridge`
+  /// never double-syncs partially written or stale credentials.
+  Future<void> _replaceActiveSessionInternal({
+    required String spDc,
+    required String accessToken,
+    required int accessTokenExpiryMs,
+    required String username,
+    required String displayName,
+    String? activeClientId,
+    String? avatarUrl,
+    String? country,
+    String? product,
+    bool clearClientToken = true,
+  }) async {
+    final normalizedSpDc = normalizeSpDcValue(spDc);
+    if (normalizedSpDc.isEmpty) {
+      throw ArgumentError.value(spDc, 'spDc', 'Must not be empty');
+    }
+    final trimmedToken = accessToken.trim();
+    if (trimmedToken.isEmpty) {
+      throw ArgumentError.value(
+        accessToken,
+        'accessToken',
+        'Must not be empty',
+      );
+    }
+    final trimmedUsername = username.trim();
+    if (trimmedUsername.isEmpty) {
+      throw ArgumentError.value(username, 'username', 'Must not be empty');
+    }
+    final trimmedDisplayName = displayName.trim();
+    if (trimmedDisplayName.isEmpty) {
+      throw ArgumentError.value(
+        displayName,
+        'displayName',
+        'Must not be empty',
+      );
+    }
+
+    await _storage.write(key: _kSpDc, value: normalizedSpDc);
+    await _storage.write(key: _kAccessToken, value: trimmedToken);
+    await _storage.write(
+      key: _kAccessTokenExpiry,
+      value: accessTokenExpiryMs.toString(),
+    );
+    await _writeOrDelete(_kActiveClientId, activeClientId);
+    await _storage.write(key: _kUsername, value: trimmedUsername);
+    await _storage.write(key: _kDisplayName, value: trimmedDisplayName);
+    await _writeOrDelete(_kAvatarUrl, avatarUrl);
+    await _writeOrDelete(_kCountry, country);
+    await _writeOrDelete(_kProduct, product);
+
+    if (clearClientToken) {
+      await _storage.delete(key: _kClientToken);
+      await _storage.delete(key: _kClientTokenExpiry);
+    }
+
+    _notifyChanged();
+  }
+
+  /// Deletes ONLY the 11 active-session keys (never touching multi-account
+  /// encrypted vault storage). Passing `notify: false` allows teardown
+  /// orchestration to wipe active credentials without triggering a spurious
+  /// intermediate native sync before `clearNativeAuthSession()` completes.
+  Future<void> _clearActiveSessionInternal({required bool notify}) async {
     await _storage.delete(key: _kSpDc);
     await _storage.delete(key: _kAccessToken);
     await _storage.delete(key: _kAccessTokenExpiry);
@@ -312,6 +386,32 @@ class SpotifyTokenStore {
     await _storage.delete(key: _kProduct);
     await _storage.delete(key: _kClientToken);
     await _storage.delete(key: _kClientTokenExpiry);
+    if (notify) {
+      _notifyChanged();
+    }
+  }
+
+  Future<void> _saveAccessTokenWithExpiryInternal({
+    required String accessToken,
+    required int accessTokenExpiryMs,
+    String? activeClientId,
+  }) async {
+    final trimmedToken = accessToken.trim();
+    if (trimmedToken.isEmpty) {
+      throw ArgumentError.value(
+        accessToken,
+        'accessToken',
+        'Must not be empty',
+      );
+    }
+    await _storage.write(key: _kAccessToken, value: trimmedToken);
+    await _storage.write(
+      key: _kAccessTokenExpiry,
+      value: accessTokenExpiryMs.toString(),
+    );
+    if (activeClientId case final cid? when cid.trim().isNotEmpty) {
+      await _storage.write(key: _kActiveClientId, value: cid.trim());
+    }
     _notifyChanged();
   }
 
@@ -344,7 +444,8 @@ class SpotifyTokenStore {
   }
 }
 
-/// Coherent client profile and token expiry accessors on [SpotifyTokenStore].
+/// Coherent client profile, token expiry, and atomic session batch operations
+/// on [SpotifyTokenStore].
 ///
 /// Provided via extension so existing test doubles that use
 /// `implements SpotifyTokenStore` remain 100% source-compatible without
@@ -353,9 +454,105 @@ extension SpotifyTokenStoreClientProfileExtension on SpotifyTokenStore {
   bool _isConcreteInstance() {
     try {
       return _isConcreteStore;
-    } on Object {
+    } on NoSuchMethodError {
       return false;
     }
+  }
+
+  /// Atomically writes all active session credentials and profile fields in a
+  /// single batch, emitting `_notifyChanged()` ONCE at completion.
+  Future<void> replaceActiveSession({
+    required String spDc,
+    required String accessToken,
+    required int accessTokenExpiryMs,
+    required String username,
+    required String displayName,
+    String? activeClientId,
+    String? avatarUrl,
+    String? country,
+    String? product,
+    bool clearClientToken = true,
+  }) async {
+    if (_isConcreteInstance()) {
+      await _replaceActiveSessionInternal(
+        spDc: spDc,
+        accessToken: accessToken,
+        accessTokenExpiryMs: accessTokenExpiryMs,
+        username: username,
+        displayName: displayName,
+        activeClientId: activeClientId,
+        avatarUrl: avatarUrl,
+        country: country,
+        product: product,
+        clearClientToken: clearClientToken,
+      );
+      return;
+    }
+    // Compatibility path for non-concrete test doubles implementing SpotifyTokenStore.
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final lifetimeMs =
+        accessTokenExpiryMs > nowMs ? accessTokenExpiryMs - nowMs : 3600000;
+    await saveSpDc(spDc);
+    await saveAccessToken(accessToken, lifetimeMs: lifetimeMs);
+    if (activeClientId case final cid? when cid.trim().isNotEmpty) {
+      await saveActiveClientId(cid);
+    }
+    _fakeStoreAccessTokenExpiryExpando[this] = accessTokenExpiryMs;
+    try {
+      await saveProfile(
+        username: username,
+        displayName: displayName,
+        avatarUrl: avatarUrl,
+        country: country,
+        product: product,
+      );
+    } on UnimplementedError {
+      // Minimal Fake test doubles (e.g. ConnectSessionCoordinator tests) only
+      // stub saveSpDc / saveAccessToken / clearAll.
+    }
+    if (clearClientToken) {
+      try {
+        await deleteClientToken();
+      } on UnimplementedError {
+        // Minimal Fake test double does not stub deleteClientToken.
+      }
+    }
+  }
+
+  /// Atomically updates the active session's access token, exact expiration
+  /// timestamp, and optional `activeClientId`, emitting `_notifyChanged()` ONCE.
+  Future<void> saveAccessTokenWithExpiry({
+    required String accessToken,
+    required int accessTokenExpiryMs,
+    String? activeClientId,
+  }) async {
+    if (_isConcreteInstance()) {
+      await _saveAccessTokenWithExpiryInternal(
+        accessToken: accessToken,
+        accessTokenExpiryMs: accessTokenExpiryMs,
+        activeClientId: activeClientId,
+      );
+      return;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final lifetimeMs =
+        accessTokenExpiryMs > nowMs ? accessTokenExpiryMs - nowMs : 3600000;
+    if (activeClientId case final cid? when cid.trim().isNotEmpty) {
+      await saveActiveClientId(cid);
+    }
+    _fakeStoreAccessTokenExpiryExpando[this] = accessTokenExpiryMs;
+    await saveAccessToken(accessToken, lifetimeMs: lifetimeMs);
+  }
+
+  /// Clears ONLY the active session keys without touching multi-account vault
+  /// storage. Set [notify] to `false` during coordinated teardown to avoid a
+  /// double-sync race before native auth clearing completes.
+  Future<void> clearActiveSession({bool notify = true}) async {
+    if (_isConcreteInstance()) {
+      await _clearActiveSessionInternal(notify: notify);
+      return;
+    }
+    await clearAll();
   }
 
   /// Persists the `clientId` captured from `/api/token` alongside the active

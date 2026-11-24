@@ -50,13 +50,15 @@ void AuthSessionStore::updateSession(const char* access_token,
         if (access_token) creds_.access_token = access_token;
         if (client_token) creds_.client_token = client_token;
         if (sp_dc) creds_.sp_dc = sp_dc;
-        if (country && country[0] != '\0') creds_.country = country;
-        if (catalogue && catalogue[0] != '\0') creds_.catalogue = catalogue;
+        if (country) creds_.country = country;
+        if (catalogue) creds_.catalogue = catalogue;
         if (accept_language && accept_language[0] != '\0') creds_.accept_language = accept_language;
         if (cache_dir && cache_dir[0] != '\0') creds_.cache_dir = cache_dir;
 
-        if (creds_.country.empty()) creds_.country = "US";
-        if (creds_.catalogue.empty()) creds_.catalogue = "free";
+        if (!creds_.access_token.empty()) {
+            if (creds_.country.empty()) creds_.country = "US";
+            if (creds_.catalogue.empty()) creds_.catalogue = "free";
+        }
         if (creds_.accept_language.empty()) creds_.accept_language = "en";
 
         creds_.generation += 1;
@@ -89,6 +91,8 @@ void AuthSessionStore::clearSession() {
         creds_.access_token.clear();
         creds_.client_token.clear();
         creds_.sp_dc.clear();
+        creds_.country.clear();
+        creds_.catalogue.clear();
         creds_.generation += 1;
         snapshot_copy = creds_;
 

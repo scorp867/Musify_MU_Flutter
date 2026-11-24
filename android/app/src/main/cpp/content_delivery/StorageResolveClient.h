@@ -3,6 +3,7 @@
 #include "../network/NativeHttpClient.h"
 #include "../network/NativeTrafficController.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -58,6 +59,10 @@ public:
         network::AcquisitionIntent intent = network::AcquisitionIntent::InteractivePlayback,
         const network::CancelPredicate& cancel_pred = nullptr);
 
+    /// Thread-safely evicts all cached CDN URLs and cancels pending storage-resolve
+    /// permits on logout or account switch.
+    void clearCache();
+
 private:
     struct CachedEntry {
         std::vector<std::string> cdn_urls;
@@ -72,6 +77,7 @@ private:
     network::NativeHttpClient& http_client_;
     std::mutex mutex_;
     std::unordered_map<std::string, CachedEntry> cache_;
+    std::atomic<uint64_t> cache_generation_{0};
 };
 
 } // namespace spotify::content_delivery

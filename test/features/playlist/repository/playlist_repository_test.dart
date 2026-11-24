@@ -277,5 +277,44 @@ void main() {
         expect(opts.playerOptionsOverride.shufflingContext.value, isTrue);
       }
     });
+
+    test('clearMemoryCache clears in-memory playlists and currentUsernameProvider resolves dynamically', () async {
+      var activeUser = 'user_alpha';
+      final dynamicRepo = PlaylistRepositoryImpl(
+        dataClient: dataClient,
+        modificationClient: modificationClient,
+        playClient: playClient,
+        contextPlayerPlayClient: contextPlayerPlayClient,
+        cache: cache,
+        remoteSource: remoteSource,
+        kodiakDecorator: decorator,
+        currentUsernameProvider: () => activeUser,
+      );
+
+      const playlistId = '37i9dQZF1DXcBWIGoYBM5M';
+      const playlistUri = 'spotify:playlist:$playlistId';
+      final bytesA = _createSamplePlaylistBytes('User A Mix');
+      remoteSource.nextResponseBytes = bytesA;
+
+      final first = await dynamicRepo.getPlaylist(playlistUri);
+      expect(first.name, equals('User A Mix'));
+
+      // Clear memory cache and switch remote + dynamic username
+      dynamicRepo.clearMemoryCache();
+      cache.memoryCache.clear();
+      activeUser = 'user_beta';
+      remoteSource.nextResponseBytes = _createSamplePlaylistBytes('User B Mix');
+
+      await dynamicRepo.playPlaylist(playlistUri: playlistUri);
+      final payload = transport.lastPayload;
+      expect(payload, isNotNull);
+      if (payload != null) {
+        final playReq = proto_play.PlayRequest.fromBuffer(payload);
+        expect(
+          playReq.preparePlayRequest.context.metadata['context_description'],
+          equals('User B Mix'),
+        );
+      }
+    });
   });
 }

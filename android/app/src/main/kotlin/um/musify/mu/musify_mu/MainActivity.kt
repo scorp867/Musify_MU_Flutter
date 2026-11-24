@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.webkit.CookieManager
+import android.webkit.WebStorage
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -16,6 +17,7 @@ import um.musify.mu.musify_mu.connect.DeviceEnvironmentBridge
 import um.musify.mu.musify_mu.connect.SystemVolumeBridge
 import um.musify.mu.musify_mu.vault.VaultHardwareKeyStoreBridge
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterFragmentActivity() {
     private var vaultBridge: VaultHardwareKeyStoreBridge? = null
@@ -24,6 +26,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var systemVolumeBridge: SystemVolumeBridge? = null
     private var connectNsdDiscovery: ConnectNsdDiscovery? = null
 
+    private var cookieChannel: MethodChannel? = null
     private var screenPrivacyChannel: MethodChannel? = null
     private var localArtworkChannel: MethodChannel? = null
     private val artworkExecutor = Executors.newFixedThreadPool(2)
@@ -98,10 +101,12 @@ class MainActivity : FlutterFragmentActivity() {
         nsdBridge.register(messenger)
         connectNsdDiscovery = nsdBridge
 
-        // Cookie method channel - reads HttpOnly cookies via Android's native CookieManager.
-        MethodChannel(messenger, COOKIE_CHANNEL)
-            .setMethodCallHandler { call, result ->
-                if (call.method == "getCookies") {
+        // Cookie method channel - reads HttpOnly cookies and clears WebView session deterministically.
+        cookieChannel?.setMethodCallHandler(null)
+        val cookiesChannel = MethodChannel(messenger, COOKIE_CHANNEL)
+        cookiesChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getCookies" -> {
                     val url = call.arguments as? String
                     if (url != null) {
                         try {
@@ -114,10 +119,12 @@ class MainActivity : FlutterFragmentActivity() {
                     } else {
                         result.error("INVALID_URL", "URL argument is required", null)
                     }
-                } else {
-                    result.notImplemented()
                 }
+                "clearWebSession" -> clearWebSessionOnUiThread(result)
+                else -> result.notImplemented()
             }
+        }
+        cookieChannel = cookiesChannel
 
         // Register Screen Privacy Method Channel
         val privacyChannel = MethodChannel(messenger, SCREEN_PRIVACY_CHANNEL)
@@ -273,12 +280,65 @@ class MainActivity : FlutterFragmentActivity() {
         detachConnectBridges()
         vaultBridge?.detach()
         vaultBridge = null
+        cookieChannel?.setMethodCallHandler(null)
+        cookieChannel = null
         screenPrivacyChannel?.setMethodCallHandler(null)
         screenPrivacyChannel = null
         localArtworkChannel?.setMethodCallHandler(null)
         localArtworkChannel = null
         unregisterObserver()
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun clearWebSessionOnUiThread(result: MethodChannel.Result) {
+        val replied = AtomicBoolean(false)
+        val mainHandler = Handler(Looper.getMainLooper())
+        runOnUiThread {
+            try {
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.removeAllCookies { _ ->
+                    val finalizeClear = Runnable {
+                        if (!replied.compareAndSet(false, true)) {
+                            return@Runnable
+                        }
+                        try {
+                            cookieManager.flush()
+                            WebStorage.getInstance().deleteAllData()
+                            result.success(true)
+                        } catch (e: Exception) {
+                            android.util.Log.e(
+                                "MainActivity",
+                                "Failed to finalize clearWebSession: ${e.message}",
+                                e
+                            )
+                            result.error(
+                                "CLEAR_WEB_SESSION_ERROR",
+                                e.message ?: "Failed to clear WebView session",
+                                null
+                            )
+                        }
+                    }
+                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                        finalizeClear.run()
+                    } else {
+                        mainHandler.post(finalizeClear)
+                    }
+                }
+            } catch (e: Exception) {
+                if (replied.compareAndSet(false, true)) {
+                    android.util.Log.e(
+                        "MainActivity",
+                        "Failed to start clearWebSession: ${e.message}",
+                        e
+                    )
+                    result.error(
+                        "CLEAR_WEB_SESSION_ERROR",
+                        e.message ?: "Failed to clear WebView session",
+                        null
+                    )
+                }
+            }
+        }
     }
 
     private fun detachConnectBridges() {
@@ -389,6 +449,8 @@ class MainActivity : FlutterFragmentActivity() {
             artworkCache.evictAll()
         }
         artworkExecutor.shutdownNow()
+        cookieChannel?.setMethodCallHandler(null)
+        cookieChannel = null
         screenPrivacyChannel?.setMethodCallHandler(null)
         screenPrivacyChannel = null
         vaultBridge?.detach()

@@ -3,18 +3,23 @@ import 'dart:async';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:musify_mu/core/cache/app_cache_manager.dart';
+import 'package:musify_mu/core/config/runtime_context.dart';
 import 'package:musify_mu/core/network/spotify/auth/spotify_token_refresher.dart';
 import 'package:musify_mu/core/network/spotify/auth/spotify_token_store.dart';
 import 'package:musify_mu/core/network/status/network_monitor_service.dart';
 import 'package:musify_mu/core/network/status/network_status.dart';
 import 'package:musify_mu/features/auth/application/auth_bloc.dart';
 import 'package:musify_mu/features/auth/application/auth_event.dart';
+import 'package:musify_mu/features/auth/data/account_vault_repository.dart';
 import 'package:musify_mu/features/auth/data/spotify_profile_fetcher.dart';
 import 'package:musify_mu/features/auth/domain/entities/auth_state.dart';
+import 'package:musify_mu/features/auth/domain/entities/saved_account.dart';
+import 'package:musify_mu/features/auth/domain/entities/session_end_reason.dart';
 import 'package:musify_mu/features/auth/domain/entities/spotify_user.dart';
+import 'package:musify_mu/features/auth/domain/interfaces/session_teardown_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-final class _InMemorySecureStorage extends Fake
+final class InMemorySecureStorage extends Fake
     implements FlutterSecureStorage {
   final Map<String, String> data = <String, String>{};
 
@@ -64,12 +69,15 @@ final class _InMemorySecureStorage extends Fake
 }
 
 class FakeTokenStore extends SpotifyTokenStore {
-  final _InMemorySecureStorage _backing;
+  final InMemorySecureStorage _backing;
   bool? tokenExpiredOverride;
 
-  FakeTokenStore() : this._(_InMemorySecureStorage());
+  FakeTokenStore({InMemorySecureStorage? backing})
+      : this._(backing ?? InMemorySecureStorage());
 
   FakeTokenStore._(this._backing) : super(storage: _backing);
+
+  InMemorySecureStorage get backing => _backing;
 
   bool get tokenExpired => switch (tokenExpiredOverride) {
         final v? => v,
@@ -100,11 +108,13 @@ class FakeTokenStore extends SpotifyTokenStore {
   }
 }
 
-class FakeTokenRefresher implements SpotifyTokenRefresher {
+class FakeTokenRefresher implements SpotifyTokenRefresher, SpDcTokenRefresher {
   final FakeTokenStore? tokenStore;
   int refreshCallCount = 0;
+  final List<String> refreshedSpDcs = <String>[];
   String? refreshReturnValue = 'new_refreshed_token';
   int? nextExpiryEpochMs;
+  TokenRefreshOutcome Function(String rawSpDc)? outcomeProvider;
 
   FakeTokenRefresher({this.tokenStore});
 
@@ -122,11 +132,108 @@ class FakeTokenRefresher implements SpotifyTokenRefresher {
     }
     return token;
   }
+
+  @override
+  Future<TokenRefreshOutcome> refreshForSpDc(String rawSpDc) async {
+    refreshCallCount += 1;
+    final normalized = SpotifyTokenStore.normalizeSpDcValue(rawSpDc);
+    refreshedSpDcs.add(normalized);
+    if (outcomeProvider case final provider?) {
+      return provider(normalized);
+    }
+    final token = refreshReturnValue;
+    if (token == null || token.isEmpty) {
+      return const TokenRefreshTransientFailure(reason: 'Stubbed null refresh');
+    }
+    final expiryMs = switch (nextExpiryEpochMs) {
+      final int provided => provided,
+      null => DateTime.now().millisecondsSinceEpoch + 3600000,
+    };
+    if (tokenStore case final store?) {
+      store.tokenExpiredOverride = false;
+    }
+    return TokenRefreshSuccess(
+      accessToken: token,
+      accessTokenExpiryMs: expiryMs,
+      normalizedSpDc: normalized,
+      clientId: AuthClientProfileConfig.webPlayerClientId,
+    );
+  }
 }
 
-class FakeProfileFetcher implements SpotifyProfileFetcher {
+class FakeProfileFetcher
+    implements SpotifyProfileFetcher, TokenProfileFetcher {
+  SpotifyUser? nextProfile;
+  SpotifyUser? Function(String accessToken)? profileByToken;
+  int fetchProfileCalls = 0;
+  final List<String> fetchedWithTokens = <String>[];
+
   @override
-  Future<SpotifyUser?> fetchProfile() async => null;
+  Future<SpotifyUser?> fetchProfile() async {
+    fetchProfileCalls += 1;
+    return nextProfile;
+  }
+
+  @override
+  Future<SpotifyUser?> fetchProfileWithToken(String accessToken) async {
+    fetchedWithTokens.add(accessToken);
+    if (profileByToken case final resolver?) {
+      return resolver(accessToken);
+    }
+    return nextProfile;
+  }
+}
+
+final class RecordedTeardownCall {
+  final SessionEndReason reason;
+  final String? outgoingUserId;
+
+  const RecordedTeardownCall({
+    required this.reason,
+    required this.outgoingUserId,
+  });
+}
+
+final class FakeSessionTeardownService implements SessionTeardownService {
+  final SpotifyTokenStore tokenStore;
+  final AccountVaultRepository accountVault;
+  final RuntimeContext runtimeContext;
+
+  int clearWebSessionCalls = 0;
+  final List<RecordedTeardownCall> teardownCalls = <RecordedTeardownCall>[];
+  final List<String> purgedDiskUserIds = <String>[];
+
+  FakeSessionTeardownService({
+    required this.tokenStore,
+    required this.accountVault,
+    required this.runtimeContext,
+  });
+
+  @override
+  Future<void> clearWebSessionOnly() async {
+    clearWebSessionCalls += 1;
+  }
+
+  @override
+  Future<void> teardown({
+    required SessionEndReason reason,
+    required String? outgoingUserId,
+  }) async {
+    teardownCalls.add(
+      RecordedTeardownCall(reason: reason, outgoingUserId: outgoingUserId),
+    );
+    clearWebSessionCalls += 1;
+    await tokenStore.clearActiveSession(notify: false);
+    if (reason.purgesAccountFromVault && outgoingUserId != null) {
+      await accountVault.removeAccount(outgoingUserId);
+      purgedDiskUserIds.add(outgoingUserId);
+    }
+  }
+
+  @override
+  Future<void> purgeUserDiskCache(String userId) async {
+    purgedDiskUserIds.add(userId);
+  }
 }
 
 class FakeNetworkMonitor implements NetworkMonitorService {
@@ -199,15 +306,71 @@ final class _AuthTestHarness {
   final FakeTokenRefresher refresher;
   final FakeProfileFetcher profileFetcher;
   final AppCacheManager cacheManager;
+  final AccountVaultRepository accountVault;
+  final FakeSessionTeardownService teardownService;
+  final RuntimeContext runtimeContext;
   final FakeNetworkMonitor networkMonitor;
+  int nowMs;
 
-  const _AuthTestHarness({
+  _AuthTestHarness({
     required this.tokenStore,
     required this.refresher,
     required this.profileFetcher,
     required this.cacheManager,
+    required this.accountVault,
+    required this.teardownService,
+    required this.runtimeContext,
     required this.networkMonitor,
+    this.nowMs = 1700000000000,
   });
+
+  AuthBloc createBloc({
+    SpotifyUser? initialUser,
+    List<SavedAccount> initialOtherAccounts = const <SavedAccount>[],
+    List<SavedAccount> initialSavedAccounts = const <SavedAccount>[],
+    bool withVault = true,
+  }) {
+    return AuthBloc(
+      tokenStore: tokenStore,
+      refresher: refresher,
+      profileFetcher: profileFetcher,
+      cacheManager: cacheManager,
+      accountVault: withVault ? accountVault : null,
+      teardownService: withVault ? teardownService : null,
+      runtimeContext: runtimeContext,
+      networkMonitor: networkMonitor,
+      initialUser: initialUser,
+      initialOtherAccounts: initialOtherAccounts,
+      initialSavedAccounts: initialSavedAccounts,
+      nowMsProvider: () => nowMs,
+    );
+  }
+}
+
+StoredAccountRecord _seedRecord({
+  required String userId,
+  required String displayName,
+  required String spDc,
+  required int lastAccessMs,
+  String? accessToken,
+  int? accessTokenExpiryMs,
+  String? country,
+  String? product,
+  int? lastProfileRefreshMs,
+}) {
+  return StoredAccountRecord.validated(
+    account: SavedAccount.validated(
+      userId: userId,
+      displayName: displayName,
+      country: country,
+      product: product,
+      lastAccessTimestampMs: lastAccessMs,
+      lastProfileRefreshTimestampMs: lastProfileRefreshMs,
+    ),
+    spDc: spDc,
+    accessToken: accessToken,
+    accessTokenExpiryMs: accessTokenExpiryMs,
+  );
 }
 
 void main() {
@@ -225,15 +388,33 @@ void main() {
     }
 
     setUp(() {
-      final tokenStore = FakeTokenStore();
+      final storage = InMemorySecureStorage();
+      final tokenStore = FakeTokenStore(backing: storage);
       final refresher = FakeTokenRefresher(tokenStore: tokenStore);
-      activeHarness = _AuthTestHarness(
+      final runtimeContext = RuntimeContext();
+      var currentNow = 1700000000000;
+      late final _AuthTestHarness created;
+      final vault = AccountVaultRepository(
+        storage: storage,
+        nowMsProvider: () => created.nowMs,
+      );
+      final teardownService = FakeSessionTeardownService(
+        tokenStore: tokenStore,
+        accountVault: vault,
+        runtimeContext: runtimeContext,
+      );
+      created = _AuthTestHarness(
         tokenStore: tokenStore,
         refresher: refresher,
         profileFetcher: FakeProfileFetcher(),
         cacheManager: AppCacheManager(),
+        accountVault: vault,
+        teardownService: teardownService,
+        runtimeContext: runtimeContext,
         networkMonitor: FakeNetworkMonitor(),
+        nowMs: currentNow,
       );
+      activeHarness = created;
     });
 
     tearDown(() {
@@ -246,14 +427,7 @@ void main() {
     test('initial state is Authenticated directly if initialUser is passed (no flash)', () async {
       final h = harness();
       const initialUser = SpotifyUser(id: 'test_user', displayName: 'Test User');
-      final bloc = AuthBloc(
-        tokenStore: h.tokenStore,
-        refresher: h.refresher,
-        profileFetcher: h.profileFetcher,
-        cacheManager: h.cacheManager,
-        networkMonitor: h.networkMonitor,
-        initialUser: initialUser,
-      );
+      final bloc = h.createBloc(initialUser: initialUser);
 
       expect(bloc.state, isA<Authenticated>());
       expect((bloc.state as Authenticated).user.id, equals('test_user'));
@@ -269,13 +443,7 @@ void main() {
       );
       h.tokenStore.tokenExpired = true;
 
-      final bloc = AuthBloc(
-        tokenStore: h.tokenStore,
-        refresher: h.refresher,
-        profileFetcher: h.profileFetcher,
-        cacheManager: h.cacheManager,
-        networkMonitor: h.networkMonitor,
-      );
+      final bloc = h.createBloc();
 
       final states = <AuthState>[];
       final sub = bloc.stream.listen(states.add);
@@ -287,6 +455,10 @@ void main() {
       expect(bloc.state, isA<Authenticated>());
       expect((bloc.state as Authenticated).user.id, equals('user_123'));
       expect(h.refresher.refreshCallCount, equals(1));
+      // Also transparently migrated into encrypted multi-account vault!
+      final migrated = await h.accountVault.getRecord('user_123');
+      expect(migrated, isNotNull);
+      expect(migrated?.account.displayName, equals('Cached Name'));
 
       await sub.cancel();
       await bloc.close();
@@ -298,14 +470,7 @@ void main() {
           SpotifyUser(id: 'user_123', displayName: 'Cached Name');
       h.tokenStore.tokenExpired = true;
 
-      final bloc = AuthBloc(
-        tokenStore: h.tokenStore,
-        refresher: h.refresher,
-        profileFetcher: h.profileFetcher,
-        cacheManager: h.cacheManager,
-        networkMonitor: h.networkMonitor,
-        initialUser: initialUser,
-      );
+      final bloc = h.createBloc(initialUser: initialUser);
 
       expect(h.refresher.refreshCallCount, equals(0));
 
@@ -320,13 +485,11 @@ void main() {
     test('computeRefreshDelay calculates dynamic delay from expiresAtMs minus 5m lead window', () {
       const nowMs = 1700000000000;
 
-      // Null expiresAtMs -> fallbackRefreshDelay (50m)
       expect(
         AuthBloc.computeRefreshDelay(expiresAtMs: null, nowMs: nowMs),
         equals(AuthBloc.fallbackRefreshDelay),
       );
 
-      // 35 minutes until expiry -> 35m - 5m lead = 30m delay
       final thirtyFiveMinLater =
           nowMs + const Duration(minutes: 35).inMilliseconds;
       expect(
@@ -337,14 +500,12 @@ void main() {
         equals(const Duration(minutes: 30)),
       );
 
-      // Within 5m lead window (e.g. 2m until expiry) -> minimumRefreshDelay (30s)
       final twoMinLater = nowMs + const Duration(minutes: 2).inMilliseconds;
       expect(
         AuthBloc.computeRefreshDelay(expiresAtMs: twoMinLater, nowMs: nowMs),
         equals(AuthBloc.minimumRefreshDelay),
       );
 
-      // Already expired -> minimumRefreshDelay (30s)
       expect(
         AuthBloc.computeRefreshDelay(expiresAtMs: nowMs - 5000, nowMs: nowMs),
         equals(AuthBloc.minimumRefreshDelay),
@@ -354,6 +515,7 @@ void main() {
     test('proactively schedules and executes token refresh from persisted expiresAtMs', () async {
       final h = harness();
       const baseNowMs = 1700000000000;
+      h.nowMs = baseNowMs;
       final capturedTimers = <_CapturedTimer>[];
 
       await runZoned<Future<void>>(
@@ -364,45 +526,39 @@ void main() {
             displayName: 'Timer User',
           );
           await h.tokenStore.saveAccessToken('initial_token');
-          // Persisted expiry is baseNowMs + 10m -> refresh delay = 10m - 5m = 5m
           h.tokenStore.setRawExpiryMs(
             baseNowMs + const Duration(minutes: 10).inMilliseconds,
           );
           h.tokenStore.tokenExpiredOverride = false;
 
-          final bloc = AuthBloc(
-            tokenStore: h.tokenStore,
-            refresher: h.refresher,
-            profileFetcher: h.profileFetcher,
-            cacheManager: h.cacheManager,
-            networkMonitor: h.networkMonitor,
-            nowMsProvider: () => baseNowMs,
-          );
+          final bloc = h.createBloc();
 
-          // Cold start with valid token schedules dynamic 5m refresh timer
           bloc.add(const AuthSessionRestored());
           await pumpEventQueue();
 
           expect(bloc.state, isA<Authenticated>());
           expect(h.refresher.refreshCallCount, equals(0));
           expect(capturedTimers, hasLength(1));
-          expect(capturedTimers.first.duration, equals(const Duration(minutes: 5)));
+          expect(
+            capturedTimers.first.duration,
+            equals(const Duration(minutes: 5)),
+          );
           expect(capturedTimers.first.isActive, isTrue);
 
-          // Next refresh returns expiry 65m ahead -> reschedule delay = 60m
           h.refresher.nextExpiryEpochMs =
               baseNowMs + const Duration(minutes: 65).inMilliseconds;
 
-          // Fire the 5m timer -> refreshes token and schedules 60m timer
           capturedTimers.first.fire();
           await pumpEventQueue();
 
           expect(h.refresher.refreshCallCount, equals(1));
           expect(capturedTimers, hasLength(2));
-          expect(capturedTimers[1].duration, equals(const Duration(minutes: 60)));
+          expect(
+            capturedTimers[1].duration,
+            equals(const Duration(minutes: 60)),
+          );
           expect(capturedTimers[1].isActive, isTrue);
 
-          // Logout cancels scheduled refresh timer and clears store
           bloc.add(const AuthLogoutRequested());
           await pumpEventQueue();
 
@@ -424,6 +580,502 @@ void main() {
           },
         ),
       );
+    });
+  });
+
+  group('AuthBloc Spotify-parity Multi-Account Switching & Logout', () {
+    _AuthTestHarness? activeHarness;
+
+    _AuthTestHarness harness() {
+      if (activeHarness case final h?) {
+        return h;
+      }
+      throw StateError('Harness not initialized');
+    }
+
+    setUp(() {
+      final storage = InMemorySecureStorage();
+      final tokenStore = FakeTokenStore(backing: storage);
+      final refresher = FakeTokenRefresher(tokenStore: tokenStore);
+      final runtimeContext = RuntimeContext();
+      late final _AuthTestHarness created;
+      final vault = AccountVaultRepository(
+        storage: storage,
+        nowMsProvider: () => created.nowMs,
+      );
+      final teardownService = FakeSessionTeardownService(
+        tokenStore: tokenStore,
+        accountVault: vault,
+        runtimeContext: runtimeContext,
+      );
+      created = _AuthTestHarness(
+        tokenStore: tokenStore,
+        refresher: refresher,
+        profileFetcher: FakeProfileFetcher(),
+        cacheManager: AppCacheManager(),
+        accountVault: vault,
+        teardownService: teardownService,
+        runtimeContext: runtimeContext,
+        networkMonitor: FakeNetworkMonitor(),
+      );
+      activeHarness = created;
+    });
+
+    tearDown(() {
+      if (activeHarness case final h?) {
+        h.networkMonitor.dispose();
+      }
+      activeHarness = null;
+    });
+
+    test('Normal Logout removes ONLY active account, purges its cache, and preserves other saved accounts for Account Picker', () async {
+      final h = harness();
+      final recordA = _seedRecord(
+        userId: 'alice',
+        displayName: 'Alice',
+        spDc: 'AQB_ALICE_COOKIE_123456',
+        lastAccessMs: 2000,
+      );
+      final recordB = _seedRecord(
+        userId: 'bob',
+        displayName: 'Bob',
+        spDc: 'AQB_BOB_COOKIE_654321',
+        lastAccessMs: 1000,
+      );
+      await h.accountVault.upsertAccount(recordA);
+      await h.accountVault.upsertAccount(recordB);
+      await h.tokenStore.replaceActiveSession(
+        spDc: recordA.spDc,
+        accessToken: 'TOKEN_A',
+        accessTokenExpiryMs: h.nowMs + 3600000,
+        username: 'alice',
+        displayName: 'Alice',
+      );
+
+      final bloc = h.createBloc(
+        initialUser: recordA.account.toSpotifyUser(),
+        initialOtherAccounts: <SavedAccount>[recordB.account],
+      );
+
+      bloc.add(const AuthLogoutRequested());
+      await pumpEventQueue();
+
+      expect(h.teardownService.teardownCalls, hasLength(1));
+      expect(
+        h.teardownService.teardownCalls.single.reason,
+        equals(SessionEndReason.userInitiatedLogout),
+      );
+      expect(
+        h.teardownService.teardownCalls.single.outgoingUserId,
+        equals('alice'),
+      );
+      expect(h.teardownService.purgedDiskUserIds, equals(<String>['alice']));
+      expect(await h.accountVault.getRecord('alice'), isNull);
+      expect(await h.accountVault.getRecord('bob'), isNotNull);
+
+      expect(bloc.state, isA<Unauthenticated>());
+      if (bloc.state case final Unauthenticated unauth) {
+        expect(unauth.hasSavedAccounts, isTrue);
+        expect(
+          unauth.savedAccounts.map((a) => a.userId).toList(),
+          equals(<String>['bob']),
+        );
+      }
+
+      await bloc.close();
+    });
+
+    test('Normal Logout with last remaining account emits Unauthenticated(savedAccounts: empty) for Welcome screen', () async {
+      final h = harness();
+      final recordA = _seedRecord(
+        userId: 'alice',
+        displayName: 'Alice',
+        spDc: 'AQB_ALICE_COOKIE_123456',
+        lastAccessMs: 2000,
+      );
+      await h.accountVault.upsertAccount(recordA);
+
+      final bloc = h.createBloc(initialUser: recordA.account.toSpotifyUser());
+
+      bloc.add(const AuthLogoutRequested());
+      await pumpEventQueue();
+
+      expect(bloc.state, isA<Unauthenticated>());
+      if (bloc.state case final Unauthenticated unauth) {
+        expect(unauth.hasSavedAccounts, isFalse);
+        expect(unauth.savedAccounts, isEmpty);
+      }
+
+      await bloc.close();
+    });
+
+    test('Account Switch A -> B validates B BEFORE tearing down A, keeps A in vault & cache, writes B atomically once, and emits switch announcement', () async {
+      final h = harness();
+      h.nowMs = 1700000500000;
+      final recordA = _seedRecord(
+        userId: 'alice',
+        displayName: 'Alice',
+        spDc: 'AQB_ALICE_COOKIE_123456',
+        lastAccessMs: 1700000100000,
+        country: 'US',
+        product: 'premium',
+        lastProfileRefreshMs: 1700000490000,
+      );
+      final recordB = _seedRecord(
+        userId: 'bob',
+        displayName: 'Bob',
+        spDc: 'AQB_BOB_COOKIE_654321',
+        lastAccessMs: 1700000200000,
+        country: 'GB',
+        product: 'free',
+        lastProfileRefreshMs: 1700000490000,
+      );
+      await h.accountVault.upsertAccount(recordA);
+      await h.accountVault.upsertAccount(recordB);
+      await h.tokenStore.replaceActiveSession(
+        spDc: recordA.spDc,
+        accessToken: 'TOKEN_A',
+        accessTokenExpiryMs: h.nowMs + 3600000,
+        username: 'alice',
+        displayName: 'Alice',
+        country: 'US',
+        product: 'premium',
+      );
+
+      final callOrder = <String>[];
+      h.refresher.outcomeProvider = (rawSpDc) {
+        callOrder.add('refresh:$rawSpDc');
+        // Teardown must NOT have occurred yet!
+        expect(h.teardownService.teardownCalls, isEmpty);
+        return TokenRefreshSuccess(
+          accessToken: 'FRESH_TOKEN_B',
+          accessTokenExpiryMs: h.nowMs + 3600000,
+          normalizedSpDc: rawSpDc,
+          clientId: AuthClientProfileConfig.webPlayerClientId,
+        );
+      };
+
+      var storeNotifyCount = 0;
+      String? cacheUserAtNotify;
+      h.tokenStore.addChangeListener(() {
+        storeNotifyCount += 1;
+        cacheUserAtNotify = h.cacheManager.currentUserId;
+        callOrder.add('store_notify');
+      });
+
+      final bloc = h.createBloc(
+        initialUser: recordA.account.toSpotifyUser(),
+        initialOtherAccounts: <SavedAccount>[recordB.account],
+      );
+      final emitted = <AuthState>[];
+      final sub = bloc.stream.listen(emitted.add);
+
+      bloc.add(const AuthSwitchAccountRequested(targetUserId: 'bob'));
+      await pumpEventQueue();
+
+      expect(emitted.first, isA<SwitchingAccount>());
+      if (emitted.first case final SwitchingAccount switching) {
+        expect(switching.targetAccount.userId, equals('bob'));
+        expect(switching.previousUser?.id, equals('alice'));
+      }
+
+      expect(bloc.state, isA<Authenticated>());
+      if (bloc.state case final Authenticated auth) {
+        expect(auth.user.id, equals('bob'));
+        expect(auth.user.displayName, equals('Bob'));
+        expect(auth.switchAnnouncementName, equals('Bob'));
+        expect(auth.switchAnnouncementId, equals(1));
+        expect(
+          auth.otherAccounts.map((a) => a.userId).toList(),
+          equals(<String>['alice']),
+        );
+      }
+
+      // Teardown ran with accountSwitching (A kept in vault AND disk cache kept!).
+      expect(h.teardownService.teardownCalls, hasLength(1));
+      expect(
+        h.teardownService.teardownCalls.single.reason,
+        equals(SessionEndReason.accountSwitching),
+      );
+      expect(h.teardownService.purgedDiskUserIds, isEmpty);
+      expect(await h.accountVault.getRecord('alice'), isNotNull);
+      expect(await h.accountVault.getRecord('bob'), isNotNull);
+      expect(
+        (await h.accountVault.getRecord('alice'))?.account.lastAccessTimestampMs,
+        equals(h.nowMs),
+      );
+
+      // Atomic batch write emitted exactly ONE store change notification,
+      // and AppCacheManager was already bound to Account B when it fired!
+      expect(storeNotifyCount, equals(1));
+      expect(cacheUserAtNotify, equals('bob'));
+      expect(
+        callOrder,
+        equals(<String>['refresh:AQB_BOB_COOKIE_654321', 'store_notify']),
+      );
+      expect(await h.tokenStore.getAccessToken(), equals('FRESH_TOKEN_B'));
+      expect(h.runtimeContext.country, equals('GB'));
+      expect(h.runtimeContext.catalogue, equals('free'));
+
+      await sub.cancel();
+      await bloc.close();
+    });
+
+    test('Account Switch target PermanentAuthFailure prunes ONLY target B and recovers to A without tearing down A', () async {
+      final h = harness();
+      final recordA = _seedRecord(
+        userId: 'alice',
+        displayName: 'Alice',
+        spDc: 'AQB_ALICE_COOKIE_123456',
+        lastAccessMs: 2000,
+      );
+      final recordB = _seedRecord(
+        userId: 'bob',
+        displayName: 'Bob',
+        spDc: 'AQB_BOB_REVOKED_COOKIE',
+        lastAccessMs: 1000,
+      );
+      await h.accountVault.upsertAccount(recordA);
+      await h.accountVault.upsertAccount(recordB);
+      await h.tokenStore.replaceActiveSession(
+        spDc: recordA.spDc,
+        accessToken: 'TOKEN_A',
+        accessTokenExpiryMs: h.nowMs + 3600000,
+        username: 'alice',
+        displayName: 'Alice',
+      );
+
+      h.refresher.outcomeProvider = (_) => const TokenRefreshPermanentFailure(
+            reason: 'HTTP 401',
+            statusCode: 401,
+          );
+
+      final bloc = h.createBloc(
+        initialUser: recordA.account.toSpotifyUser(),
+        initialOtherAccounts: <SavedAccount>[recordB.account],
+      );
+
+      bloc.add(const AuthSwitchAccountRequested(targetUserId: 'bob'));
+      await pumpEventQueue();
+
+      // Outgoing Account A was NEVER torn down and its tokens remain intact!
+      expect(h.teardownService.teardownCalls, isEmpty);
+      expect(await h.tokenStore.getAccessToken(), equals('TOKEN_A'));
+
+      // Target B was pruned from vault and disk cache purged.
+      expect(await h.accountVault.getRecord('bob'), isNull);
+      expect(await h.accountVault.getRecord('alice'), isNotNull);
+      expect(h.teardownService.purgedDiskUserIds, equals(<String>['bob']));
+
+      expect(bloc.state, isA<Authenticated>());
+      if (bloc.state case final Authenticated auth) {
+        expect(auth.user.id, equals('alice'));
+        expect(auth.otherAccounts, isEmpty);
+        expect(auth.transientErrorMessage, contains('Bob'));
+        expect(auth.transientErrorId, equals(1));
+      }
+
+      await bloc.close();
+    });
+
+    test('Account Switch target TransientNetworkFailure keeps B in vault and recovers cleanly with offline message', () async {
+      final h = harness();
+      final recordA = _seedRecord(
+        userId: 'alice',
+        displayName: 'Alice',
+        spDc: 'AQB_ALICE_COOKIE_123456',
+        lastAccessMs: 2000,
+      );
+      final recordB = _seedRecord(
+        userId: 'bob',
+        displayName: 'Bob',
+        spDc: 'AQB_BOB_COOKIE_654321',
+        lastAccessMs: 1000,
+      );
+      await h.accountVault.upsertAccount(recordA);
+      await h.accountVault.upsertAccount(recordB);
+
+      h.refresher.outcomeProvider = (_) =>
+          const TokenRefreshTransientFailure(reason: 'SocketException');
+
+      final bloc = h.createBloc(
+        initialUser: recordA.account.toSpotifyUser(),
+        initialOtherAccounts: <SavedAccount>[recordB.account],
+      );
+
+      bloc.add(const AuthSwitchAccountRequested(targetUserId: 'bob'));
+      await pumpEventQueue();
+
+      expect(h.teardownService.teardownCalls, isEmpty);
+      expect(h.teardownService.purgedDiskUserIds, isEmpty);
+      expect(await h.accountVault.getRecord('bob'), isNotNull);
+
+      expect(bloc.state, isA<Authenticated>());
+      if (bloc.state case final Authenticated auth) {
+        expect(auth.user.id, equals('alice'));
+        expect(
+          auth.otherAccounts.map((a) => a.userId).toList(),
+          equals(<String>['bob']),
+        );
+        expect(auth.transientErrorMessage, equals('No internet connection'));
+      }
+
+      await bloc.close();
+    });
+
+    test('Add Account preserves outgoing Account A and recovers seamlessly on AuthLoginCancelled', () async {
+      final h = harness();
+      final recordA = _seedRecord(
+        userId: 'alice',
+        displayName: 'Alice',
+        spDc: 'AQB_ALICE_COOKIE_123456',
+        lastAccessMs: 1000,
+      );
+      await h.accountVault.upsertAccount(recordA);
+      await h.tokenStore.replaceActiveSession(
+        spDc: recordA.spDc,
+        accessToken: 'TOKEN_A',
+        accessTokenExpiryMs: h.nowMs + 3600000,
+        username: 'alice',
+        displayName: 'Alice',
+      );
+
+      final bloc = h.createBloc(initialUser: recordA.account.toSpotifyUser());
+
+      bloc.add(const AuthAddAccountRequested());
+      await pumpEventQueue();
+
+      expect(h.teardownService.clearWebSessionCalls, equals(1));
+      expect(h.teardownService.teardownCalls, isEmpty);
+      expect(bloc.state, isA<Authenticating>());
+      if (bloc.state case final Authenticating auth) {
+        expect(auth.isAddingAccount, isTrue);
+        expect(auth.isExchangingTokens, isFalse);
+        expect(auth.previousUser?.id, equals('alice'));
+      }
+
+      // User cancels WebView -> seamless recovery back to Alice!
+      bloc.add(const AuthLoginCancelled());
+      await pumpEventQueue();
+
+      expect(bloc.state, isA<Authenticated>());
+      if (bloc.state case final Authenticated restored) {
+        expect(restored.user.id, equals('alice'));
+      }
+      expect(await h.tokenStore.getAccessToken(), equals('TOKEN_A'));
+
+      await bloc.close();
+    });
+
+    test('AuthTokensCaptured fails fast with AuthError when profile fetch fails (NEVER fabricates spotify_user) and preserves previousUser for cancel recovery', () async {
+      final h = harness();
+      final recordA = _seedRecord(
+        userId: 'alice',
+        displayName: 'Alice',
+        spDc: 'AQB_ALICE_COOKIE_123456',
+        lastAccessMs: 1000,
+      );
+      await h.accountVault.upsertAccount(recordA);
+      await h.tokenStore.replaceActiveSession(
+        spDc: recordA.spDc,
+        accessToken: 'TOKEN_A',
+        accessTokenExpiryMs: h.nowMs + 3600000,
+        username: 'alice',
+        displayName: 'Alice',
+      );
+      h.profileFetcher.nextProfile = null;
+
+      final bloc = h.createBloc(initialUser: recordA.account.toSpotifyUser());
+      bloc.add(const AuthAddAccountRequested());
+      await pumpEventQueue();
+
+      bloc.add(
+        const AuthTokensCaptured(
+          spDcCookie: 'AQB_NEW_ACCOUNT_COOKIE_999',
+          accessToken: 'NEW_TOKEN_FAIL',
+        ),
+      );
+      await pumpEventQueue();
+
+      expect(bloc.state, isA<AuthError>());
+      if (bloc.state case final AuthError error) {
+        expect(error.previousUser?.id, equals('alice'));
+      }
+      // Active store was NOT corrupted!
+      expect(await h.tokenStore.getAccessToken(), equals('TOKEN_A'));
+      expect(h.teardownService.teardownCalls, isEmpty);
+
+      // Cancel from error still restores Alice seamlessly!
+      bloc.add(const AuthLoginCancelled());
+      await pumpEventQueue();
+      expect(bloc.state, isA<Authenticated>());
+      expect((bloc.state as Authenticated).user.id, equals('alice'));
+
+      await bloc.close();
+    });
+
+    test('Add Account -> AuthTokensCaptured for new Account B tears down A (preserving A), commits B, and emits Authenticated(B, otherAccounts: [A])', () async {
+      final h = harness();
+      final recordA = _seedRecord(
+        userId: 'alice',
+        displayName: 'Alice',
+        spDc: 'AQB_ALICE_COOKIE_123456',
+        lastAccessMs: 1000,
+      );
+      await h.accountVault.upsertAccount(recordA);
+      await h.tokenStore.replaceActiveSession(
+        spDc: recordA.spDc,
+        accessToken: 'TOKEN_A',
+        accessTokenExpiryMs: h.nowMs + 3600000,
+        username: 'alice',
+        displayName: 'Alice',
+      );
+      h.profileFetcher.profileByToken = (token) => token == 'TOKEN_B_NEW'
+          ? const SpotifyUser(
+              id: 'bob',
+              displayName: 'Bob',
+              country: 'CA',
+              product: 'premium',
+            )
+          : null;
+
+      final bloc = h.createBloc(initialUser: recordA.account.toSpotifyUser());
+      bloc.add(const AuthAddAccountRequested());
+      await pumpEventQueue();
+
+      bloc.add(
+        const AuthTokensCaptured(
+          spDcCookie: 'sp_dc=AQB_BOB_COOKIE_999999',
+          accessToken: 'TOKEN_B_NEW',
+        ),
+      );
+      await pumpEventQueue();
+
+      expect(h.teardownService.teardownCalls, hasLength(1));
+      expect(
+        h.teardownService.teardownCalls.single.reason,
+        equals(SessionEndReason.addingAccount),
+      );
+      expect(
+        h.teardownService.teardownCalls.single.outgoingUserId,
+        equals('alice'),
+      );
+      expect(h.teardownService.purgedDiskUserIds, isEmpty);
+
+      expect(bloc.state, isA<Authenticated>());
+      if (bloc.state case final Authenticated auth) {
+        expect(auth.user.id, equals('bob'));
+        expect(auth.switchAnnouncementName, equals('Bob'));
+        expect(
+          auth.otherAccounts.map((a) => a.userId).toList(),
+          equals(<String>['alice']),
+        );
+      }
+      expect(await h.tokenStore.getSpDc(), equals('AQB_BOB_COOKIE_999999'));
+      expect(await h.tokenStore.getAccessToken(), equals('TOKEN_B_NEW'));
+      expect(h.runtimeContext.country, equals('CA'));
+
+      await bloc.close();
     });
   });
 }

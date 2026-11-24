@@ -66,10 +66,15 @@ public:
         const uint8_t* data,
         size_t len);
 
+    /// Thread-safely clears cached head/stream files and resets per-session prune
+    /// counters on logout or account switch while keeping cache directories intact.
+    void clearSessionCache();
+
 private:
     void ensureDirsLocked() const;
     void evictHeadsIfNeededLocked();
     void evictStreamsIfNeededLocked();
+    static void clearDirectoryLocked(const std::string& dir_path, bool is_heads_dir);
     static void evictDirectoryLocked(const std::string& dir_path,
                                      uint64_t max_bytes,
                                      bool is_heads_dir);

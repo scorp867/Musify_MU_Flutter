@@ -1,11 +1,15 @@
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:get_it/get_it.dart';
+import 'package:musify_mu/core/network/status/bloc/network_status_bloc.dart';
+import 'package:musify_mu/core/network/status/network_status.dart';
 import 'package:musify_mu/features/auth/application/auth_bloc.dart';
 import 'package:musify_mu/features/auth/application/auth_event.dart';
 import 'package:musify_mu/features/auth/domain/entities/auth_state.dart';
+import 'package:musify_mu/features/auth/domain/entities/saved_account.dart';
+import 'package:musify_mu/features/auth/domain/entities/spotify_user.dart';
+import 'package:musify_mu/features/auth/presentation/widgets/spotify_account_avatar.dart';
 import 'package:musify_mu/features/player/presentation/screens/debug_now_playing_screen.dart';
+import 'package:musify_mu/features/shell/presentation/widgets/spotify_face_pile.dart';
 import 'package:musify_mu/features/vault/application/coordinator/vault_coordinator.dart';
 import 'package:musify_mu/features/vault/application/gesture/gesture_engine_cubit.dart';
 import 'package:musify_mu/features/vault/application/session/vault_session_bloc.dart';
@@ -20,7 +24,12 @@ import 'package:musify_mu/features/vault/domain/states/settings_mutation_state.d
 import 'package:musify_mu/features/vault/domain/states/vault_session_state.dart';
 import 'package:musify_mu/features/vault/presentation/widgets/stealth_gesture_pad.dart';
 
+/// Profile side drawer matching Spotify Android's live Encore side drawer
+/// (`z561.java`, `d561.java`, `C2546zs.java`, `C1953js.java`, `vde.java`,
+/// `ubh.java`) while preserving the Vault [StealthGesturePad] in the open
+/// drawer space and Musify MU navigation actions.
 class DrawerMenu extends StatefulWidget {
+  final VoidCallback? onCloseDrawer;
   final VoidCallback? onVaultGestureMatched;
   final IGestureRecognizer? gestureRecognizer;
   final GestureTemplate? gestureTemplate;
@@ -30,12 +39,14 @@ class DrawerMenu extends StatefulWidget {
   final GestureEngineCubit? gestureEngineCubit;
   final SettingsMutationCubit? settingsMutationCubit;
   final VaultCoordinator? vaultCoordinator;
+  final NetworkStatusBloc? networkStatusBloc;
 
   static final IGestureRecognizer _sharedRecognizer =
       GestureRecognizerService();
 
   const DrawerMenu({
     super.key,
+    this.onCloseDrawer,
     this.onVaultGestureMatched,
     this.gestureRecognizer,
     this.gestureTemplate,
@@ -45,6 +56,7 @@ class DrawerMenu extends StatefulWidget {
     this.gestureEngineCubit,
     this.settingsMutationCubit,
     this.vaultCoordinator,
+    this.networkStatusBloc,
   });
 
   @override
@@ -52,84 +64,467 @@ class DrawerMenu extends StatefulWidget {
 }
 
 class _DrawerMenuState extends State<DrawerMenu> {
-  bool _isNavigating = false;
+  static const Color _drawerSurface = Color(0xFF1F1F1F);
+  static const Color _cardSurface = Color(0xFF2A2A2A);
+  static const Color _pressSurface = Color(0xFF191919);
+  static const Color _tintedSurface = Color(0x1AFFFFFF);
+  static const Color _textBase = Color(0xFFFFFFFF);
+  static const Color _textSubdued = Color(0xFFB3B3B3);
+  static const Color _brightAccent = Color(0xFF1ED760);
+  static const Color _announcementBlue = Color(0xFF539DF5);
+  static const Color _bottomDividerColor = Color(0x24FFFFFF);
+
+  bool _isSwitcherExpanded = false;
+  Future<Object?>? _activeVaultNavigation;
+
+  void _toggleSwitcher() {
+    setState(() {
+      _isSwitcherExpanded = !_isSwitcherExpanded;
+    });
+  }
+
+  void _onSwitchAccountTapped(BuildContext context, String targetUserId) {
+    setState(() {
+      _isSwitcherExpanded = false;
+    });
+    widget.onCloseDrawer?.call();
+    context.read<AuthBloc>().add(
+          AuthSwitchAccountRequested(targetUserId: targetUserId),
+        );
+  }
+
+  void _onAddAccountTapped(BuildContext context) {
+    setState(() {
+      _isSwitcherExpanded = false;
+    });
+    widget.onCloseDrawer?.call();
+    context.read<AuthBloc>().add(const AuthAddAccountRequested());
+  }
+
+  void _onLogoutTapped(BuildContext context) {
+    setState(() {
+      _isSwitcherExpanded = false;
+    });
+    widget.onCloseDrawer?.call();
+    context.read<AuthBloc>().add(const AuthLogoutRequested());
+  }
+
+  void _onConnectSpotifyTapped(BuildContext context) {
+    setState(() {
+      _isSwitcherExpanded = false;
+    });
+    widget.onCloseDrawer?.call();
+    context.read<AuthBloc>().add(const AuthLoginRequested());
+  }
+
+  static String? _extractActiveUserId(AuthState state) => switch (state) {
+        Authenticated(:final user) => user.id,
+        Unauthenticated() ||
+        Authenticating() ||
+        SwitchingAccount() ||
+        AuthError() =>
+          null,
+      };
 
   @override
   Widget build(BuildContext context) {
-    return SafeArea(
-      child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 20),
-        child: BlocBuilder<AuthBloc, AuthState>(
-          buildWhen: (prev, curr) => prev.runtimeType != curr.runtimeType,
-          builder: (context, authState) {
-            final user =
-                authState is Authenticated ? authState.user : null;
-            final displayName = user?.displayName ?? 'Musify';
-            final handle = user != null ? '@${user.id}' : 'Offline Mode';
+    final networkBloc = _resolveNetworkStatusBloc(context);
 
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _buildAvatar(user?.avatarUrl, displayName),
-                const SizedBox(height: 16),
-                Text(
-                  displayName,
-                  style: const TextStyle(
-                    fontSize: 24,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white,
-                  ),
-                ),
-                Text(
-                  handle,
-                  style: const TextStyle(
-                      fontSize: 14, color: Colors.grey),
-                ),
-                const SizedBox(height: 48),
-                const _DrawerMenuItem(
-                    icon: Icons.person, title: 'Profile'),
-                GestureDetector(
-                  onTap: () {
-                    Navigator.of(context, rootNavigator: true).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => const DebugNowPlayingScreen(),
-                      ),
-                    );
-                  },
-                  child: const _DrawerMenuItem(
-                      icon: Icons.bug_report, title: 'Debug: NowPlaying'),
-                ),
-                const _DrawerMenuItem(
-                    icon: Icons.history,
-                    title: 'Listening History'),
-                const _DrawerMenuItem(
-                    icon: Icons.headset, title: 'Equalizer'),
-                Expanded(
-                  child: _buildStealthGesturePad(context),
-                ),
-                if (user != null)
-                  GestureDetector(
-                    onTap: () => context
-                        .read<AuthBloc>()
-                        .add(const AuthLogoutRequested()),
-                    child: const _DrawerMenuItem(
-                      icon: Icons.logout,
-                      title: 'Log Out',
-                      color: Color(0xFFF97316),
-                    ),
-                  )
-                else
-                  const _DrawerMenuItem(
-                    icon: Icons.login,
-                    title: 'Connect Spotify',
-                    color: Color(0xFF1DB954),
-                  ),
-              ],
-            );
+    return ColoredBox(
+      color: _drawerSurface,
+      child: SafeArea(
+        child: BlocListener<AuthBloc, AuthState>(
+          listenWhen: (prev, curr) =>
+              _extractActiveUserId(prev) != _extractActiveUserId(curr),
+          listener: (context, _) {
+            if (_isSwitcherExpanded) {
+              setState(() {
+                _isSwitcherExpanded = false;
+              });
+            }
           },
+          child: BlocBuilder<AuthBloc, AuthState>(
+            buildWhen: (prev, curr) => prev != curr,
+            builder: (context, authState) {
+              final SpotifyUser? activeUser = switch (authState) {
+                Authenticated(:final user) => user,
+                Unauthenticated() ||
+                Authenticating() ||
+                SwitchingAccount() ||
+                AuthError() =>
+                  null,
+              };
+
+              final List<SavedAccount> switchableAccounts = switch (authState) {
+                Authenticated(:final otherAccounts) => otherAccounts,
+                Unauthenticated(:final savedAccounts) => savedAccounts,
+                Authenticating(:final savedAccounts) => savedAccounts,
+                SwitchingAccount(:final savedAccounts) => savedAccounts,
+                AuthError(:final savedAccounts) => savedAccounts,
+              };
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(8.0, 16.0, 8.0, 0.0),
+                    child: _buildProfileCard(
+                      context: context,
+                      activeUser: activeUser,
+                      switchableAccounts: switchableAccounts,
+                      networkBloc: networkBloc,
+                    ),
+                  ),
+                  _SpotifyDrawerRow(
+                    icon: Icons.show_chart_rounded,
+                    title: 'Listening stats',
+                    subtitle: 'New',
+                    subtitleColor: _announcementBlue,
+                    onTap: () {},
+                  ),
+                  _SpotifyDrawerRow(
+                    icon: Icons.history_rounded,
+                    title: 'Recents',
+                    onTap: () {},
+                  ),
+                  _SpotifyDrawerRow(
+                    icon: Icons.campaign_outlined,
+                    title: 'Your Updates',
+                    onTap: () {},
+                  ),
+                  _SpotifyDrawerRow(
+                    icon: Icons.settings_outlined,
+                    title: 'Settings and privacy',
+                    onTap: () {},
+                  ),
+                  _SpotifyDrawerRow(
+                    icon: Icons.tune_rounded,
+                    title: 'Equalizer',
+                    onTap: () {},
+                  ),
+                  _SpotifyDrawerRow(
+                    icon: Icons.bug_report_outlined,
+                    title: 'Debug: NowPlaying',
+                    onTap: () {
+                      Navigator.of(context, rootNavigator: true).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const DebugNowPlayingScreen(),
+                        ),
+                      );
+                    },
+                  ),
+                  Expanded(
+                    child: _buildStealthGesturePad(context),
+                  ),
+                  if (activeUser != null)
+                    _SpotifyDrawerRow(
+                      key: const ValueKey<String>('drawer_logout_row'),
+                      icon: Icons.logout_rounded,
+                      title: 'Log out',
+                      color: _textBase,
+                      onTap: () => _onLogoutTapped(context),
+                    )
+                  else
+                    _SpotifyDrawerRow(
+                      key: const ValueKey<String>('drawer_connect_spotify_row'),
+                      icon: Icons.login_rounded,
+                      title: 'Connect Spotify',
+                      color: _brightAccent,
+                      fontWeight: FontWeight.w500,
+                      onTap: () => _onConnectSpotifyTapped(context),
+                    ),
+                  const SizedBox(
+                    width: double.infinity,
+                    height: 1.0,
+                    child: ColoredBox(color: _bottomDividerColor),
+                  ),
+                ],
+              );
+            },
+          ),
         ),
       ),
+    );
+  }
+
+  Widget _buildProfileCard({
+    required BuildContext context,
+    required SpotifyUser? activeUser,
+    required List<SavedAccount> switchableAccounts,
+    required NetworkStatusBloc? networkBloc,
+  }) {
+    final bool canExpand =
+        activeUser != null || switchableAccounts.isNotEmpty;
+
+    return Material(
+      key: const ValueKey<String>('drawer_profile_card'),
+      color: _cardSurface,
+      borderRadius: BorderRadius.circular(8.0),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            height: 64.0,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: _buildProfileHeaderLeft(
+                    activeUser: activeUser,
+                    onTap: canExpand ? _toggleSwitcher : null,
+                  ),
+                ),
+                if (canExpand)
+                  Semantics(
+                    button: true,
+                    label: _isSwitcherExpanded
+                        ? 'Collapse account switcher'
+                        : 'Expand account switcher',
+                    child: SizedBox(
+                      width: 48.0,
+                      height: 64.0,
+                      child: InkWell(
+                        key: const ValueKey<String>(
+                          'drawer_account_switcher_toggle',
+                        ),
+                        onTap: _toggleSwitcher,
+                        borderRadius: BorderRadius.circular(6.0),
+                        splashColor: _tintedSurface,
+                        highlightColor: _pressSurface,
+                        child: Center(
+                          child: Icon(
+                            _isSwitcherExpanded
+                                ? Icons.keyboard_arrow_up
+                                : Icons.keyboard_arrow_down,
+                            size: 16.0,
+                            color: _textBase,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (canExpand && !_isSwitcherExpanded && switchableAccounts.isNotEmpty)
+            _buildCollapsedFacePileRow(switchableAccounts),
+          if (canExpand && _isSwitcherExpanded)
+            _buildExpandedAccountSwitcher(
+              context: context,
+              switchableAccounts: switchableAccounts,
+              networkBloc: networkBloc,
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildProfileHeaderLeft({
+    required SpotifyUser? activeUser,
+    required VoidCallback? onTap,
+  }) {
+    final String displayName = switch (activeUser) {
+      final SpotifyUser user => user.displayName,
+      null => 'Musify',
+    };
+    final String subtitle = activeUser != null ? 'View profile' : 'Offline Mode';
+
+    return Semantics(
+      label: activeUser != null
+          ? '$displayName, current account'
+          : 'Musify, Offline Mode',
+      child: InkWell(
+        key: const ValueKey<String>('drawer_profile_header'),
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(6.0),
+        splashColor: _tintedSurface,
+        highlightColor: _pressSurface,
+        child: Padding(
+          padding: const EdgeInsets.all(8.0),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              SpotifyAccountAvatar(
+                avatarUrl: activeUser?.avatarUrl,
+                displayName: activeUser != null ? activeUser.displayName : '',
+                size: 48.0,
+              ),
+              const SizedBox(width: 12.0),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: _textBase,
+                        fontSize: 20.0,
+                        fontWeight: FontWeight.w700,
+                        height: 24.0 / 20.0,
+                      ),
+                    ),
+                    const SizedBox(height: 4.0),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: _textSubdued,
+                        fontSize: 13.0,
+                        fontWeight: FontWeight.w400,
+                        height: 17.7 / 13.0,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCollapsedFacePileRow(List<SavedAccount> otherAccounts) {
+    final count = otherAccounts.length;
+    final subtitleText =
+        count == 1 ? 'And 1 more account' : 'And $count more accounts';
+    final semanticCount =
+        count == 1 ? '1 more account' : '$count more accounts';
+
+    return Semantics(
+      button: true,
+      label: 'Switch account, $semanticCount',
+      child: InkWell(
+        key: const ValueKey<String>('drawer_facepile_row'),
+        onTap: _toggleSwitcher,
+        borderRadius: BorderRadius.circular(6.0),
+        splashColor: _tintedSurface,
+        highlightColor: _pressSurface,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(8.0, 4.0, 8.0, 10.0),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              SpotifyFacePile(
+                otherAccounts: otherAccounts,
+                showPlusBadge: true,
+              ),
+              const SizedBox(width: 12.0),
+              Expanded(
+                child: Text(
+                  subtitleText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _textSubdued,
+                    fontSize: 13.0,
+                    fontWeight: FontWeight.w400,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildExpandedAccountSwitcher({
+    required BuildContext context,
+    required List<SavedAccount> switchableAccounts,
+    required NetworkStatusBloc? networkBloc,
+  }) {
+    if (networkBloc != null) {
+      return BlocSelector<NetworkStatusBloc, NetworkStatusState, bool>(
+        bloc: networkBloc,
+        selector: (state) => state.status == NetworkStatus.offline,
+        builder: (context, isOffline) => _buildExpandedCarouselContent(
+          context: context,
+          switchableAccounts: switchableAccounts,
+          isOffline: isOffline,
+        ),
+      );
+    }
+
+    return _buildExpandedCarouselContent(
+      context: context,
+      switchableAccounts: switchableAccounts,
+      isOffline: false,
+    );
+  }
+
+  Widget _buildExpandedCarouselContent({
+    required BuildContext context,
+    required List<SavedAccount> switchableAccounts,
+    required bool isOffline,
+  }) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (isOffline)
+          const Padding(
+            key: ValueKey<String>('drawer_offline_notice'),
+            padding: EdgeInsets.fromLTRB(12.0, 0.0, 12.0, 4.0),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.wifi_off_rounded,
+                  size: 14.0,
+                  color: _textSubdued,
+                ),
+                SizedBox(width: 6.0),
+                Expanded(
+                  child: Text(
+                    'No internet connection',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: _textSubdued,
+                      fontSize: 13.0,
+                      fontWeight: FontWeight.w400,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        SizedBox(
+          height: 71.1,
+          child: ListView.separated(
+            key: const ValueKey<String>('drawer_account_carousel'),
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 4.0),
+            itemCount: switchableAccounts.length + 1,
+            separatorBuilder: (_, _) => const SizedBox(width: 4.0),
+            itemBuilder: (context, index) {
+              if (index < switchableAccounts.length) {
+                final account = switchableAccounts[index];
+                return _AccountCarouselTile(
+                  key: ValueKey<String>('drawer_account_${account.userId}'),
+                  account: account,
+                  isOffline: isOffline,
+                  onTap: isOffline
+                      ? null
+                      : () => _onSwitchAccountTapped(context, account.userId),
+                );
+              }
+
+              return _AddAccountCarouselTile(
+                key: const ValueKey<String>('drawer_add_account_tile'),
+                isOffline: isOffline,
+                onTap: isOffline ? null : () => _onAddAccountTapped(context),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 
@@ -137,7 +532,6 @@ class _DrawerMenuState extends State<DrawerMenu> {
     final gestureEngine = _resolveGestureEngine(context);
     final settingsCubit = _resolveSettingsMutation(context);
 
-    // If both cubits are in context, rebuild dynamically on configuration mutations.
     if (settingsCubit != null) {
       return BlocBuilder<SettingsMutationCubit, SettingsMutationState>(
         bloc: settingsCubit,
@@ -157,25 +551,36 @@ class _DrawerMenuState extends State<DrawerMenu> {
   ) {
     final activeConfig = settingsCubit?.currentConfig;
 
-    final template = widget.gestureTemplate ??
-        gestureEngine?.activeTemplate ??
-        DefaultGestureTemplate.canonicalVShape;
+    final GestureTemplate template = switch (widget.gestureTemplate) {
+      final provided? => provided,
+      null => switch (gestureEngine?.activeTemplate) {
+          final engineTemplate? => engineTemplate,
+          null => DefaultGestureTemplate.canonicalVShape,
+        },
+    };
 
-    final sensitivity = widget.gestureSensitivityTier != GestureSensitivityTierEnum.balanced84Percent
-        ? widget.gestureSensitivityTier
-        : (gestureEngine?.sensitivityTier ??
-            activeConfig?.gestureSensitivity ??
-            GestureSensitivityTierEnum.balanced84Percent);
+    final GestureSensitivityTierEnum sensitivity =
+        widget.gestureSensitivityTier !=
+                GestureSensitivityTierEnum.balanced84Percent
+            ? widget.gestureSensitivityTier
+            : switch (gestureEngine?.sensitivityTier) {
+                final engineTier? => engineTier,
+                null => switch (activeConfig?.gestureSensitivity) {
+                    final configTier? => configTier,
+                    null => GestureSensitivityTierEnum.balanced84Percent,
+                  },
+              };
 
-    final visibility = widget.gestureVisibilityPolicy != GestureVisibilityPolicyEnum.invisibleStealth
-        ? widget.gestureVisibilityPolicy
-        : (activeConfig?.gestureVisibility ??
-            GestureVisibilityPolicyEnum.invisibleStealth);
+    final GestureVisibilityPolicyEnum visibility =
+        widget.gestureVisibilityPolicy !=
+                GestureVisibilityPolicyEnum.invisibleStealth
+            ? widget.gestureVisibilityPolicy
+            : switch (activeConfig?.gestureVisibility) {
+                final configPolicy? => configPolicy,
+                null => GestureVisibilityPolicyEnum.invisibleStealth,
+              };
 
-    final recognizer = widget.gestureRecognizer ??
-        (GetIt.I.isRegistered<IGestureRecognizer>()
-            ? GetIt.I<IGestureRecognizer>()
-            : DrawerMenu._sharedRecognizer);
+    final recognizer = _resolveGestureRecognizer(context);
 
     return StealthGesturePad(
       onGestureMatched: () => _handleVaultGestureMatched(context),
@@ -186,94 +591,85 @@ class _DrawerMenuState extends State<DrawerMenu> {
     );
   }
 
-  Widget _buildAvatar(String? avatarUrl, String displayName) {
-    if (avatarUrl != null) {
-      return CircleAvatar(
-        radius: 40,
-        backgroundColor: const Color(0xFF1E293B),
-        backgroundImage: CachedNetworkImageProvider(
-          avatarUrl,
-          maxWidth: 160,
-          maxHeight: 160,
-        ),
-      );
+  IGestureRecognizer _resolveGestureRecognizer(BuildContext context) {
+    if (widget.gestureRecognizer case final provided?) {
+      return provided;
     }
+    try {
+      return context.read<IGestureRecognizer>();
+    } on ProviderNotFoundException {
+      return DrawerMenu._sharedRecognizer;
+    }
+  }
 
-    return CircleAvatar(
-      radius: 40,
-      backgroundColor: const Color(0xFF3B82F6),
-      child: Text(
-        displayName.isNotEmpty ? displayName[0].toUpperCase() : 'M',
-        style: const TextStyle(
-          color: Colors.white,
-          fontWeight: FontWeight.bold,
-          fontSize: 32,
-        ),
-      ),
-    );
+  NetworkStatusBloc? _resolveNetworkStatusBloc(BuildContext context) {
+    if (widget.networkStatusBloc case final provided?) {
+      return provided;
+    }
+    try {
+      return context.read<NetworkStatusBloc>();
+    } on ProviderNotFoundException {
+      return null;
+    }
   }
 
   VaultSessionBloc? _resolveVaultSessionBloc(BuildContext context) {
-    if (widget.vaultSessionBloc != null) {
-      return widget.vaultSessionBloc;
+    if (widget.vaultSessionBloc case final provided?) {
+      return provided;
     }
     try {
       return context.read<VaultSessionBloc>();
-    } catch (_) {
+    } on ProviderNotFoundException {
       return null;
     }
   }
 
   GestureEngineCubit? _resolveGestureEngine(BuildContext context) {
-    if (widget.gestureEngineCubit != null) {
-      return widget.gestureEngineCubit;
+    if (widget.gestureEngineCubit case final provided?) {
+      return provided;
     }
     try {
       return context.read<GestureEngineCubit>();
-    } catch (_) {
+    } on ProviderNotFoundException {
       return null;
     }
   }
 
   SettingsMutationCubit? _resolveSettingsMutation(BuildContext context) {
-    if (widget.settingsMutationCubit != null) {
-      return widget.settingsMutationCubit;
+    if (widget.settingsMutationCubit case final provided?) {
+      return provided;
     }
     try {
       return context.read<SettingsMutationCubit>();
-    } catch (_) {
+    } on ProviderNotFoundException {
       return null;
     }
   }
 
   VaultCoordinator? _resolveVaultCoordinator(BuildContext context) {
-    if (widget.vaultCoordinator != null) {
-      return widget.vaultCoordinator;
+    if (widget.vaultCoordinator case final provided?) {
+      return provided;
     }
     try {
       return context.read<VaultCoordinator>();
-    } catch (_) {
+    } on ProviderNotFoundException {
       return null;
     }
   }
 
   void _handleVaultGestureMatched(BuildContext context) {
-    if (widget.onVaultGestureMatched != null) {
-      widget.onVaultGestureMatched!();
+    if (widget.onVaultGestureMatched case final callback?) {
+      callback();
       return;
     }
 
-    if (_isNavigating) {
+    if (_activeVaultNavigation != null) {
       return;
     }
 
-    _isNavigating = true;
-
-    // Delegate navigation strictly to the VaultCoordinator SSOT when available.
     final coordinator = _resolveVaultCoordinator(context);
     if (coordinator != null) {
       coordinator.onStealthGestureTriggered(context);
-      _isNavigating = false;
       return;
     }
 
@@ -281,114 +677,251 @@ class _DrawerMenuState extends State<DrawerMenu> {
     final currentState = sessionBloc?.state;
     final navigator = Navigator.of(context, rootNavigator: true);
 
-    try {
-      if (currentState is VaultActiveSessionState) {
-        // Session already active: go directly to dashboard.
-        navigator.pushNamed<dynamic>('/vault/dashboard').whenComplete(() {
-          if (mounted) {
-            setState(() {
-              _isNavigating = false;
-            });
-          }
-        });
-      } else if (currentState is VaultUninitializedState) {
-        // No vault provisioned: route to first-time setup, then dashboard.
-        sessionBloc?.add(const VaultSetupRequested());
-        navigator.pushNamed<dynamic>('/vault/setup').then((setupResult) {
-          if (setupResult == true && mounted) {
-            navigator
-                .pushNamed<dynamic>('/vault/dashboard')
-                .whenComplete(() {
-              if (mounted) {
-                setState(() {
-                  _isNavigating = false;
-                });
-              }
-            });
-          } else {
-            if (mounted) {
-              setState(() {
-                _isNavigating = false;
-              });
-            }
-          }
-        }).catchError((_) {
-          if (mounted) {
-            setState(() {
-              _isNavigating = false;
-            });
-          }
-        });
-      } else {
-        // Vault is locked (or authenticating/lockout): route to auth, then dashboard.
-        navigator.pushNamed<dynamic>('/vault/auth').then((unlocked) {
-          if (unlocked == true && mounted) {
-            navigator
-                .pushNamed<dynamic>('/vault/dashboard')
-                .whenComplete(() {
-              if (mounted) {
-                setState(() {
-                  _isNavigating = false;
-                });
-              }
-            });
-          } else {
-            if (mounted) {
-              setState(() {
-                _isNavigating = false;
-              });
-            }
-          }
-        }).catchError((_) {
-          if (mounted) {
-            setState(() {
-              _isNavigating = false;
-            });
-          }
-        });
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() {
-          _isNavigating = false;
-        });
-      }
+    final Future<Object?> navigationFuture;
+    if (currentState is VaultActiveSessionState) {
+      navigationFuture = navigator.pushNamed<Object?>('/vault/dashboard');
+    } else if (currentState is VaultUninitializedState) {
+      sessionBloc?.add(const VaultSetupRequested());
+      navigationFuture =
+          navigator.pushNamed<Object?>('/vault/setup').then((setupResult) {
+        if (setupResult == true && mounted) {
+          return navigator.pushNamed<Object?>('/vault/dashboard');
+        }
+        return null;
+      });
+    } else {
+      navigationFuture =
+          navigator.pushNamed<Object?>('/vault/auth').then((unlocked) {
+        if (unlocked == true && mounted) {
+          return navigator.pushNamed<Object?>('/vault/dashboard');
+        }
+        return null;
+      });
     }
+
+    _activeVaultNavigation = navigationFuture;
+    navigationFuture.whenComplete(() {
+      if (identical(_activeVaultNavigation, navigationFuture)) {
+        _activeVaultNavigation = null;
+      }
+    });
   }
 }
 
-class _DrawerMenuItem extends StatelessWidget {
+class _AccountCarouselTile extends StatelessWidget {
+  final SavedAccount account;
+  final bool isOffline;
+  final VoidCallback? onTap;
+
+  const _AccountCarouselTile({
+    super.key,
+    required this.account,
+    required this.isOffline,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: !isOffline,
+      enabled: !isOffline,
+      label: 'Switch to ${account.displayName}\u2019s account',
+      child: Opacity(
+        opacity: isOffline ? 0.4 : 1.0,
+        child: SizedBox(
+          width: 72.0,
+          height: 71.1,
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(6.0),
+            splashColor: const Color(0x1AFFFFFF),
+            highlightColor: const Color(0xFF191919),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 4.0,
+                vertical: 8.0,
+              ),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  SpotifyAccountAvatar(
+                    avatarUrl: account.avatarUrl,
+                    displayName: account.displayName,
+                    size: 32.0,
+                    avatarColor: account.avatarColor,
+                  ),
+                  const SizedBox(height: 8.0),
+                  Text(
+                    account.displayName,
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFFFFFFFF),
+                      fontSize: 11.0,
+                      fontWeight: FontWeight.w400,
+                      height: 15.1 / 11.0,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AddAccountCarouselTile extends StatelessWidget {
+  final bool isOffline;
+  final VoidCallback? onTap;
+
+  const _AddAccountCarouselTile({
+    super.key,
+    required this.isOffline,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: !isOffline,
+      enabled: !isOffline,
+      label: 'Add account',
+      child: Opacity(
+        opacity: isOffline ? 0.4 : 1.0,
+        child: SizedBox(
+          width: 72.0,
+          height: 71.1,
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(6.0),
+            splashColor: const Color(0x1AFFFFFF),
+            highlightColor: const Color(0xFF191919),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 4.0,
+                vertical: 8.0,
+              ),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Container(
+                    width: 32.0,
+                    height: 32.0,
+                    decoration: const BoxDecoration(
+                      color: Color(0x1AFFFFFF),
+                      shape: BoxShape.circle,
+                    ),
+                    alignment: Alignment.center,
+                    child: const Icon(
+                      Icons.add,
+                      size: 16.0,
+                      color: Color(0xFFB3B3B3),
+                    ),
+                  ),
+                  const SizedBox(height: 8.0),
+                  const Text(
+                    'Add account',
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: Color(0xFFFFFFFF),
+                      fontSize: 11.0,
+                      fontWeight: FontWeight.w400,
+                      height: 15.1 / 11.0,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SpotifyDrawerRow extends StatelessWidget {
   final IconData icon;
   final String title;
+  final String? subtitle;
   final Color color;
+  final Color subtitleColor;
+  final FontWeight fontWeight;
+  final VoidCallback onTap;
 
-  const _DrawerMenuItem({
+  const _SpotifyDrawerRow({
+    super.key,
     required this.icon,
     required this.title,
-    this.color = Colors.white,
+    this.subtitle,
+    this.color = const Color(0xFFFFFFFF),
+    this.subtitleColor = const Color(0xFFB3B3B3),
+    this.fontWeight = FontWeight.w400,
+    required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 24),
-      child: Row(
-        children: [
-          Icon(icon, color: color, size: 24),
-          const SizedBox(width: 16),
-          Expanded(
-            child: Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 16,
-                color: color,
-                fontWeight: FontWeight.w500,
+      padding: const EdgeInsets.symmetric(horizontal: 4.0),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(6.0),
+          splashColor: const Color(0x1AFFFFFF),
+          highlightColor: const Color(0xFF191919),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 56.0),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12.0),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Icon(icon, color: color, size: 24.0),
+                  const SizedBox(width: 12.0),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 16.0,
+                            color: color,
+                            fontWeight: fontWeight,
+                            height: 22.0 / 16.0,
+                          ),
+                        ),
+                        if (subtitle case final sub?)
+                          Text(
+                            sub,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.0,
+                              color: subtitleColor,
+                              fontWeight: FontWeight.w400,
+                              height: 15.1 / 11.0,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
-        ],
+        ),
       ),
     );
   }

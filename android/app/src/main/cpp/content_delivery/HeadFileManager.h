@@ -45,6 +45,10 @@ public:
     /// Wakes all threads currently waiting in `waitForHeadBytes()` (e.g., when a data source cancels).
     static void wakeAllWaiters();
 
+    /// Cancels all active/queued head file downloads and wakes waiting threads
+    /// on logout or account switch while keeping the manager reusable.
+    void resetSessionState();
+
     /// Synchronously ensures the head file for `file_id_hex` is cached or has at least 4 KiB
     /// streamed to disk for immediate decoder open. Returns local file path or empty on failure.
     [[nodiscard]] std::string acquireHeadFile(const std::string& file_id_hex);

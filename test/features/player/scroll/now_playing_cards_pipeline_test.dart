@@ -111,6 +111,9 @@ final class _RecordingDataPool implements DataPool {
   }
 
   @override
+  void resetForUserChange() => _delegate.resetForUserChange();
+
+  @override
   void dispose() => _delegate.dispose();
 }
 

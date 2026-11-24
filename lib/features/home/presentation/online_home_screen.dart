@@ -3,12 +3,26 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:musify_mu/features/auth/application/auth_bloc.dart';
 import 'package:musify_mu/features/auth/application/auth_event.dart';
 import 'package:musify_mu/features/auth/domain/entities/auth_state.dart';
+import 'package:musify_mu/features/auth/presentation/widgets/account_switcher_overlay.dart';
+import 'package:musify_mu/features/auth/presentation/widgets/spotify_account_picker.dart';
 import 'package:musify_mu/features/auth/presentation/widgets/spotify_login_webview.dart';
 import 'package:musify_mu/features/auth/presentation/widgets/spotify_welcome_landing.dart';
 import 'package:musify_mu/features/home_feed/application/home_feed_bloc.dart';
 import 'package:musify_mu/features/home_feed/presentation/home_feed_view.dart';
 
-class OnlineHomeScreen extends StatefulWidget {
+/// Auth-driven online Home view backed strictly by [AuthBloc] as the single
+/// source of truth.
+///
+/// - [Authenticated]: mounts a user-keyed (`ValueKey(user.id)`) [HomeFeedBloc]
+///   and [HomeFeedView] so account switches deterministically recreate the feed.
+/// - [SwitchingAccount] or [Authenticating] with `isExchangingTokens == true`:
+///   renders [AccountSwitcherOverlay].
+/// - [Authenticating] with `isExchangingTokens == false`: renders
+///   [SpotifyLoginWebView] wired to `AuthTokensCaptured` / `AuthLoginCancelled`.
+/// - [Unauthenticated]: renders [SpotifyAccountPicker] (`"Who's listening?"`)
+///   when saved accounts exist, else [SpotifyWelcomeLanding].
+/// - [AuthError]: renders retry and optional cancel/back controls.
+class OnlineHomeScreen extends StatelessWidget {
   final Widget? headerTitleRow;
   final bool isActive;
   final HomeFeedBloc Function() createHomeFeedBloc;
@@ -21,159 +35,180 @@ class OnlineHomeScreen extends StatefulWidget {
   });
 
   @override
-  State<OnlineHomeScreen> createState() => _OnlineHomeScreenState();
-}
-
-class _OnlineHomeScreenState extends State<OnlineHomeScreen> {
-  bool _showWebView = false;
-
-  void _onConnectTapped() {
-    setState(() => _showWebView = true);
-  }
-
-  void _onWebViewCancel() {
-    setState(() => _showWebView = false);
-  }
-
-  void _onLoginSuccess(String spDcCookie, String bearerToken) {
-    setState(() => _showWebView = false);
-    context.read<AuthBloc>().add(AuthTokensCaptured(
-          spDcCookie: spDcCookie,
-          accessToken: bearerToken,
-        ));
-  }
-
-  @override
   Widget build(BuildContext context) {
     return BlocBuilder<AuthBloc, AuthState>(
       builder: (context, state) {
-        // Authenticated: header lives inside HomeFeedView as a scrollable
-        // sliver (scrolls away, filter chips pin). No fixed header needed.
-        if (state is Authenticated) {
-          return _buildAuthenticatedFeed();
-        }
-
-        // All other states: show the header fixed above the body so the
-        // mode-toggle icon stays reachable and the user isn't trapped.
-        final body = switch (state) {
-          Unauthenticated() => _buildUnauthenticatedView(),
-          Authenticating() => SpotifyWelcomeLanding(
-              isLoading: true,
-              onConnect: () {},
+        return switch (state) {
+          Authenticated(:final user) => BlocProvider<HomeFeedBloc>(
+              key: ValueKey<String>(user.id),
+              create: (_) =>
+                  createHomeFeedBloc()..add(const HomeFeedLoadRequested()),
+              child: ColoredBox(
+                color: const Color(0xFF121212),
+                child: HomeFeedView(
+                  key: ValueKey<String>('home_feed_${user.id}'),
+                  headerTitleRow: headerTitleRow,
+                  isActive: isActive,
+                ),
+              ),
             ),
-          AuthError(:final message) => _AuthErrorView(
-              message: message,
-              onRetry: () {
-                context
-                    .read<AuthBloc>()
-                    .add(const AuthLoginRequested());
-              },
+          SwitchingAccount() => const AccountSwitcherOverlay(),
+          Authenticating(isExchangingTokens: true) =>
+            const AccountSwitcherOverlay(),
+          Authenticating(
+            isExchangingTokens: false,
+            :final isAddingAccount,
+          ) =>
+            _withOptionalHeader(
+              SpotifyLoginWebView(
+                key: ValueKey<String>(
+                  isAddingAccount ? 'webview_add_account' : 'webview_login',
+                ),
+                title: isAddingAccount ? 'Add account' : 'Connect to Spotify',
+                onLoginSuccess: (
+                  spDcCookie,
+                  bearerToken, {
+                  clientId,
+                  accessTokenExpiryMs,
+                }) {
+                  context.read<AuthBloc>().add(
+                        AuthTokensCaptured(
+                          spDcCookie: spDcCookie,
+                          accessToken: bearerToken,
+                          clientId: clientId,
+                          accessTokenExpiryMs: accessTokenExpiryMs,
+                        ),
+                      );
+                },
+                onCancel: () {
+                  context.read<AuthBloc>().add(const AuthLoginCancelled());
+                },
+              ),
             ),
-          Authenticated() => throw StateError('unreachable'),
+          Unauthenticated(:final savedAccounts, :final hasSavedAccounts) =>
+            _withOptionalHeader(
+              hasSavedAccounts
+                  ? SpotifyAccountPicker(
+                      key: const ValueKey<String>('spotify_account_picker'),
+                      accounts: savedAccounts,
+                      onAccountSelected: (account) {
+                        context.read<AuthBloc>().add(
+                              AuthSwitchAccountRequested(
+                                targetUserId: account.userId,
+                              ),
+                            );
+                      },
+                      onAddAccount: () {
+                        context
+                            .read<AuthBloc>()
+                            .add(const AuthAddAccountRequested());
+                      },
+                    )
+                  : SpotifyWelcomeLanding(
+                      key: const ValueKey<String>('spotify_welcome_landing'),
+                      onConnect: () {
+                        context
+                            .read<AuthBloc>()
+                            .add(const AuthLoginRequested());
+                      },
+                    ),
+            ),
+          AuthError(:final message, :final previousUser) => _withOptionalHeader(
+              _AuthErrorView(
+                message: message,
+                onRetry: () {
+                  context.read<AuthBloc>().add(
+                        previousUser != null
+                            ? const AuthAddAccountRequested()
+                            : const AuthLoginRequested(),
+                      );
+                },
+                onCancel: previousUser != null
+                    ? () {
+                        context
+                            .read<AuthBloc>()
+                            .add(const AuthLoginCancelled());
+                      }
+                    : null,
+              ),
+            ),
         };
-
-        return Column(
-          children: [
-            if (widget.headerTitleRow != null) widget.headerTitleRow!,
-            Expanded(child: body),
-          ],
-        );
       },
     );
   }
 
-  Widget _buildUnauthenticatedView() {
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 400),
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
-      transitionBuilder: (child, animation) {
-        return FadeTransition(
-          opacity: animation,
-          child: SlideTransition(
-            position: Tween<Offset>(
-              begin: const Offset(0, 0.05),
-              end: Offset.zero,
-            ).animate(animation),
-            child: child,
-          ),
-        );
-      },
-      child: _showWebView
-          ? SpotifyLoginWebView(
-              key: const ValueKey('webview'),
-              onLoginSuccess: _onLoginSuccess,
-              onCancel: _onWebViewCancel,
-            )
-          : SpotifyWelcomeLanding(
-              key: const ValueKey('welcome'),
-              onConnect: _onConnectTapped,
-            ),
-    );
-  }
-
-  /// Builds the authenticated home feed with all dependencies wired up.
-  Widget _buildAuthenticatedFeed() {
-    return BlocProvider(
-      create: (_) => widget.createHomeFeedBloc()
-        ..add(const HomeFeedLoadRequested()),
-      child: Container(
-        color: const Color(0xFF121212),
-        child: HomeFeedView(
-          headerTitleRow: widget.headerTitleRow,
-          isActive: widget.isActive,
-        ),
-      ),
-    );
+  Widget _withOptionalHeader(Widget body) {
+    if (headerTitleRow case final header?) {
+      return Column(
+        children: [
+          header,
+          Expanded(child: body),
+        ],
+      );
+    }
+    return body;
   }
 }
-
-
-// ---------------------------------------------------------------------------
-// Error view
-// ---------------------------------------------------------------------------
 
 class _AuthErrorView extends StatelessWidget {
   final String message;
   final VoidCallback onRetry;
+  final VoidCallback? onCancel;
 
-  const _AuthErrorView({required this.message, required this.onRetry});
+  const _AuthErrorView({
+    required this.message,
+    required this.onRetry,
+    this.onCancel,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    return ColoredBox(
       color: const Color(0xFF121212),
       child: Center(
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 32),
+          padding: const EdgeInsets.symmetric(horizontal: 32.0),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               const Icon(
                 Icons.error_outline_rounded,
-                color: Colors.redAccent,
-                size: 48,
+                color: Color(0xFFF3727F),
+                size: 48.0,
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 16.0),
               Text(
                 message,
                 textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: Colors.grey.shade300,
-                  fontSize: 15,
+                style: const TextStyle(
+                  color: Color(0xFFB3B3B3),
+                  fontSize: 15.0,
                 ),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 24.0),
               TextButton(
                 onPressed: onRetry,
                 child: const Text(
                   'Try again',
                   style: TextStyle(
-                    color: Color(0xFF1DB954),
+                    color: Color(0xFF1ED760),
                     fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
+              if (onCancel case final cancelCallback?) ...[
+                const SizedBox(height: 8.0),
+                TextButton(
+                  onPressed: cancelCallback,
+                  child: const Text(
+                    'Back',
+                    style: TextStyle(
+                      color: Color(0xFFB3B3B3),
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         ),

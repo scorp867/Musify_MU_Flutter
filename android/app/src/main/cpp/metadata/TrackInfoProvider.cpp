@@ -458,6 +458,23 @@ void TrackInfoProvider::cancelResolution(const std::string& entity_uri) {
     }
 }
 
+void TrackInfoProvider::clearCache() {
+    size_t cleared_entries = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cleared_entries = store_.size();
+        cache_generation_.fetch_add(1, std::memory_order_acq_rel);
+        store_.clear();
+        interactive_queue_.clear();
+        prefetch_queue_.clear();
+        queued_or_inflight_.clear();
+        promoted_while_inflight_.clear();
+    }
+    network::NativeTrafficController::instance().cancelByTagPrefix("metadata:");
+    worker_cv_.notify_all();
+    TIP_LOGI("Cleared TrackInfoProvider cache (%zu entries evicted)", cleared_entries);
+}
+
 int32_t TrackInfoProvider::addListener(MetadataChangedCallback callback) {
     std::lock_guard<std::mutex> lock(listener_mutex_);
     const int32_t id = next_listener_id_++;
@@ -548,9 +565,11 @@ void TrackInfoProvider::workerLoop() {
 
         std::vector<std::string> batch;
         bool batch_is_interactive = false;
+        uint64_t batch_generation = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stop_worker_.load(std::memory_order_acquire)) break;
+            batch_generation = cache_generation_.load(std::memory_order_acquire);
             if (!interactive_queue_.empty()) {
                 batch_is_interactive = true;
                 batch.reserve(std::min(interactive_queue_.size(), kMaxEntitiesPerHttpRequest));
@@ -572,39 +591,46 @@ void TrackInfoProvider::workerLoop() {
             continue;
         }
 
-        const BatchFetchResult result = fetchBatch(batch, permit);
+        const BatchFetchResult result = fetchBatch(batch, permit, batch_generation);
+        bool cache_reset_during_batch = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (result == BatchFetchResult::TransientNetworkFailure &&
-                !stop_worker_.load(std::memory_order_acquire)) {
-                for (const auto& u : batch) {
-                    const bool promoted = promoted_while_inflight_.erase(u) > 0;
-                    auto it = store_.find(u);
-                    if (it != store_.end() &&
-                        it->second.hasPlayableSource() &&
-                        it->second.hasDisplayMetadata()) {
-                        queued_or_inflight_.erase(u);
-                    } else if (promoted) {
-                        interactive_queue_.push_front(u);
-                    } else if (batch_is_interactive) {
-                        interactive_queue_.push_back(u);
-                    } else {
-                        prefetch_queue_.push_back(u);
+            cache_reset_during_batch =
+                (cache_generation_.load(std::memory_order_acquire) != batch_generation);
+            if (!cache_reset_during_batch) {
+                if (result == BatchFetchResult::TransientNetworkFailure &&
+                    !stop_worker_.load(std::memory_order_acquire)) {
+                    for (const auto& u : batch) {
+                        const bool promoted = promoted_while_inflight_.erase(u) > 0;
+                        auto it = store_.find(u);
+                        if (it != store_.end() &&
+                            it->second.hasPlayableSource() &&
+                            it->second.hasDisplayMetadata()) {
+                            queued_or_inflight_.erase(u);
+                        } else if (promoted) {
+                            interactive_queue_.push_front(u);
+                        } else if (batch_is_interactive) {
+                            interactive_queue_.push_back(u);
+                        } else {
+                            prefetch_queue_.push_back(u);
+                        }
                     }
-                }
-            } else {
-                for (const auto& u : batch) {
-                    promoted_while_inflight_.erase(u);
-                    queued_or_inflight_.erase(u);
+                } else {
+                    for (const auto& u : batch) {
+                        promoted_while_inflight_.erase(u);
+                        queued_or_inflight_.erase(u);
+                    }
                 }
             }
         }
 
-        if (result == BatchFetchResult::TransientNetworkFailure &&
+        if (!cache_reset_during_batch &&
+            result == BatchFetchResult::TransientNetworkFailure &&
             !stop_worker_.load(std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lock(mutex_);
-            worker_cv_.wait_for(lock, std::chrono::milliseconds(250), [this]() {
-                return stop_worker_.load(std::memory_order_acquire);
+            worker_cv_.wait_for(lock, std::chrono::milliseconds(250), [this, batch_generation]() {
+                return stop_worker_.load(std::memory_order_acquire) ||
+                       cache_generation_.load(std::memory_order_acquire) != batch_generation;
             });
         }
     }
@@ -612,7 +638,8 @@ void TrackInfoProvider::workerLoop() {
 
 network::HttpResponse TrackInfoProvider::executePost(
     const std::string& url,
-    const std::vector<uint8_t>& body) const {
+    const std::vector<uint8_t>& body,
+    uint64_t expected_generation) const {
     const std::vector<std::pair<std::string, std::string>> headers = {
         {"Accept", "application/x-protobuf"},
     };
@@ -620,6 +647,10 @@ network::HttpResponse TrackInfoProvider::executePost(
         return post_transport_fn_(url, body, "application/x-protobuf", headers);
     }
     if (http_client_ != nullptr) {
+        const network::CancelPredicate cancel_pred = [this, expected_generation]() -> bool {
+            return stop_worker_.load(std::memory_order_acquire) ||
+                   cache_generation_.load(std::memory_order_acquire) != expected_generation;
+        };
         return http_client_->post(
             url,
             body,
@@ -627,14 +658,22 @@ network::HttpResponse TrackInfoProvider::executePost(
             headers,
             8000,
             12000,
-            true);
+            true,
+            cancel_pred);
     }
     return network::HttpResponse{};
 }
 
 TrackInfoProvider::BatchFetchResult TrackInfoProvider::fetchBatch(
     const std::vector<std::string>& uris,
-    network::TrafficPermit& permit) {
+    network::TrafficPermit& permit,
+    uint64_t expected_generation) {
+    if (stop_worker_.load(std::memory_order_acquire) ||
+        cache_generation_.load(std::memory_order_acquire) != expected_generation) {
+        permit.release();
+        return BatchFetchResult::Completed;
+    }
+
     const auto creds = auth_store_.snapshot();
     const std::vector<uint8_t> req_bytes =
         buildBatchedExtendedMetadataRequest(creds.country, creds.catalogue, uris);
@@ -650,12 +689,18 @@ TrackInfoProvider::BatchFetchResult TrackInfoProvider::fetchBatch(
 
     network::HttpResponse resp;
     for (const auto& host : hosts) {
-        if (stop_worker_.load(std::memory_order_acquire)) {
-            permit.complete(network::TransferOutcome::TransportFailure);
+        if (stop_worker_.load(std::memory_order_acquire) ||
+            cache_generation_.load(std::memory_order_acquire) != expected_generation) {
+            permit.release();
             return BatchFetchResult::Completed;
         }
-        resp = executePost(host + kExtendedMetadataPath, req_bytes);
+        resp = executePost(host + kExtendedMetadataPath, req_bytes, expected_generation);
         if (resp.isSuccess() && !resp.body.empty()) break;
+    }
+
+    if (cache_generation_.load(std::memory_order_acquire) != expected_generation) {
+        permit.release();
+        return BatchFetchResult::Completed;
     }
 
     if (!resp.isSuccess() || resp.body.empty()) {
@@ -801,6 +846,9 @@ TrackInfoProvider::BatchFetchResult TrackInfoProvider::fetchBatch(
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (cache_generation_.load(std::memory_order_acquire) != expected_generation) {
+            return BatchFetchResult::Completed;
+        }
         for (const auto& cell : cells) {
             TrackInfo snap;
             if (applyExtensionLocked(cell.kind, cell.uri, cell.value_ptr, cell.value_len, snap)) {
@@ -830,7 +878,8 @@ TrackInfoProvider::BatchFetchResult TrackInfoProvider::fetchBatch(
 
         std::unordered_map<std::string, TrackInfo> alt_infos;
         for (size_t offset = 0; offset < alt_uris.size(); offset += kMaxEntitiesPerHttpRequest) {
-            if (stop_worker_.load(std::memory_order_acquire)) {
+            if (stop_worker_.load(std::memory_order_acquire) ||
+                cache_generation_.load(std::memory_order_acquire) != expected_generation) {
                 break;
             }
             const size_t chunk_end = std::min(alt_uris.size(), offset + kMaxEntitiesPerHttpRequest);
@@ -841,10 +890,11 @@ TrackInfoProvider::BatchFetchResult TrackInfoProvider::fetchBatch(
                 buildBatchedExtendedMetadataRequest(creds.country, creds.catalogue, alt_chunk);
             network::HttpResponse alt_resp;
             for (const auto& host : hosts) {
-                if (stop_worker_.load(std::memory_order_acquire)) {
+                if (stop_worker_.load(std::memory_order_acquire) ||
+                    cache_generation_.load(std::memory_order_acquire) != expected_generation) {
                     break;
                 }
-                alt_resp = executePost(host + kExtendedMetadataPath, alt_req);
+                alt_resp = executePost(host + kExtendedMetadataPath, alt_req, expected_generation);
                 if (alt_resp.isSuccess() && !alt_resp.body.empty()) break;
             }
 
@@ -927,6 +977,9 @@ TrackInfoProvider::BatchFetchResult TrackInfoProvider::fetchBatch(
 
         if (!alt_infos.empty()) {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (cache_generation_.load(std::memory_order_acquire) != expected_generation) {
+                return BatchFetchResult::Completed;
+            }
             for (const auto& [orig_uri, alt_uri] : relink_map) {
                 auto it_alt = alt_infos.find(alt_uri);
                 if (it_alt != alt_infos.end() && !it_alt->second.files.empty()) {
@@ -966,6 +1019,9 @@ TrackInfoProvider::BatchFetchResult TrackInfoProvider::fetchBatch(
     std::vector<std::pair<std::string, TrackInfo>> notifications;
     if (!updated_uri_order.empty()) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (cache_generation_.load(std::memory_order_acquire) != expected_generation) {
+            return BatchFetchResult::Completed;
+        }
         notifications.reserve(updated_uri_order.size());
         for (const auto& uri : updated_uri_order) {
             auto it = store_.find(uri);

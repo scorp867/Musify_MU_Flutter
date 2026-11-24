@@ -201,6 +201,11 @@ class MusifyFfiBindings {
                       Int32,
                     )>>('musify_metadata_seed_extension')
             .asFunction(),
+        _resetUserCaches = lib
+            .lookup<NativeFunction<Void Function()>>(
+              'musify_reset_user_caches',
+            )
+            .asFunction(),
         _cpCreate = lib
             .lookup<NativeFunction<Pointer<Void> Function()>>(
               'musify_context_processor_create',
@@ -590,6 +595,7 @@ class MusifyFfiBindings {
   ) _setClientProfile;
   final void Function(int, Pointer<Utf8>, Pointer<Uint8>, int)
       _metadataSeedExtension;
+  final void Function() _resetUserCaches;
 
   final Pointer<Void> Function() _cpCreate;
   final void Function(Pointer<Void>) _cpDestroy;
@@ -821,6 +827,8 @@ class MusifyFfiBindings {
     int payloadLen,
   ) =>
       _metadataSeedExtension(extensionKind, entityUri, payload, payloadLen);
+
+  void resetUserCaches() => _resetUserCaches();
 
   Pointer<Void> cpCreate() => _cpCreate();
   void cpDestroy(Pointer<Void> h) => _cpDestroy(h);

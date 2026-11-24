@@ -36,6 +36,10 @@ class AppCacheManager {
   /// Whether a user has been set.
   bool get hasUser => _userId != null;
 
+  /// Active user ID currently bound to this cache manager, or `null` when
+  /// logged out.
+  String? get currentUserId => _userId;
+
   /// Initializes the manager. Call once at app startup.
   /// Cleans up old schema versions and stale user directories.
   Future<void> init() async {
@@ -50,6 +54,50 @@ class AppCacheManager {
     _userDir = null;
     _touched = false;
     _generation++;
+  }
+
+  /// Clears the active user binding without deleting disk cache directories.
+  ///
+  /// Resets active user state and bumps [generation] so feature caches flush
+  /// stale in-memory state on logout or account switch.
+  void clearUser() {
+    _userId = null;
+    _userDir = null;
+    _touched = false;
+    _generation++;
+  }
+
+  /// Deletes the `cache/v2/{userId}` disk directory safely if present without
+  /// touching any other user's cache directory.
+  Future<void> purgeUser(String userId) async {
+    final trimmed = userId.trim();
+    if (trimmed.isEmpty ||
+        trimmed == '.' ||
+        trimmed == '..' ||
+        trimmed.contains('/') ||
+        trimmed.contains('\\')) {
+      throw ArgumentError.value(
+        userId,
+        'userId',
+        'Invalid userId for cache purge',
+      );
+    }
+
+    final schema = await _schemaDir;
+    final dir = Directory('${schema.path}${Platform.pathSeparator}$trimmed');
+    try {
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    } on PathNotFoundException {
+      // Directory was already removed concurrently; target state achieved.
+    }
+
+    if (_userId == trimmed) {
+      _userDir = null;
+      _touched = false;
+      _generation++;
+    }
   }
 
   /// Returns the root directory for the current user's cache.

@@ -51,7 +51,8 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
   final PlaylistDetailCache? _cache;
   final LibraryCache? _libraryCache;
   final PlaylistKodiakDecorator? _kodiakDecorator;
-  final String _currentUsername;
+  final String _staticUsername;
+  final String Function()? _currentUsernameProvider;
 
   /// High-performance memory cache for instant, zero-latency playback startup
   final Map<String, PlaylistEntity> _memoryCache = {};
@@ -66,6 +67,7 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
     LibraryCache? libraryCache,
     PlaylistKodiakDecorator? kodiakDecorator,
     String currentUsername = '',
+    String Function()? currentUsernameProvider,
   })  : _dataClient = dataClient,
         _modificationClient = modificationClient,
         _playClient = playClient,
@@ -74,7 +76,21 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
         _cache = cache,
         _libraryCache = libraryCache,
         _kodiakDecorator = kodiakDecorator,
-        _currentUsername = currentUsername;
+        _staticUsername = currentUsername,
+        _currentUsernameProvider = currentUsernameProvider;
+
+  String get _currentUsername {
+    if (_currentUsernameProvider case final provider?) {
+      return provider();
+    }
+    return _staticUsername;
+  }
+
+  /// Clears all in-memory cached playlists on logout or account switch so
+  /// outgoing user playlists are never returned to the incoming user.
+  void clearMemoryCache() {
+    _memoryCache.clear();
+  }
 
   @override
   Stream<PlaylistEntity> subscribe(

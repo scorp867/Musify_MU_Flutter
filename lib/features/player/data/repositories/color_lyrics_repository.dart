@@ -12,6 +12,7 @@ import 'package:musify_mu/features/player/domain/repositories/lyrics_repository.
 class ColorLyricsRepositoryImpl implements LyricsRepository {
   final ColorLyricsClient _client;
   final Map<String, ColorLyricsResponse> _cache = {};
+  int _cacheEpoch = 0;
 
   ColorLyricsRepositoryImpl({required ColorLyricsClient client})
     : _client = client;
@@ -28,8 +29,9 @@ class ColorLyricsRepositoryImpl implements LyricsRepository {
       return cached;
     }
 
+    final requestEpoch = _cacheEpoch;
     final response = await _client.getColorLyrics(trackId: cleanId);
-    if (response != null) {
+    if (response != null && requestEpoch == _cacheEpoch) {
       _cache[cleanId] = response;
     }
     return response;
@@ -48,7 +50,10 @@ class ColorLyricsRepositoryImpl implements LyricsRepository {
     return Color(fullArgb);
   }
 
+  /// Clears all in-memory cached lyrics and invalidates in-flight cache writes
+  /// from the previous user session.
   void clearCache() {
+    _cacheEpoch++;
     _cache.clear();
   }
 }
