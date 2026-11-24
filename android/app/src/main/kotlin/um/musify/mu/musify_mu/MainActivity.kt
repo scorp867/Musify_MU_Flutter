@@ -11,6 +11,7 @@ import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugins.webviewflutter.WebViewFlutterAndroidExternalApi
 import um.musify.mu.musify_mu.connect.AudioRouteMonitor
 import um.musify.mu.musify_mu.connect.ConnectNsdDiscovery
 import um.musify.mu.musify_mu.connect.DeviceEnvironmentBridge
@@ -101,7 +102,8 @@ class MainActivity : FlutterFragmentActivity() {
         nsdBridge.register(messenger)
         connectNsdDiscovery = nsdBridge
 
-        // Cookie method channel - reads HttpOnly cookies and clears WebView session deterministically.
+        // Cookie method channel - reads HttpOnly cookies, clears WebView sessions,
+        // and configures native WebView cookie/viewport/window settings for Spotify login.
         cookieChannel?.setMethodCallHandler(null)
         val cookiesChannel = MethodChannel(messenger, COOKIE_CHANNEL)
         cookiesChannel.setMethodCallHandler { call, result ->
@@ -111,6 +113,7 @@ class MainActivity : FlutterFragmentActivity() {
                     if (url != null) {
                         try {
                             val cookieManager = CookieManager.getInstance()
+                            cookieManager.setAcceptCookie(true)
                             val cookies = cookieManager.getCookie(url)
                             result.success(cookies)
                         } catch (e: Exception) {
@@ -121,6 +124,18 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                 }
                 "clearWebSession" -> clearWebSessionOnUiThread(result)
+                "configureLoginWebView" -> {
+                    val rawWebViewId = call.argument<Number>("webViewId")
+                    if (rawWebViewId != null) {
+                        configureLoginWebViewOnUiThread(
+                            flutterEngine,
+                            rawWebViewId.toLong(),
+                            result
+                        )
+                    } else {
+                        result.error("INVALID_WEBVIEW_ID", "webViewId argument is required", null)
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
@@ -174,9 +189,11 @@ class MainActivity : FlutterFragmentActivity() {
                         result.error("INVALID_ARGUMENT", "Missing 'filePath' parameter", null)
                         return@setMethodCallHandler
                     }
-                    val maxDimension = (call.argument<Int>("maxDimension") ?: 720).coerceIn(64, 1024)
+                    val rawMaxDim = call.argument<Int>("maxDimension")
+                    val maxDimension = (if (rawMaxDim != null) rawMaxDim else 720).coerceIn(64, 1024)
                     val resolvedPath = if (rawPath.startsWith("file://")) {
-                        Uri.parse(rawPath).path ?: rawPath.removePrefix("file://")
+                        val parsedPath = Uri.parse(rawPath).path
+                        if (parsedPath != null) parsedPath else rawPath.removePrefix("file://")
                     } else {
                         rawPath
                     }
@@ -226,7 +243,7 @@ class MainActivity : FlutterFragmentActivity() {
                                 }
                             } catch (e: Exception) {
                                 android.util.Log.w("MainActivity", "Failed to extract embedded artwork for $resolvedPath: ${e.message}")
-                                errorMessage = e.message ?: "Artwork extraction error"
+                                errorMessage = if (e.message != null) e.message else "Artwork extraction error"
                             } finally {
                                 try {
                                     retriever.release()
@@ -235,7 +252,8 @@ class MainActivity : FlutterFragmentActivity() {
                                 }
                             }
                             val waiters: List<MethodChannel.Result> = synchronized(artworkCacheLock) {
-                                artworkInFlight.remove(cacheKey)?.toList() ?: emptyList()
+                                val removed = artworkInFlight.remove(cacheKey)
+                                if (removed != null) removed.toList() else emptyList()
                             }
                             mainHandler.post {
                                 for (waiter in waiters) {
@@ -249,7 +267,8 @@ class MainActivity : FlutterFragmentActivity() {
                         }
                     } catch (e: java.util.concurrent.RejectedExecutionException) {
                         val waiters: List<MethodChannel.Result> = synchronized(artworkCacheLock) {
-                            artworkInFlight.remove(cacheKey)?.toList() ?: emptyList()
+                            val removed = artworkInFlight.remove(cacheKey)
+                            if (removed != null) removed.toList() else emptyList()
                         }
                         for (waiter in waiters) {
                             waiter.success(null)
@@ -290,12 +309,55 @@ class MainActivity : FlutterFragmentActivity() {
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
+    @Suppress("DEPRECATION")
+    private fun configureLoginWebViewOnUiThread(
+        flutterEngine: FlutterEngine,
+        webViewId: Long,
+        result: MethodChannel.Result
+    ) {
+        runOnUiThread {
+            try {
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.setAcceptCookie(true)
+                val webView = WebViewFlutterAndroidExternalApi.getWebView(flutterEngine, webViewId)
+                if (webView == null) {
+                    result.success(false)
+                    return@runOnUiThread
+                }
+                cookieManager.setAcceptThirdPartyCookies(webView, true)
+                webView.settings.apply {
+                    domStorageEnabled = true
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
+                    // webview_flutter_android sets supportMultipleWindows=true without
+                    // implementing onCreateWindow, which silently drops challenge/auth
+                    // window.open navigations. Keeping single-window routing ensures
+                    // challenges always render inside the visible WebView.
+                    setSupportMultipleWindows(false)
+                }
+                result.success(true)
+            } catch (e: Exception) {
+                android.util.Log.e(
+                    "MainActivity",
+                    "Failed to configure login WebView: ${e.message}",
+                    e
+                )
+                result.error(
+                    "CONFIGURE_WEBVIEW_ERROR",
+                    if (e.message != null) e.message else "Failed to configure login WebView",
+                    null
+                )
+            }
+        }
+    }
+
     private fun clearWebSessionOnUiThread(result: MethodChannel.Result) {
         val replied = AtomicBoolean(false)
         val mainHandler = Handler(Looper.getMainLooper())
         runOnUiThread {
             try {
                 val cookieManager = CookieManager.getInstance()
+                cookieManager.setAcceptCookie(true)
                 cookieManager.removeAllCookies { _ ->
                     val finalizeClear = Runnable {
                         if (!replied.compareAndSet(false, true)) {
@@ -313,7 +375,7 @@ class MainActivity : FlutterFragmentActivity() {
                             )
                             result.error(
                                 "CLEAR_WEB_SESSION_ERROR",
-                                e.message ?: "Failed to clear WebView session",
+                                if (e.message != null) e.message else "Failed to clear WebView session",
                                 null
                             )
                         }
@@ -333,7 +395,7 @@ class MainActivity : FlutterFragmentActivity() {
                     )
                     result.error(
                         "CLEAR_WEB_SESSION_ERROR",
-                        e.message ?: "Failed to clear WebView session",
+                        if (e.message != null) e.message else "Failed to clear WebView session",
                         null
                     )
                 }
@@ -414,7 +476,9 @@ class MainActivity : FlutterFragmentActivity() {
             inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
         }
         val sampled = android.graphics.BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-            ?: return rawBytes
+        if (sampled == null) {
+            return rawBytes
+        }
         val currentMax = maxOf(sampled.width, sampled.height)
         val finalBitmap = if (currentMax > maxDimension) {
             val scale = maxDimension.toFloat() / currentMax.toFloat()

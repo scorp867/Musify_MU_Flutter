@@ -5,12 +5,12 @@ import 'package:bloc_concurrency/bloc_concurrency.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:musify_mu/core/cache/app_cache_manager.dart';
 import 'package:musify_mu/core/config/runtime_context.dart';
-import 'package:musify_mu/core/profile/data/active_user_profile_holder.dart';
 import 'package:musify_mu/core/network/spotify/auth/spotify_token_refresher.dart';
 import 'package:musify_mu/core/network/spotify/auth/spotify_token_store.dart';
 import 'package:musify_mu/core/network/spotify/auth/spotify_totp.dart';
 import 'package:musify_mu/core/network/status/network_monitor_service.dart';
 import 'package:musify_mu/core/network/status/network_status.dart';
+import 'package:musify_mu/core/profile/data/active_user_profile_holder.dart';
 import 'package:musify_mu/features/auth/application/auth_event.dart';
 import 'package:musify_mu/features/auth/data/account_vault_repository.dart';
 import 'package:musify_mu/features/auth/data/spotify_profile_fetcher.dart';
@@ -442,7 +442,10 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     };
     final bool isAdding = switch (state) {
       Authenticating(:final isAddingAccount) => isAddingAccount,
-      _ => previousUser != null,
+      Authenticated() => true,
+      AuthError(:final previousUser) => previousUser != null,
+      Unauthenticated() => false,
+      SwitchingAccount(:final previousUser) => previousUser != null,
     };
 
     final savedBefore = await _loadAllSavedAccounts();
@@ -456,10 +459,75 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     );
 
     try {
-      final normalizedSpDc =
+      var normalizedSpDc =
           SpotifyTokenStore.normalizeSpDcValue(event.spDcCookie);
-      final trimmedToken = event.accessToken.trim();
-      if (normalizedSpDc.isEmpty || trimmedToken.isEmpty) {
+      var resolvedToken = event.accessToken.trim();
+      var resolvedClientId = event.clientId?.trim();
+      var resolvedExpiryMs = event.accessTokenExpiryMs;
+
+      if (normalizedSpDc.isEmpty) {
+        emit(
+          AuthError.fromAccounts(
+            'Spotify login returned incomplete credentials. Please try again.',
+            savedAccounts: savedBefore,
+            previousUser: previousUser,
+          ),
+        );
+        return;
+      }
+
+      // When the mobile WebView captures `sp_dc` upon redirect to
+      // `open.spotify.com` without an inline desktop Bearer token, exchange
+      // `sp_dc` purely via server-synced TOTP (`SpotifyTokenRefresher`).
+      if (resolvedToken.isEmpty) {
+        final refreshOutcome = await _refresher.refreshForSpDc(normalizedSpDc);
+        switch (refreshOutcome) {
+          case TokenRefreshSuccess(
+              :final accessToken,
+              :final accessTokenExpiryMs,
+              normalizedSpDc: final refreshedSpDc,
+              :final clientId,
+            ):
+            resolvedToken = accessToken.trim();
+            normalizedSpDc = refreshedSpDc;
+            if (resolvedClientId == null || resolvedClientId.isEmpty) {
+              resolvedClientId = clientId?.trim();
+            }
+            if (resolvedExpiryMs == null || resolvedExpiryMs <= 0) {
+              resolvedExpiryMs = accessTokenExpiryMs;
+            }
+          case TokenRefreshPermanentFailure(:final reason, :final statusCode):
+            dev.log(
+              'Auth: Post-WebView sp_dc token exchange failed permanently '
+              '(status=$statusCode: $reason)',
+              name: 'Auth',
+            );
+            emit(
+              AuthError.fromAccounts(
+                'Spotify login session could not be verified. Please try again.',
+                savedAccounts: savedBefore,
+                previousUser: previousUser,
+              ),
+            );
+            return;
+          case TokenRefreshTransientFailure(:final reason, :final statusCode):
+            dev.log(
+              'Auth: Post-WebView sp_dc token exchange transient failure '
+              '(status=$statusCode: $reason)',
+              name: 'Auth',
+            );
+            emit(
+              AuthError.fromAccounts(
+                'No internet connection. Please check your connection and try again.',
+                savedAccounts: savedBefore,
+                previousUser: previousUser,
+              ),
+            );
+            return;
+        }
+      }
+
+      if (resolvedToken.isEmpty) {
         emit(
           AuthError.fromAccounts(
             'Spotify login returned incomplete credentials. Please try again.',
@@ -471,8 +539,9 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
       }
 
       // Fetch profile PURELY with captured token BEFORE mutating active store
-      // or tearing down outgoing Account A. Fail fast — NEVER emit fake user.
-      final profile = await _profileFetcher.fetchProfileWithToken(trimmedToken);
+      // or tearing down outgoing Account A. Fail fast - NEVER emit fake user.
+      final profile =
+          await _profileFetcher.fetchProfileWithToken(resolvedToken);
       if (profile == null) {
         emit(
           AuthError.fromAccounts(
@@ -485,11 +554,11 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
       }
 
       final nowMs = _nowMsProvider();
-      final expiryMs = switch (event.accessTokenExpiryMs) {
+      final expiryMs = switch (resolvedExpiryMs) {
         final int provided when provided > nowMs => provided,
         _ => nowMs + _defaultTokenLifetimeMs,
       };
-      final activeClientId = switch (event.clientId?.trim()) {
+      final activeClientId = switch (resolvedClientId) {
         final String cid when cid.isNotEmpty => cid,
         _ => AuthClientProfileConfig.webPlayerClientId,
       };
@@ -517,7 +586,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
             lastProfileRefreshTimestampMs: nowMs,
           ),
           spDc: normalizedSpDc,
-          accessToken: trimmedToken,
+          accessToken: resolvedToken,
           accessTokenExpiryMs: expiryMs,
           activeClientId: activeClientId,
         );
@@ -536,7 +605,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
       // NativePlaybackSessionBridge reads all 9 newly written keys cleanly.
       await _tokenStore.replaceActiveSession(
         spDc: normalizedSpDc,
-        accessToken: trimmedToken,
+        accessToken: resolvedToken,
         accessTokenExpiryMs: expiryMs,
         activeClientId: activeClientId,
         username: profile.id,
@@ -653,7 +722,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
         await _emitSwitchRecovery(
           outgoingUser: outgoingUser,
           errorMessage:
-              '${targetRecord.account.displayName}’s session expired. Please log in again.',
+              "${targetRecord.account.displayName}'s session expired. Please log in again.",
           emit: emit,
         );
         return;
@@ -727,7 +796,6 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
 
         // Step 6: Emit Authenticated state, schedule proactive refresh timer,
         // and trigger background profile refresh (8h TTL).
-
         final otherAccounts =
             await _loadOtherAccounts(updatedRecord.account.userId);
         emit(
@@ -752,7 +820,10 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
   ) async {
     final String? outgoingUserId = switch (state) {
       Authenticated(:final user) => user.id,
-      _ => await _tokenStore.getUsername(),
+      Unauthenticated() => await _tokenStore.getUsername(),
+      Authenticating() => await _tokenStore.getUsername(),
+      SwitchingAccount() => await _tokenStore.getUsername(),
+      AuthError() => await _tokenStore.getUsername(),
     };
 
     await _executeTeardown(

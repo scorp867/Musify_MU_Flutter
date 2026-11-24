@@ -38,7 +38,12 @@ final class AuthLoginCancelled extends AuthEvent {
   const AuthLoginCancelled();
 }
 
-/// WebView captured tokens after successful Spotify login.
+/// WebView captured credentials after successful Spotify login.
+///
+/// When [accessToken] is empty (for example on mobile browser flows where
+/// Spotify sets the `HttpOnly` `sp_dc` cookie on redirect without booting the
+/// desktop WebPlayer JS bundle), `AuthBloc` exchanges [spDcCookie] via
+/// `SpotifyTokenRefresher.refreshForSpDc` using server-synced TOTP.
 @immutable
 final class AuthTokensCaptured extends AuthEvent {
   final String spDcCookie;
@@ -48,7 +53,7 @@ final class AuthTokensCaptured extends AuthEvent {
 
   const AuthTokensCaptured({
     required this.spDcCookie,
-    required this.accessToken,
+    this.accessToken = '',
     this.clientId,
     this.accessTokenExpiryMs,
   });

@@ -186,7 +186,7 @@ void main() {
           .setMockMethodCallHandler(channel, null);
     });
 
-    test('invokes getCookies and clearWebSession on Android and propagates PlatformException', () async {
+    test('invokes getCookies, clearWebSession, and configureLoginWebView on Android and propagates PlatformException', () async {
       final calls = <MethodCall>[];
       var failClear = false;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -204,6 +204,9 @@ void main() {
           }
           return true;
         }
+        if (call.method == 'configureLoginWebView') {
+          return true;
+        }
         return null;
       });
 
@@ -212,7 +215,16 @@ void main() {
       final cookies = await service.getCookies('https://open.spotify.com');
       expect(cookies, equals('sp_dc=cookie_abc'));
       await service.clearWebSession();
-      expect(calls.map((c) => c.method).toList(), equals(['getCookies', 'clearWebSession']));
+      final configured = await service.configureLoginWebView(7);
+      expect(configured, isTrue);
+      expect(
+        calls.map((c) => c.method).toList(),
+        equals(['getCookies', 'clearWebSession', 'configureLoginWebView']),
+      );
+      expect(
+        calls.last.arguments,
+        equals(<String, Object>{'webViewId': 7}),
+      );
 
       failClear = true;
       await expectLater(
@@ -221,6 +233,10 @@ void main() {
       );
       await expectLater(
         service.getCookies('   '),
+        throwsA(isA<ArgumentError>()),
+      );
+      await expectLater(
+        service.configureLoginWebView(-1),
         throwsA(isA<ArgumentError>()),
       );
     });
@@ -236,6 +252,7 @@ void main() {
       final service = PlatformCookieService(isAndroidProvider: () => false);
       expect(await service.getCookies('https://open.spotify.com'), isNull);
       await service.clearWebSession();
+      expect(await service.configureLoginWebView(0), isFalse);
       expect(invoked, isFalse);
     });
   });

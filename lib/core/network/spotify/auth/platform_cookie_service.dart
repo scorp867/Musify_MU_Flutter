@@ -6,9 +6,11 @@ import 'package:flutter/services.dart';
 /// Injectable platform bridge wrapping Android's `com.musify.mu/cookies`
 /// [MethodChannel] (`MainActivity.kt`).
 ///
-/// Provides access to HttpOnly WebView cookies (`getCookies`) and deterministic
+/// Provides access to HttpOnly WebView cookies (`getCookies`), deterministic
 /// full WebView session clearing (`clearWebSession`: `CookieManager.removeAllCookies`
-/// + `flush` + `WebStorage.deleteAllData`).
+/// + `flush` + `WebStorage.deleteAllData`), and native Android `WebView`
+/// login configuration (`configureLoginWebView`: third-party cookies, DOM
+/// storage, responsive viewport, and single-window challenge navigation).
 ///
 /// On non-Android platforms (including host unit tests unless overridden via
 /// [isAndroidProvider]), calls degrade cleanly via explicit platform checks
@@ -60,5 +62,36 @@ class PlatformCookieService {
       return;
     }
     await _channel.invokeMethod<bool>('clearWebSession');
+  }
+
+  /// Configures the underlying native Android `WebView` identified by
+  /// [webViewIdentifier] (`AndroidWebViewController.webViewIdentifier`) for
+  /// Spotify authentication and interactive challenge completion:
+  /// - Enables first-party and third-party cookies (`CookieManager`).
+  /// - Enables `domStorageEnabled`, `useWideViewPort`, and `loadWithOverviewMode`.
+  /// - Disables `supportMultipleWindows` so popup/challenge navigations render
+  ///   inside the visible WebView instead of dropping silently.
+  ///
+  /// Returns `false` on non-Android platforms or if the WebView instance is not
+  /// attached yet. Throws [ArgumentError] if [webViewIdentifier] is negative.
+  Future<bool> configureLoginWebView(int webViewIdentifier) async {
+    if (webViewIdentifier < 0) {
+      throw ArgumentError.value(
+        webViewIdentifier,
+        'webViewIdentifier',
+        'webViewIdentifier must be non-negative',
+      );
+    }
+    if (!_isAndroidProvider()) {
+      return false;
+    }
+    final configured = await _channel.invokeMethod<bool>(
+      'configureLoginWebView',
+      <String, Object>{'webViewId': webViewIdentifier},
+    );
+    return switch (configured) {
+      final bool value => value,
+      null => false,
+    };
   }
 }
