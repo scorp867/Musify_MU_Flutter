@@ -16,6 +16,11 @@
 
 namespace spotify::drm {
 
+enum class MediaType : uint8_t {
+    Audio = 0,
+    Video = 1,
+};
+
 struct WidevineLicenseContext {
     std::string license_url;
     std::string auth_header;
@@ -42,7 +47,8 @@ public:
 
     static WidevineLicenseClient& defaultInstance();
 
-    [[nodiscard]] WidevineLicenseContext resolveLicenseContext();
+    [[nodiscard]] WidevineLicenseContext resolveLicenseContext(
+        MediaType media_type = MediaType::Audio);
 
     /// Returns true in 0ms if a live `AMediaDrm` session for `pssh_bytes` is already warm in the LRU pool.
     [[nodiscard]] bool hasWarmSession(const std::vector<uint8_t>& pssh_bytes);
@@ -56,7 +62,8 @@ public:
         const std::string& license_url,
         const std::string& auth_header,
         int max_retries = 3,
-        const network::CancelPredicate& cancel_pred = nullptr);
+        const network::CancelPredicate& cancel_pred = nullptr,
+        MediaType media_type = MediaType::Audio);
 
     /// Explicitly closes a specific `AMediaDrm` session and removes it from the LRU cache.
     void closeSession(const std::vector<uint8_t>& session_id);
@@ -73,7 +80,8 @@ public:
     [[nodiscard]] network::HttpResponse executeLicensePost(
         const std::string& license_url,
         const std::string& auth_header,
-        const std::vector<uint8_t>& challenge) const;
+        const std::vector<uint8_t>& challenge,
+        MediaType media_type = MediaType::Audio) const;
 
     /// Executes a Widevine CDM device provisioning POST using the native C++ HTTP client.
     [[nodiscard]] network::HttpResponse executeProvisioningPost(
@@ -88,7 +96,7 @@ private:
 
     static constexpr size_t kMaxConcurrentSessions = 6;
 
-    std::string resolveLicenseUrl();
+    std::string resolveLicenseUrl(MediaType media_type = MediaType::Audio);
     bool ensureMediaDrmLocked();
     bool handleProvisioningLocked(const network::CancelPredicate& cancel_pred = nullptr);
     void evictAllSessionsLocked();
@@ -99,8 +107,10 @@ private:
     network::NativeHttpClient& http_client_;
 
     std::mutex mutex_;
-    std::string cached_url_;
-    std::chrono::steady_clock::time_point expires_at_{};
+    std::string cached_audio_url_;
+    std::chrono::steady_clock::time_point audio_expires_at_{};
+    std::string cached_video_url_;
+    std::chrono::steady_clock::time_point video_expires_at_{};
     std::atomic<uint64_t> url_generation_{0};
 
     std::mutex drm_mutex_;

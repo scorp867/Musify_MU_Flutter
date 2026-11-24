@@ -19,6 +19,7 @@
 #include "player/ContextPlayerImpl.h"
 #include "rendering/AudioTrackPlayer.h"
 #include "rendering/CoreAudioTrackPlayer.h"
+#include "rendering/CosmosTrackPlayer.h"
 #include "rendering/RoutingTrackPlayer.h"
 #include "rendering/UnplayableTrackPlayer.h"
 #include "streamer/FileStreamerImpl.h"
@@ -70,7 +71,9 @@ struct NativePlaybackServices {
     }
 };
 
-std::shared_ptr<spotify::player::rendering::TrackPlayer> buildRoutingTrackPlayer(AudioEngine* engine) {
+std::shared_ptr<spotify::player::rendering::TrackPlayer> buildRoutingTrackPlayer(
+    AudioEngine* engine,
+    const std::shared_ptr<spotify::player::rendering::CosmosTrackPlayer>& cosmos_player) {
     auto& services = NativePlaybackServices::instance();
     auto core_player = std::make_shared<spotify::player::rendering::CoreAudioTrackPlayer>(
         engine,
@@ -81,11 +84,36 @@ std::shared_ptr<spotify::player::rendering::TrackPlayer> buildRoutingTrackPlayer
         services.track_info_provider);
     auto unplayable_player = std::make_shared<spotify::player::rendering::UnplayableTrackPlayer>();
 
+    // 1:1 with liborbit-jni-spotify.so PlayerRenderingSetupImpl (`0x0f4a718` AudioTrackPlayer,
+    // `0x0f4a728` CosmosTrackPlayer — mutually exclusive via `track_player` metadata).
     std::vector<std::shared_ptr<spotify::player::rendering::TrackPlayer>> child_players;
     child_players.push_back(std::move(audio_player));
+    if (cosmos_player) {
+        child_players.push_back(cosmos_player);
+    }
     return std::make_shared<spotify::player::rendering::RoutingTrackPlayer>(
         std::move(child_players),
         std::move(unplayable_player));
+}
+
+int32_t map_error_name_to_proto_code(std::string_view name) noexcept {
+    if (name == "PLAYBACK_STUCK") return 1;
+    if (name == "PLAYBACK_ERROR" || name == "LOAD_FAILED") return 2;
+    if (name == "SKIP_TO_PREV_RESTRICTED") return 9;
+    if (name == "SKIP_TO_NEXT_RESTRICTED") return 10;
+    if (name == "ONE_TRACK_UNPLAYABLE") return 19;
+    if (name == "VIDEO_PLAYBACK_ERROR") return 24;
+    if (name == "VIDEO_GEOGRAPHICALLY_RESTRICTED") return 25;
+    if (name == "VIDEO_UNSUPPORTED_PLATFORM_VERSION") return 26;
+    if (name == "VIDEO_UNSUPPORTED_CLIENT_VERSION") return 27;
+    if (name == "VIDEO_UNSUPPORTED_KEY_SYSTEM") return 28;
+    if (name == "VIDEO_MANIFEST_DELETED") return 29;
+    if (name == "VIDEO_COUNTRY_RESTRICTED") return 30;
+    if (name == "VIDEO_UNAVAILABLE") return 31;
+    if (name == "VIDEO_CATALOGUE_RESTRICTED") return 32;
+    if (name == "TIMEOUT") return 34;
+    if (name == "SIGNAL_NOT_AVAILABLE") return 42;
+    return 36;  // UNKNOWN
 }
 
 } // namespace
@@ -544,16 +572,21 @@ MUSIFY_EXPORT intptr_t musify_init_dart_api_dl(void* data) {
 
 MUSIFY_EXPORT void* musify_cpi_create(void* engine_handle) {
     auto* engine = static_cast<AudioEngine*>(engine_handle);
-    auto routing_player = buildRoutingTrackPlayer(engine);
+    auto cosmos_player = std::make_shared<spotify::player::rendering::CosmosTrackPlayer>();
+    auto routing_player = buildRoutingTrackPlayer(engine, cosmos_player);
     auto* cpi = new spotify::player::ContextPlayerImpl(
         std::move(routing_player),
         &NativePlaybackServices::instance().track_info_provider);
+    cpi->set_cosmos_track_player(std::move(cosmos_player));
     return static_cast<void*>(cpi);
 }
 
 MUSIFY_EXPORT void musify_cpi_destroy(void* handle) {
     if (!handle) return;
     auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(handle);
+    if (auto cosmos = cpi->get_cosmos_track_player(); cosmos != nullptr) {
+        cosmos->setCommandSink(nullptr);
+    }
     delete cpi;
 }
 
@@ -561,7 +594,12 @@ MUSIFY_EXPORT void musify_cpi_set_audio_engine(void* handle, void* engine_handle
     if (!handle) return;
     auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(handle);
     auto* engine = static_cast<AudioEngine*>(engine_handle);
-    cpi->set_track_player(buildRoutingTrackPlayer(engine));
+    auto cosmos_player = cpi->get_cosmos_track_player();
+    if (!cosmos_player) {
+        cosmos_player = std::make_shared<spotify::player::rendering::CosmosTrackPlayer>();
+        cpi->set_cosmos_track_player(cosmos_player);
+    }
+    cpi->set_track_player(buildRoutingTrackPlayer(engine, cosmos_player));
 }
 
 MUSIFY_EXPORT int32_t musify_cpi_handle_command(
@@ -678,24 +716,146 @@ MUSIFY_EXPORT void musify_cpi_set_error_port(void* handle, int64_t dart_port) {
     }
     cpi->set_error_callback([dart_port](const std::string& error_code, const std::string& message) {
         if (Dart_PostCObject_DL == nullptr) return;
-        std::string err_str = error_code;
+        const int32_t proto_code = map_error_name_to_proto_code(error_code);
+        std::unordered_map<std::string, std::string> data;
         if (!message.empty()) {
-            if (!err_str.empty()) err_str += ": ";
-            err_str += message;
+            data["reasons"] = message;
+            const std::string_view msg_sv(message);
+            const std::string_view marker = "(track_uri=";
+            const size_t start = msg_sv.find(marker);
+            if (start != std::string_view::npos) {
+                const size_t uri_start = start + marker.size();
+                const size_t uri_end = msg_sv.find(')', uri_start);
+                if (uri_end != std::string_view::npos && uri_end > uri_start) {
+                    data["track_uri"] = std::string(msg_sv.substr(uri_start, uri_end - uri_start));
+                }
+            }
         }
-        if (err_str.empty()) return;
+        const auto err_bytes = spotify::player::StateEmitter::encode_context_player_error(
+            proto_code,
+            message.empty() ? error_code : message,
+            data);
+        if (err_bytes.empty()) return;
 
         Dart_CObject cobj;
         cobj.type = Dart_CObject_kTypedData;
         cobj.value.as_typed_data.type = Dart_TypedData_kUint8;
-        cobj.value.as_typed_data.length = static_cast<intptr_t>(err_str.size());
-        cobj.value.as_typed_data.values = reinterpret_cast<const uint8_t*>(err_str.data());
+        cobj.value.as_typed_data.length = static_cast<intptr_t>(err_bytes.size());
+        cobj.value.as_typed_data.values = err_bytes.data();
         if (!Dart_PostCObject_DL(dart_port, &cobj)) {
             PLAYER_REMOTE_LOGD(
                 "Dart_PostCObject_DL(player_error) returned false for port=%lld",
                 static_cast<long long>(dart_port));
         }
     });
+}
+
+// ===========================================================================
+// CosmosTrackPlayer (`sp://videoplayer/v1`) & Video Policy/Config FFI Bridge
+// ===========================================================================
+
+MUSIFY_EXPORT void musify_videoplayer_set_command_port(void* cpi_handle, int64_t dart_port) {
+    if (!cpi_handle) return;
+    auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(cpi_handle);
+    auto cosmos = cpi->get_cosmos_track_player();
+    if (!cosmos) return;
+    if (dart_port == 0) {
+        cosmos->setCommandSink(nullptr);
+        return;
+    }
+    cosmos->setCommandSink([dart_port](const std::string& json_utf8) {
+        if (json_utf8.empty() || Dart_PostCObject_DL == nullptr) return;
+        Dart_CObject cobj;
+        cobj.type = Dart_CObject_kString;
+        cobj.value.as_string = json_utf8.c_str();
+        if (!Dart_PostCObject_DL(dart_port, &cobj)) {
+            PLAYER_REMOTE_LOGD(
+                "Dart_PostCObject_DL(videoplayer_command) returned false for port=%lld len=%zu",
+                static_cast<long long>(dart_port),
+                json_utf8.size());
+        }
+    });
+}
+
+MUSIFY_EXPORT int32_t musify_videoplayer_subscribe(void* cpi_handle) {
+    if (!cpi_handle) return -3;
+    auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(cpi_handle);
+    auto cosmos = cpi->get_cosmos_track_player();
+    if (!cosmos) return -3;
+    cosmos->subscribe();
+    return 0;
+}
+
+MUSIFY_EXPORT int32_t musify_videoplayer_post_state(
+    void* cpi_handle,
+    const char* json_utf8,
+    int32_t len) {
+    if (!cpi_handle) return -3;
+    auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(cpi_handle);
+    auto cosmos = cpi->get_cosmos_track_player();
+    if (!cosmos) return -3;
+    if (!json_utf8 || len <= 0) return -1;
+    return cosmos->postState(std::string_view(json_utf8, static_cast<size_t>(len)));
+}
+
+MUSIFY_EXPORT int32_t musify_videoplayer_post_advance(
+    void* cpi_handle,
+    const char* json_utf8,
+    int32_t len) {
+    if (!cpi_handle) return -3;
+    auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(cpi_handle);
+    auto cosmos = cpi->get_cosmos_track_player();
+    if (!cosmos) return -3;
+    if (!json_utf8 || len <= 0) return -1;
+    return cosmos->postAdvance(std::string_view(json_utf8, static_cast<size_t>(len)));
+}
+
+MUSIFY_EXPORT int32_t musify_videoplayer_post_error(
+    void* cpi_handle,
+    const char* json_utf8,
+    int32_t len) {
+    if (!cpi_handle) return -3;
+    auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(cpi_handle);
+    auto cosmos = cpi->get_cosmos_track_player();
+    if (!cosmos) return -3;
+    if (!json_utf8 || len <= 0) return -1;
+    return cosmos->postError(std::string_view(json_utf8, static_cast<size_t>(len)));
+}
+
+MUSIFY_EXPORT int32_t musify_videoplayer_post_event(
+    void* cpi_handle,
+    const char* json_utf8,
+    int32_t len) {
+    if (!cpi_handle) return -3;
+    auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(cpi_handle);
+    auto cosmos = cpi->get_cosmos_track_player();
+    if (!cosmos) return -3;
+    const std::string_view sv =
+        (json_utf8 && len > 0) ? std::string_view(json_utf8, static_cast<size_t>(len))
+                               : std::string_view{};
+    return cosmos->postEvent(sv);
+}
+
+MUSIFY_EXPORT void musify_cpi_set_video_policy(
+    void* cpi_handle,
+    int32_t mixed_video_enabled,
+    int32_t video_network_available) {
+    if (!cpi_handle) return;
+    auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(cpi_handle);
+    cpi->set_video_policy(mixed_video_enabled != 0, video_network_available != 0);
+}
+
+MUSIFY_EXPORT void musify_cpi_set_video_config(
+    void* cpi_handle,
+    float playback_speed,
+    const char* subtitle_lang,
+    int32_t closed_captions) {
+    if (!cpi_handle) return;
+    auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(cpi_handle);
+    cpi->set_video_config(
+        playback_speed,
+        subtitle_lang != nullptr ? std::string(subtitle_lang) : std::string{},
+        closed_captions != 0);
 }
 
 // ===========================================================================

@@ -505,6 +505,60 @@ class MusifyFfiBindings {
             .lookup<NativeFunction<Void Function(Pointer<Void>, Int64)>>(
               'musify_connect_set_diagnostic_port',
             )
+            .asFunction(),
+        _videoplayerSetCommandPort = lib
+            .lookup<NativeFunction<Void Function(Pointer<Void>, Int64)>>(
+              'musify_videoplayer_set_command_port',
+            )
+            .asFunction(),
+        _videoplayerSubscribe = lib
+            .lookup<NativeFunction<Int32 Function(Pointer<Void>)>>(
+              'musify_videoplayer_subscribe',
+            )
+            .asFunction(),
+        _videoplayerPostState = lib
+            .lookup<
+                NativeFunction<
+                    Int32 Function(Pointer<Void>, Pointer<Utf8>, Int32)>>(
+              'musify_videoplayer_post_state',
+            )
+            .asFunction(),
+        _videoplayerPostAdvance = lib
+            .lookup<
+                NativeFunction<
+                    Int32 Function(Pointer<Void>, Pointer<Utf8>, Int32)>>(
+              'musify_videoplayer_post_advance',
+            )
+            .asFunction(),
+        _videoplayerPostError = lib
+            .lookup<
+                NativeFunction<
+                    Int32 Function(Pointer<Void>, Pointer<Utf8>, Int32)>>(
+              'musify_videoplayer_post_error',
+            )
+            .asFunction(),
+        _videoplayerPostEvent = lib
+            .lookup<
+                NativeFunction<
+                    Int32 Function(Pointer<Void>, Pointer<Utf8>, Int32)>>(
+              'musify_videoplayer_post_event',
+            )
+            .asFunction(),
+        _cpiSetVideoPolicy = lib
+            .lookup<
+                NativeFunction<Void Function(Pointer<Void>, Int32, Int32)>>(
+              'musify_cpi_set_video_policy',
+            )
+            .asFunction(),
+        _cpiSetVideoConfig = lib
+            .lookup<
+                NativeFunction<
+                    Void Function(
+                      Pointer<Void>,
+                      Float,
+                      Pointer<Utf8>,
+                      Int32,
+                    )>>('musify_cpi_set_video_config')
             .asFunction();
 
   static const String _libName = 'libmusify_audio.so';
@@ -692,6 +746,16 @@ class MusifyFfiBindings {
   final void Function(Pointer<Void>, int) _connectSetDodoPort;
   final void Function(Pointer<Void>, int) _connectSetInstallSpotifyPort;
   final void Function(Pointer<Void>, int) _connectSetDiagnosticPort;
+
+  final void Function(Pointer<Void>, int) _videoplayerSetCommandPort;
+  final int Function(Pointer<Void>) _videoplayerSubscribe;
+  final int Function(Pointer<Void>, Pointer<Utf8>, int) _videoplayerPostState;
+  final int Function(Pointer<Void>, Pointer<Utf8>, int) _videoplayerPostAdvance;
+  final int Function(Pointer<Void>, Pointer<Utf8>, int) _videoplayerPostError;
+  final int Function(Pointer<Void>, Pointer<Utf8>, int) _videoplayerPostEvent;
+  final void Function(Pointer<Void>, int, int) _cpiSetVideoPolicy;
+  final void Function(Pointer<Void>, double, Pointer<Utf8>, int)
+      _cpiSetVideoConfig;
 
   // --- Public API ---
 
@@ -1001,4 +1065,55 @@ class MusifyFfiBindings {
       _connectSetInstallSpotifyPort(h, port);
   void connectSetDiagnosticPort(Pointer<Void> h, int dartPort) =>
       _connectSetDiagnosticPort(h, dartPort);
+
+  void videoplayerSetCommandPort(Pointer<Void> cpiHandle, int dartPort) =>
+      _videoplayerSetCommandPort(cpiHandle, dartPort);
+  int videoplayerSubscribe(Pointer<Void> cpiHandle) =>
+      _videoplayerSubscribe(cpiHandle);
+  int videoplayerPostState(
+    Pointer<Void> cpiHandle,
+    Pointer<Utf8> jsonUtf8,
+    int len,
+  ) =>
+      _videoplayerPostState(cpiHandle, jsonUtf8, len);
+  int videoplayerPostAdvance(
+    Pointer<Void> cpiHandle,
+    Pointer<Utf8> jsonUtf8,
+    int len,
+  ) =>
+      _videoplayerPostAdvance(cpiHandle, jsonUtf8, len);
+  int videoplayerPostError(
+    Pointer<Void> cpiHandle,
+    Pointer<Utf8> jsonUtf8,
+    int len,
+  ) =>
+      _videoplayerPostError(cpiHandle, jsonUtf8, len);
+  int videoplayerPostEvent(
+    Pointer<Void> cpiHandle,
+    Pointer<Utf8> jsonUtf8,
+    int len,
+  ) =>
+      _videoplayerPostEvent(cpiHandle, jsonUtf8, len);
+  void cpiSetVideoPolicy(
+    Pointer<Void> cpiHandle,
+    int mixedVideoEnabled,
+    int videoNetworkAvailable,
+  ) =>
+      _cpiSetVideoPolicy(
+        cpiHandle,
+        mixedVideoEnabled,
+        videoNetworkAvailable,
+      );
+  void cpiSetVideoConfig(
+    Pointer<Void> cpiHandle,
+    double playbackSpeed,
+    Pointer<Utf8> subtitleLang,
+    int closedCaptions,
+  ) =>
+      _cpiSetVideoConfig(
+        cpiHandle,
+        playbackSpeed,
+        subtitleLang,
+        closedCaptions,
+      );
 }

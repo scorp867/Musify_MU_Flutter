@@ -20,11 +20,29 @@ constexpr uint8_t kWidevineUuid[16] = {
 
 constexpr const char* kPrimarySpclient = "https://gae2-spclient.spotify.com";
 constexpr const char* kFallbackSpclient = "https://spclient.wg.spotify.com";
-constexpr const char* kMelodyPath =
+constexpr const char* kMelodyAudioPath =
     "/melody/v1/license_url?keysystem=com.widevine.alpha&mediatype=audio&sdk_name=harmony&sdk_version=4.81.1";
-constexpr const char* kDirectFallbackLicenseUrl =
+constexpr const char* kMelodyVideoPath =
+    "/melody/v1/license_url?keysystem=com.widevine.alpha&mediatype=video&sdk_name=harmony&sdk_version=4.81.1";
+constexpr const char* kDirectFallbackAudioLicenseUrl =
     "https://gae2-spclient.spotify.com/widevine-license/v1/audio/license";
+constexpr const char* kDirectFallbackVideoLicenseUrl =
+    "https://gae2-spclient.spotify.com/widevine-license/v1/video/license";
 constexpr int64_t kBaseBackoffMs = 350;
+
+constexpr const char* melodyPathFor(MediaType media_type) noexcept {
+    return media_type == MediaType::Video ? kMelodyVideoPath : kMelodyAudioPath;
+}
+
+constexpr const char* directFallbackUrlFor(MediaType media_type) noexcept {
+    return media_type == MediaType::Video
+               ? kDirectFallbackVideoLicenseUrl
+               : kDirectFallbackAudioLicenseUrl;
+}
+
+constexpr const char* keyRequestMimeTypeFor(MediaType media_type) noexcept {
+    return media_type == MediaType::Video ? "video/mp4" : "audio/mp4";
+}
 
 bool isPsshBox(const std::vector<uint8_t>& bytes) noexcept {
     if (bytes.size() < 32) return false;
@@ -343,7 +361,8 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
     const std::string& license_url,
     const std::string& auth_header,
     int max_retries,
-    const network::CancelPredicate& cancel_pred) {
+    const network::CancelPredicate& cancel_pred,
+    MediaType media_type) {
     if (pssh_bytes.empty()) {
         WV_LOGE("acquireStreamingSession called with empty PSSH bytes");
         return {};
@@ -418,12 +437,13 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
         // 3. Generate Widevine streaming key request challenge.
         const uint8_t* key_req_ptr = nullptr;
         size_t key_req_size = 0;
+        const char* const init_mime = keyRequestMimeTypeFor(media_type);
         media_status_t kr_st = AMediaDrm_getKeyRequest(
             media_drm_,
             &sid,
             formatted_pssh.data(),
             formatted_pssh.size(),
-            "audio/mp4",
+            init_mime,
             KEY_TYPE_STREAMING,
             nullptr,
             0,
@@ -437,7 +457,7 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
                     &sid,
                     formatted_pssh.data(),
                     formatted_pssh.size(),
-                    "audio/mp4",
+                    init_mime,
                     KEY_TYPE_STREAMING,
                     nullptr,
                     0,
@@ -478,7 +498,7 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
             break;
         }
 
-        license_resp = executeLicensePost(license_url, auth_header, challenge);
+        license_resp = executeLicensePost(license_url, auth_header, challenge, media_type);
         permit.complete(license_resp.transport_ok
                             ? network::TransferOutcome::Success
                             : network::TransferOutcome::TransportFailure);
@@ -587,8 +607,10 @@ void WidevineLicenseClient::closeAllSessions() {
 void WidevineLicenseClient::clearUserState() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        cached_url_.clear();
-        expires_at_ = std::chrono::steady_clock::time_point{};
+        cached_audio_url_.clear();
+        audio_expires_at_ = std::chrono::steady_clock::time_point{};
+        cached_video_url_.clear();
+        video_expires_at_ = std::chrono::steady_clock::time_point{};
         url_generation_.fetch_add(1, std::memory_order_acq_rel);
     }
     size_t evicted_sessions = 0;
@@ -603,9 +625,9 @@ void WidevineLicenseClient::clearUserState() {
             evicted_sessions);
 }
 
-WidevineLicenseContext WidevineLicenseClient::resolveLicenseContext() {
+WidevineLicenseContext WidevineLicenseClient::resolveLicenseContext(MediaType media_type) {
     WidevineLicenseContext ctx;
-    ctx.license_url = resolveLicenseUrl();
+    ctx.license_url = resolveLicenseUrl(media_type);
 
     const auto creds = auth_store_.snapshot();
     if (!creds.access_token.empty()) {
@@ -620,9 +642,10 @@ WidevineLicenseContext WidevineLicenseClient::resolveLicenseContext() {
 network::HttpResponse WidevineLicenseClient::executeLicensePost(
     const std::string& license_url,
     const std::string& auth_header,
-    const std::vector<uint8_t>& challenge) const {
+    const std::vector<uint8_t>& challenge,
+    MediaType media_type) const {
     const std::string target_url =
-        license_url.empty() ? std::string(kDirectFallbackLicenseUrl) : license_url;
+        license_url.empty() ? std::string(directFallbackUrlFor(media_type)) : license_url;
 
     const auto creds = auth_store_.snapshot();
     const bool has_store_token = !creds.access_token.empty();
@@ -699,31 +722,38 @@ network::HttpResponse WidevineLicenseClient::executeProvisioningPost(
     return resp;
 }
 
-std::string WidevineLicenseClient::resolveLicenseUrl() {
+std::string WidevineLicenseClient::resolveLicenseUrl(MediaType media_type) {
     const auto now = std::chrono::steady_clock::now();
     uint64_t start_url_generation = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         start_url_generation = url_generation_.load(std::memory_order_acquire);
-        if (!cached_url_.empty() && expires_at_ > now) {
-            return cached_url_;
+        const std::string& cached_url =
+            media_type == MediaType::Video ? cached_video_url_ : cached_audio_url_;
+        const auto expires_at =
+            media_type == MediaType::Video ? video_expires_at_ : audio_expires_at_;
+        if (!cached_url.empty() && expires_at > now) {
+            return cached_url;
         }
     }
+
+    const char* const melody_path = melodyPathFor(media_type);
+    const char* const direct_fallback_url = directFallbackUrlFor(media_type);
 
     // When offline, return the deterministic direct Widevine license endpoint immediately
     // without blocking so warm AMediaDrm LRU session hits resolve in 0ms.
     auto permit = network::NativeTrafficController::instance().acquirePermit(
         network::RequestPriority::P1_PlaybackSetup,
         network::OfflinePolicy::FailFastOffline,
-        "drm:melody_url");
+        media_type == MediaType::Video ? "drm:melody_url_video" : "drm:melody_url");
     if (!permit) {
-        return kDirectFallbackLicenseUrl;
+        return direct_fallback_url;
     }
 
     bool any_transport_ok = false;
     const char* hosts[2] = {kPrimarySpclient, kFallbackSpclient};
     for (const char* host : hosts) {
-        const std::string req_url = std::string(host) + kMelodyPath;
+        const std::string req_url = std::string(host) + melody_path;
         const auto resp = http_client_.get(
             req_url,
             {{"Accept", "application/json"}},
@@ -769,21 +799,31 @@ std::string WidevineLicenseClient::resolveLicenseUrl() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (url_generation_.load(std::memory_order_acquire) == start_url_generation) {
-                cached_url_ = uri;
-                expires_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(safe_ttl);
+                if (media_type == MediaType::Video) {
+                    cached_video_url_ = uri;
+                    video_expires_at_ =
+                        std::chrono::steady_clock::now() + std::chrono::seconds(safe_ttl);
+                } else {
+                    cached_audio_url_ = uri;
+                    audio_expires_at_ =
+                        std::chrono::steady_clock::now() + std::chrono::seconds(safe_ttl);
+                }
             }
         }
         permit.complete(network::TransferOutcome::Success);
-        WV_LOGI("Resolved Widevine license URL: %s (ttl=%llds)",
-                uri.c_str(), static_cast<long long>(safe_ttl));
+        WV_LOGI("Resolved Widevine license URL (%s): %s (ttl=%llds)",
+                media_type == MediaType::Video ? "video" : "audio",
+                uri.c_str(),
+                static_cast<long long>(safe_ttl));
         return uri;
     }
 
     permit.complete(any_transport_ok
                         ? network::TransferOutcome::Success
                         : network::TransferOutcome::TransportFailure);
-    WV_LOGW("Falling back to direct Widevine license endpoint");
-    return kDirectFallbackLicenseUrl;
+    WV_LOGW("Falling back to direct Widevine license endpoint (%s)",
+            media_type == MediaType::Video ? "video" : "audio");
+    return direct_fallback_url;
 }
 
 } // namespace spotify::drm

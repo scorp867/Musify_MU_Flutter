@@ -45,7 +45,8 @@ public:
             bool is_repeating_track,
             bool has_queue,
             bool supports_playback_speed = false,
-            bool has_active_sleep_timer = false) const {
+            bool has_active_sleep_timer = false,
+            const std::unordered_map<std::string, std::vector<std::string>>& extra_disallow_signals = {}) const {
         std::vector<uint8_t> buf;
 
         // Field 1: disallow_pausing_reasons
@@ -215,7 +216,31 @@ public:
         encode_mode_restrictions_map(buf, 25, disallow_setting_modes_);
 
         // Field 26: disallow_signals (map<string, RestrictionReasons>)
-        encode_signal_restrictions_map(buf, 26, disallow_signals_);
+        // Merges persistent custom disallow_signals_ with per-track evaluated signal restrictions
+        // (1:1 with liborbit-jni-spotify.so @ 0x0eb9fc0..0x0eba1b0).
+        if (extra_disallow_signals.empty()) {
+            encode_signal_restrictions_map(buf, 26, disallow_signals_);
+        } else if (disallow_signals_.empty()) {
+            encode_signal_restrictions_map(buf, 26, extra_disallow_signals);
+        } else {
+            auto merged = disallow_signals_;
+            for (const auto& [sig, reasons] : extra_disallow_signals) {
+                auto& dest = merged[sig];
+                for (const auto& r : reasons) {
+                    bool exists = false;
+                    for (const auto& existing : dest) {
+                        if (existing == r) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists) {
+                        dest.push_back(r);
+                    }
+                }
+            }
+            encode_signal_restrictions_map(buf, 26, merged);
+        }
 
         // Field 27: disallow_play_as_next_in_queue_reasons (repeated string)
         if (!custom_disallow_play_as_next_in_queue_.empty()) {
@@ -263,6 +288,36 @@ public:
     }
     void set_custom_disallow_play_as_next_in_queue(std::vector<std::string> reasons) {
         custom_disallow_play_as_next_in_queue_ = std::move(reasons);
+    }
+    void set_disallow_signal(const std::string& signal_id, std::vector<std::string> reasons) {
+        if (signal_id.empty()) return;
+        if (reasons.empty()) {
+            disallow_signals_.erase(signal_id);
+        } else {
+            disallow_signals_[signal_id] = std::move(reasons);
+        }
+    }
+    void clear_disallow_signal(const std::string& signal_id) {
+        disallow_signals_.erase(signal_id);
+    }
+    void set_disallow_signals(std::unordered_map<std::string, std::vector<std::string>> signals) {
+        disallow_signals_ = std::move(signals);
+    }
+    [[nodiscard]] const std::unordered_map<std::string, std::vector<std::string>>&
+    get_disallow_signals() const noexcept {
+        return disallow_signals_;
+    }
+    [[nodiscard]] bool is_signal_disallowed(const std::string& signal_id) const noexcept {
+        const auto it = disallow_signals_.find(signal_id);
+        return it != disallow_signals_.end() && !it->second.empty();
+    }
+    [[nodiscard]] std::vector<std::string> get_disallow_signal_reasons(
+            const std::string& signal_id) const {
+        const auto it = disallow_signals_.find(signal_id);
+        if (it == disallow_signals_.end()) {
+            return {};
+        }
+        return it->second;
     }
 
     [[nodiscard]] const std::vector<std::string>& get_custom_disallow_skipping_next() const noexcept {

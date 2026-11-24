@@ -402,6 +402,28 @@ public:
             uint64_t queue_revision = 0) {
         return ::spotify::player::encode_queue(current_track, next_tracks, prev_tracks, queue_revision);
     }
+
+    /// Encodes `spotify.player.esperanto.proto.ContextPlayerError` wire bytes:
+    /// field 1: ErrorCode code (enum varint)
+    /// field 2: string message
+    /// field 3: map<string, string> data
+    [[nodiscard]] static std::vector<uint8_t> encode_context_player_error(
+            int32_t error_code,
+            const std::string& message,
+            const std::unordered_map<std::string, std::string>& data = {}) {
+        std::vector<uint8_t> buf;
+        if (error_code != 0) {
+            encode_varint(buf, (1 << 3) | 0);
+            encode_varint(buf, static_cast<uint64_t>(error_code));
+        }
+        if (!message.empty()) {
+            encode_string_field(buf, 2, message);
+        }
+        if (!data.empty()) {
+            encode_context_metadata(buf, 3, data);
+        }
+        return buf;
+    }
 };
 
 } // namespace spotify::player

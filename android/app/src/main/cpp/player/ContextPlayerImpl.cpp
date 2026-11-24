@@ -3165,6 +3165,84 @@ uint32_t resolve_target_alias_id(const json::JsonValue* parsed, uint32_t explici
     return 0;
 }
 
+bool meta_flag_is_true(const context_view::Entry& track, const char* key) noexcept {
+    const auto it = track.metadata.find(key);
+    if (it == track.metadata.end()) {
+        return false;
+    }
+    return it->second == "true" || it->second == "True" || it->second == "1";
+}
+
+std::string meta_value_or_empty(const context_view::Entry& track, const char* key) {
+    const auto it = track.metadata.find(key);
+    return it != track.metadata.end() ? it->second : std::string{};
+}
+
+void append_unique_reason(std::vector<std::string>& out, std::string_view token) {
+    if (token.empty()) {
+        return;
+    }
+    for (const auto& existing : out) {
+        if (existing == token) {
+            return;
+        }
+    }
+    out.emplace_back(token);
+}
+
+void parse_comma_separated_reasons(std::string_view raw, std::vector<std::string>& out) {
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t comma = raw.find(',', pos);
+        if (comma == std::string_view::npos) {
+            comma = raw.size();
+        }
+        size_t s = pos;
+        size_t e = comma;
+        while (s < e && std::isspace(static_cast<unsigned char>(raw[s]))) {
+            ++s;
+        }
+        while (e > s && std::isspace(static_cast<unsigned char>(raw[e - 1]))) {
+            --e;
+        }
+        if (e > s) {
+            append_unique_reason(out, raw.substr(s, e - s));
+        }
+        pos = (comma < raw.size()) ? (comma + 1) : raw.size();
+    }
+}
+
+const char* map_track_player_error_code_to_name(int32_t code) noexcept {
+    switch (code) {
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::PlaybackStuck):
+            return "PLAYBACK_STUCK";
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::OneTrackUnplayable):
+            return "ONE_TRACK_UNPLAYABLE";
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::VideoPlaybackError):
+            return "VIDEO_PLAYBACK_ERROR";
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::VideoGeographicallyRestricted):
+            return "VIDEO_GEOGRAPHICALLY_RESTRICTED";
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::VideoUnsupportedPlatformVersion):
+            return "VIDEO_UNSUPPORTED_PLATFORM_VERSION";
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::VideoUnsupportedClientVersion):
+            return "VIDEO_UNSUPPORTED_CLIENT_VERSION";
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::VideoUnsupportedKeySystem):
+            return "VIDEO_UNSUPPORTED_KEY_SYSTEM";
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::VideoManifestDeleted):
+            return "VIDEO_MANIFEST_DELETED";
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::VideoCountryRestricted):
+            return "VIDEO_COUNTRY_RESTRICTED";
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::VideoUnavailable):
+            return "VIDEO_UNAVAILABLE";
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::VideoCatalogueRestricted):
+            return "VIDEO_CATALOGUE_RESTRICTED";
+        case static_cast<int32_t>(rendering::VideoContextPlayerErrorCode::Timeout):
+            return "TIMEOUT";
+        default:
+            return "LOAD_FAILED";
+    }
+}
+
 }  // anonymous namespace
 
 ContextPlayerImpl::SessionPlaybackPhase ContextPlayerImpl::map_track_player_state_to_phase(
@@ -3218,6 +3296,8 @@ void ContextPlayerImpl::begin_track_transition_locked(
     position_ms_ = 0;
     duration_ms_ = 0;
     explicit_prev_tracks_.reset();
+    music_video_node_ = MusicVideoNode{};
+    video_switch_node_.switched_to_audio = false;
 }
 
 void ContextPlayerImpl::bump_queue_revision_locked() noexcept {
@@ -3315,6 +3395,517 @@ void ContextPlayerImpl::set_track_player(std::shared_ptr<rendering::TrackPlayer>
 std::shared_ptr<rendering::TrackPlayer> ContextPlayerImpl::get_track_player() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return track_player_;
+}
+
+void ContextPlayerImpl::set_cosmos_track_player(
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos_player) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cosmos_track_player_ = std::move(cosmos_player);
+}
+
+std::shared_ptr<rendering::CosmosTrackPlayer> ContextPlayerImpl::get_cosmos_track_player() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cosmos_track_player_;
+}
+
+std::string ContextPlayerImpl::classify_track_player_locked(const context_view::Entry& track) const {
+    // 1:1 with `liborbit-jni-spotify.so` Track Classifier (`0x0e62d9c` -> `0x0e62ed8`).
+    if (track.uri.empty() ||
+        track.uri == "spotify:meta:null" ||
+        track.is_delimiter() ||
+        track.is_placeholder()) {
+        return {};
+    }
+    // Privacy invariant: vault and local tracks are always audio-only.
+    if (SpotifyPlaybackPolicy::is_vault_entry(track) ||
+        SpotifyPlaybackPolicy::is_local_entry(track)) {
+        return "audio";
+    }
+
+    // 1. Explicit override check (`0x0e62eec..0x0e62f04`): `*track_player_override`.
+    if (const auto ov_it = track.metadata.find("*track_player_override");
+        ov_it != track.metadata.end() && !ov_it->second.empty()) {
+        return ov_it->second;
+    }
+
+    // 2. Network / video-availability policy gate (`w22` via `[x20 + 456]`).
+    const bool video_network_available = video_policy_.video_network_available;
+
+    // 3. Read `media.type` defaulting to `"audio"` (`0x0e62f18..0x0e62f38`).
+    const auto mt_it = track.metadata.find("media.type");
+    const std::string_view media_type =
+        (mt_it != track.metadata.end() && !mt_it->second.empty())
+            ? std::string_view(mt_it->second)
+            : std::string_view("audio");
+
+    if (media_type == "video") {
+        // `0x0e62f3c..0x0e62f60`: online -> "video"; offline -> is_video_offline_available.
+        if (video_network_available) {
+            return "video";
+        }
+        return meta_flag_is_true(track, "is_video_offline_available") ? "video" : "audio";
+    }
+
+    if (media_type == "mixed") {
+        // `0x0e62f64..0x0e62fd8`: mixed_video_enabled (`[x20 + 472]`) gate.
+        if (!video_policy_.mixed_video_enabled) {
+            return "audio";
+        }
+        if (!video_network_available) {
+            return meta_flag_is_true(track, "is_video_offline_available") ? "video" : "audio";
+        }
+        return !meta_flag_is_true(track, "is_audio_offline_available") ? "video" : "audio";
+    }
+
+    // Default / `"audio"` (`0x0e62fa0..0x0e62fc8`): check `media.live`.
+    return meta_flag_is_true(track, "media.live") ? "video" : "audio";
+}
+
+void ContextPlayerImpl::classify_and_stamp_track_locked(context_view::Entry& track) const {
+    const std::string chosen = classify_track_player_locked(track);
+    if (!chosen.empty()) {
+        track.metadata["track_player"] = chosen;
+    }
+}
+
+std::string ContextPlayerImpl::classify_track_player(const context_view::Entry& track) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return classify_track_player_locked(track);
+}
+
+ContextPlayerImpl::VideoPolicyState ContextPlayerImpl::get_video_policy() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return video_policy_;
+}
+
+ContextPlayerImpl::VideoSwitchNode ContextPlayerImpl::get_video_switch_node() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return video_switch_node_;
+}
+
+ContextPlayerImpl::MusicVideoNode ContextPlayerImpl::get_music_video_node() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return music_video_node_;
+}
+
+ContextPlayerImpl::VideoPersistenceState ContextPlayerImpl::get_video_persistence_state() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return video_persistence_state_;
+}
+
+std::optional<rendering::VideoStartContext> ContextPlayerImpl::build_video_start_context_locked(
+    const context_view::Entry& track,
+    std::string_view start_reason_override) const {
+    const auto tp_it = track.metadata.find("track_player");
+    if (tp_it == track.metadata.end() || tp_it->second != "video") {
+        return std::nullopt;
+    }
+    rendering::VideoStartContext ctx;
+    ctx.playback_id = playback_id_;
+    ctx.context_uri = context_uri_;
+    ctx.session_id = session_id_;
+    ctx.play_origin = play_origin_;
+    ctx.player_options.shuffling_context = shuffling_;
+    ctx.player_options.repeating_context =
+        (repeat_mode_ == SessionRepeatMode::Context || repeat_mode_ == SessionRepeatMode::Track);
+    ctx.player_options.repeating_track = (repeat_mode_ == SessionRepeatMode::Track);
+    ctx.client_offline = !video_policy_.video_network_available;
+    ctx.system_initiated = false;
+    ctx.start_reason_override.assign(start_reason_override);
+    ctx.is_list_player = false;
+    ctx.automatically_sync_to_live_head = true;
+
+    constexpr size_t kMaxFutureTracks = 5;
+    for (const auto& q : user_queue_) {
+        if (ctx.future_tracks.size() >= kMaxFutureTracks) break;
+        if (!q.is_delimiter() && !q.is_placeholder()) {
+            ctx.future_tracks.push_back(q);
+        }
+    }
+    if (ctx.future_tracks.size() < kMaxFutureTracks) {
+        const auto next_slice = context_processor_.get_next_tracks(
+            static_cast<int32_t>(kMaxFutureTracks - ctx.future_tracks.size()));
+        for (const auto& n : next_slice) {
+            if (ctx.future_tracks.size() >= kMaxFutureTracks) break;
+            if (!n.is_delimiter() && !n.is_placeholder()) {
+                ctx.future_tracks.push_back(n);
+            }
+        }
+    }
+    return ctx;
+}
+
+void ContextPlayerImpl::set_video_policy(bool mixed_video_enabled, bool video_network_available) {
+    std::shared_ptr<rendering::TrackPlayer> tp;
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+    std::optional<rendering::VideoStartContext> video_start_ctx;
+    context_view::Entry handover_track;
+    int64_t handover_pos_ms = 0;
+    bool handover_paused = false;
+    bool should_handover = false;
+    uint64_t sync_token = 0;
+    StateChangedCallback sc_cb;
+    QueueChangedCallback qc_cb;
+    std::vector<uint8_t> sc_bytes;
+    std::vector<uint8_t> qc_bytes;
+    ConnectDispatchBundle connect_bundle;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const bool policy_changed =
+            (video_policy_.mixed_video_enabled != mixed_video_enabled) ||
+            (video_policy_.video_network_available != video_network_available);
+        video_policy_.mixed_video_enabled = mixed_video_enabled;
+        video_policy_.video_network_available = video_network_available;
+        if (!policy_changed || origin_ != PlaybackOrigin::kLocal || !current_track_.has_value()) {
+            return;
+        }
+        if (SpotifyPlaybackPolicy::is_vault_entry(*current_track_) ||
+            SpotifyPlaybackPolicy::is_local_entry(*current_track_)) {
+            return;
+        }
+
+        const std::string prev_player = meta_value_or_empty(*current_track_, "track_player");
+        classify_and_stamp_track_locked(*current_track_);
+        const std::string next_player = meta_value_or_empty(*current_track_, "track_player");
+
+        if (prev_player != next_player &&
+            playback_phase_ != SessionPlaybackPhase::Idle &&
+            playback_phase_ != SessionPlaybackPhase::Halted) {
+            tp = track_player_;
+            cosmos = cosmos_track_player_;
+            if (tp && pending_player_sync_token_ == 0) {
+                const int64_t live_pos = tp->getPosition();
+                if (live_pos >= 0) {
+                    position_ms_ = live_pos;
+                }
+            }
+            handover_pos_ms = position_ms_ > 0 ? position_ms_ : 0;
+            handover_paused = is_phase_paused(playback_phase_);
+            playback_id_ = generate_playback_id_32hex();
+            playback_phase_ = handover_paused ? SessionPlaybackPhase::Paused
+                                              : SessionPlaybackPhase::BufferingPlay;
+            handover_track = *current_track_;
+            video_start_ctx = build_video_start_context_locked(
+                handover_track,
+                next_player == "video" ? "switched_to_video" : "switched_to_audio");
+            should_handover = true;
+            if (tp) {
+                sync_token = ++next_player_sync_token_;
+                pending_player_sync_token_ = sync_token;
+            }
+        }
+
+        emit_state_locked(!should_handover);
+        emit_queue_locked();
+        sc_cb = state_changed_callback_;
+        qc_cb = queue_changed_callback_;
+        sc_bytes = cached_state_bytes_;
+        qc_bytes = cached_queue_bytes_;
+        capture_connect_dispatch_locked(connect_bundle);
+    }
+
+    if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+    if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+    dispatch_connect_listeners(connect_bundle);
+    if (should_handover && tp) {
+        if (cosmos && video_start_ctx.has_value()) {
+            cosmos->setNextStartContext(std::move(*video_start_ctx));
+        }
+        tp->start(handover_track, rendering::StartReason::PlayCommand, handover_pos_ms, handover_paused);
+        clear_pending_player_sync(sync_token);
+    }
+}
+
+void ContextPlayerImpl::set_video_config(
+    float playback_speed,
+    const std::string& subtitle_lang,
+    bool closed_captions) {
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+    rendering::VideoPlayerConfig cfg;
+    cfg.playback_speed = playback_speed > 0.0f ? static_cast<double>(playback_speed) : 1.0;
+    cfg.subtitle_language = subtitle_lang;
+    cfg.closed_captions = closed_captions;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (playback_speed > 0.0f) {
+            playback_speed_ = static_cast<double>(playback_speed);
+        }
+        cosmos = cosmos_track_player_;
+    }
+    if (cosmos) {
+        cosmos->setConfig(cfg);
+    }
+}
+
+void ContextPlayerImpl::evaluate_video_signals_and_restrictions_locked(
+    std::vector<std::string>& out_signals,
+    std::unordered_map<std::string, std::vector<std::string>>& out_disallow_signals) const {
+    out_signals.clear();
+    out_disallow_signals.clear();
+
+    // Preserve any non-video-switch signals recorded on this session.
+    for (const auto& sig : signals_) {
+        if (sig != "switch-to-video" && sig != "switch-to-audio") {
+            out_signals.push_back(sig);
+        }
+    }
+
+    if (!current_track_.has_value()) {
+        return;
+    }
+    const auto& track = *current_track_;
+    if (SpotifyPlaybackPolicy::is_vault_entry(track) ||
+        SpotifyPlaybackPolicy::is_local_entry(track) ||
+        track.is_delimiter() ||
+        track.is_placeholder()) {
+        return;
+    }
+
+    const std::string track_player = meta_value_or_empty(track, "track_player");
+    const std::string media_type = meta_value_or_empty(track, "media.type");
+    const std::string assoc_video_id = meta_value_or_empty(track, "associated_video_id");
+    const std::string video_assoc = meta_value_or_empty(track, "video_association");
+    const std::string audio_assoc = meta_value_or_empty(track, "audio_association");
+    const std::string manifest_id = meta_value_or_empty(track, "media.manifest_id");
+    const std::string bg_flag = meta_value_or_empty(track, "is_backgroundable");
+    const auto mode_it = modes_.find("media");
+    const bool mode_is_video = (mode_it != modes_.end() && mode_it->second == "video");
+
+    const bool is_currently_video =
+        (track_player == "video") || (mode_is_video && track_player != "audio");
+    const bool has_video_capability =
+        !assoc_video_id.empty() ||
+        !video_assoc.empty() ||
+        !manifest_id.empty() ||
+        media_type == "mixed" ||
+        media_type == "video";
+    const bool is_spotify_track = track.uri.rfind("spotify:track:", 0) == 0;
+    const bool is_spotify_episode = track.uri.rfind("spotify:episode:", 0) == 0;
+    const bool has_audio_capability =
+        media_type == "mixed" ||
+        !audio_assoc.empty() ||
+        !music_video_node_.original_track_uri.empty() ||
+        is_spotify_track ||
+        (is_spotify_episode && bg_flag != "false");
+
+    // 1:1 with `liborbit-jni-spotify.so` `0x0eb9fc0..0x0eba1b0`:
+    // Consult `music_video_node:restrictions` (`0x36b021`) for `age_assurance_required` / `unavailable` etc.
+    std::vector<std::string> to_video_reasons;
+    std::vector<std::string> to_audio_reasons;
+
+    if (const std::string mv_restr = meta_value_or_empty(track, "music_video_node:restrictions");
+        !mv_restr.empty()) {
+        parse_comma_separated_reasons(mv_restr, to_video_reasons);
+    }
+
+    if (has_video_capability && !is_currently_video) {
+        if (!video_policy_.video_network_available &&
+            !meta_flag_is_true(track, "is_video_offline_available")) {
+            append_unique_reason(to_video_reasons, "unavailable");
+        }
+        if (media_type == "mixed" && !video_policy_.mixed_video_enabled) {
+            append_unique_reason(to_video_reasons, "disallowed_by_user_setting:other-video-disabled");
+        }
+    }
+
+    if (is_currently_video && !has_audio_capability) {
+        append_unique_reason(to_audio_reasons, "unavailable");
+    }
+
+    if (!to_video_reasons.empty()) {
+        out_disallow_signals["switch-to-video"] = std::move(to_video_reasons);
+    }
+    if (!to_audio_reasons.empty()) {
+        out_disallow_signals["switch-to-audio"] = std::move(to_audio_reasons);
+    }
+
+    const bool disallow_to_video =
+        out_disallow_signals.find("switch-to-video") != out_disallow_signals.end() ||
+        restrictions_engine_.is_signal_disallowed("switch-to-video");
+    const bool disallow_to_audio =
+        out_disallow_signals.find("switch-to-audio") != out_disallow_signals.end() ||
+        restrictions_engine_.is_signal_disallowed("switch-to-audio");
+
+    if (!is_currently_video && has_video_capability && !disallow_to_video) {
+        out_signals.emplace_back("switch-to-video");
+    } else if (is_currently_video && has_audio_capability && !disallow_to_audio) {
+        out_signals.emplace_back("switch-to-audio");
+    }
+}
+
+bool ContextPlayerImpl::handle_video_switch_signal(bool switch_to_video) {
+    // 1:1 with `liborbit-jni-spotify.so` signal execution (`0x0e364c0..0x0e36800`).
+    const std::string signal_id = switch_to_video ? "switch-to-video" : "switch-to-audio";
+
+    std::shared_ptr<rendering::TrackPlayer> tp;
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+    std::optional<rendering::VideoStartContext> video_start_ctx;
+    context_view::Entry track_to_play;
+    int64_t handover_pos_ms = 0;
+    bool handover_paused = false;
+    uint64_t sync_token = 0;
+    StateChangedCallback sc_cb;
+    QueueChangedCallback qc_cb;
+    ErrorCallback err_cb;
+    std::string err_message;
+    std::vector<uint8_t> sc_bytes;
+    std::vector<uint8_t> qc_bytes;
+    ConnectDispatchBundle connect_bundle;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        transition_to_local_locked();
+
+        if (!current_track_.has_value() ||
+            SpotifyPlaybackPolicy::is_vault_entry(*current_track_) ||
+            SpotifyPlaybackPolicy::is_local_entry(*current_track_)) {
+            last_error_ = "SIGNAL_NOT_AVAILABLE";
+            err_message = signal_id + ": unavailable";
+            err_cb = error_callback_;
+        } else {
+            std::vector<std::string> avail_signals;
+            std::unordered_map<std::string, std::vector<std::string>> disallow_map;
+            evaluate_video_signals_and_restrictions_locked(avail_signals, disallow_map);
+
+            std::vector<std::string> reasons =
+                restrictions_engine_.get_disallow_signal_reasons(signal_id);
+            if (const auto dit = disallow_map.find(signal_id); dit != disallow_map.end()) {
+                for (const auto& r : dit->second) {
+                    append_unique_reason(reasons, r);
+                }
+            }
+
+            if (switch_to_video) {
+                const bool has_video_source =
+                    !meta_value_or_empty(*current_track_, "associated_video_id").empty() ||
+                    !meta_value_or_empty(*current_track_, "video_association").empty() ||
+                    !meta_value_or_empty(*current_track_, "media.manifest_id").empty() ||
+                    meta_value_or_empty(*current_track_, "media.type") == "mixed" ||
+                    meta_value_or_empty(*current_track_, "media.type") == "video";
+                if (!has_video_source) {
+                    append_unique_reason(reasons, "unavailable");
+                }
+            }
+
+            if (!reasons.empty()) {
+                last_error_ = "SIGNAL_NOT_AVAILABLE";
+                err_message = signal_id + ": ";
+                for (size_t i = 0; i < reasons.size(); ++i) {
+                    if (i > 0) err_message += ",";
+                    err_message += reasons[i];
+                }
+                err_cb = error_callback_;
+            } else {
+                tp = track_player_;
+                cosmos = cosmos_track_player_;
+                if (tp && pending_player_sync_token_ == 0) {
+                    const int64_t live_pos = tp->getPosition();
+                    if (live_pos >= 0) {
+                        position_ms_ = live_pos;
+                    }
+                }
+                handover_pos_ms = position_ms_ > 0 ? position_ms_ : 0;
+                handover_paused = is_phase_paused(playback_phase_);
+
+                if (switch_to_video) {
+                    if (music_video_node_.original_track_uri.empty()) {
+                        music_video_node_.original_track_uri = current_track_->uri;
+                        music_video_node_.original_track_uid = current_track_->uid;
+                        music_video_node_.original_manifest_id =
+                            meta_value_or_empty(*current_track_, "media.manifest_id");
+                        music_video_node_.original_media_type =
+                            meta_value_or_empty(*current_track_, "media.type");
+                    }
+                    current_track_->metadata["music_video_original_track_uri"] =
+                        music_video_node_.original_track_uri;
+                    current_track_->metadata["music_video_original_track_uid"] =
+                        music_video_node_.original_track_uid;
+
+                    const std::string assoc_video =
+                        meta_value_or_empty(*current_track_, "associated_video_id");
+                    if (!assoc_video.empty()) {
+                        current_track_->metadata["media.manifest_id"] = assoc_video;
+                        music_video_node_.video_gid = assoc_video;
+                        music_video_node_.associated_video =
+                            meta_value_or_empty(*current_track_, "video_association");
+                    }
+
+                    modes_["media"] = "video";
+                    current_track_->metadata["*track_player_override"] = "video";
+                    current_track_->metadata["track_player"] = "video";
+                    current_track_->metadata["video_rendering_enabled"] = "true";
+                    video_switch_node_.switched_to_audio = false;
+                    video_switch_node_.persisted_media_type = PersistedMediaType::kVideo;
+                    video_persistence_state_.current_media_type = PersistedMediaType::kVideo;
+                } else {
+                    modes_["media"] = "audio";
+                    current_track_->metadata["*track_player_override"] = "audio";
+                    current_track_->metadata["track_player"] = "audio";
+
+                    if (!music_video_node_.original_track_uri.empty()) {
+                        if (music_video_node_.original_manifest_id.empty()) {
+                            current_track_->metadata.erase("media.manifest_id");
+                        } else {
+                            current_track_->metadata["media.manifest_id"] =
+                                music_video_node_.original_manifest_id;
+                        }
+                        if (!music_video_node_.original_media_type.empty()) {
+                            current_track_->metadata["media.type"] =
+                                music_video_node_.original_media_type;
+                        }
+                    }
+
+                    video_switch_node_.switched_to_audio = true;
+                    video_switch_node_.persisted_media_type = PersistedMediaType::kAudio;
+                    video_persistence_state_.current_media_type = PersistedMediaType::kAudio;
+                }
+
+                playback_id_ = generate_playback_id_32hex();
+                position_ms_ = handover_pos_ms;
+                playback_phase_ = handover_paused ? SessionPlaybackPhase::Paused
+                                                  : SessionPlaybackPhase::BufferingPlay;
+                bump_queue_revision_locked();
+
+                track_to_play = *current_track_;
+                video_start_ctx = build_video_start_context_locked(
+                    track_to_play,
+                    switch_to_video ? "switched_to_video" : "switched_to_audio");
+                if (tp) {
+                    sync_token = ++next_player_sync_token_;
+                    pending_player_sync_token_ = sync_token;
+                }
+
+                emit_state_locked(false);
+                emit_queue_locked();
+                sc_cb = state_changed_callback_;
+                qc_cb = queue_changed_callback_;
+                sc_bytes = cached_state_bytes_;
+                qc_bytes = cached_queue_bytes_;
+                capture_connect_dispatch_locked(connect_bundle);
+            }
+        }
+    }
+
+    if (err_cb) {
+        err_cb("SIGNAL_NOT_AVAILABLE", err_message);
+        return false;
+    }
+    if (!err_message.empty()) {
+        return false;
+    }
+
+    if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+    if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+    dispatch_connect_listeners(connect_bundle);
+    if (tp) {
+        if (cosmos && video_start_ctx.has_value()) {
+            cosmos->setNextStartContext(std::move(*video_start_ctx));
+        }
+        tp->start(track_to_play, rendering::StartReason::PlayCommand, handover_pos_ms, handover_paused);
+        clear_pending_player_sync(sync_token);
+    }
+    return true;
 }
 
 void ContextPlayerImpl::set_remote_playback_delegate(IRemotePlaybackDelegate* delegate) {
@@ -3650,6 +4241,9 @@ void ContextPlayerImpl::on_track_player_state_changed(const rendering::TrackPlay
 bool ContextPlayerImpl::apply_track_info_locked(
     context_view::Entry& track,
     const metadata::TrackInfo& info) {
+    if (SpotifyPlaybackPolicy::is_vault_masked_entry(track)) {
+        return false;
+    }
     bool changed = false;
     auto set_if_missing = [&track, &changed](const char* key, const std::string& val) {
         if (val.empty()) return;
@@ -3677,6 +4271,32 @@ bool ContextPlayerImpl::apply_track_info_locked(
     }
     if (info.duration_ms > 0) {
         set_if_missing("duration", std::to_string(info.duration_ms));
+    }
+
+    // Video & Canvas metadata propagation (`PlaybackTrait.video`, `TrackV4.original_video`,
+    // `EpisodeV4.video`, `CanvasV1`, `VideoAssociations`).
+    set_if_missing("media.type", info.media_type);
+    set_if_missing("media.manifest_id", info.video_manifest_id);
+    set_if_missing("associated_video_id", info.associated_video_id);
+    set_if_missing("video_association", info.video_association_uri);
+    set_if_missing("audio_association", info.audio_association_uri);
+    if (!info.video_manifest_id.empty() ||
+        info.media_type == "video" ||
+        info.media_type == "mixed") {
+        set_if_missing("video_rendering_enabled", "true");
+    }
+    if (info.has_allow_background_playback) {
+        set_if_missing("is_backgroundable", info.allow_background_playback ? "true" : "false");
+    }
+    set_if_missing("canvas.url", info.canvas_url);
+    set_if_missing("canvas.type", info.canvas_type);
+    set_if_missing("canvas.fileId", info.canvas_file_id);
+    set_if_missing("canvas.id", info.canvas_id);
+    set_if_missing("canvas.artist.name", info.canvas_artist_name);
+    set_if_missing("canvas.artist.uri", info.canvas_artist_uri);
+    set_if_missing("canvas.artist.avatar", info.canvas_artist_avatar);
+    if (!info.canvas_url.empty() || !info.canvas_type.empty()) {
+        set_if_missing("canvas.explicit", info.canvas_explicit ? "true" : "false");
     }
     return changed;
 }
@@ -3894,6 +4514,14 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
     std::vector<uint8_t> sc_bytes;
     std::vector<uint8_t> qc_bytes;
     ConnectDispatchBundle connect_bundle;
+    std::shared_ptr<rendering::TrackPlayer> tp;
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+    std::optional<rendering::VideoStartContext> video_start_ctx;
+    context_view::Entry handover_track;
+    int64_t handover_pos_ms = 0;
+    bool handover_paused = false;
+    bool should_handover = false;
+    uint64_t sync_token = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -3961,8 +4589,34 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
                 const auto it = by_uri.find(current_track_->uri);
                 if (it != by_uri.end()) {
                     const metadata::TrackInfo& info = *it->second;
+                    const std::string prev_player =
+                        meta_value_or_empty(*current_track_, "track_player");
                     if (apply_track_info_locked(*current_track_, info)) {
                         current_changed = true;
+                        classify_and_stamp_track_locked(*current_track_);
+                        const std::string next_player =
+                            meta_value_or_empty(*current_track_, "track_player");
+                        if (!prev_player.empty() &&
+                            prev_player != next_player &&
+                            playback_phase_ != SessionPlaybackPhase::Idle &&
+                            playback_phase_ != SessionPlaybackPhase::Halted) {
+                            tp = track_player_;
+                            cosmos = cosmos_track_player_;
+                            if (tp && pending_player_sync_token_ == 0) {
+                                const int64_t live_pos = tp->getPosition();
+                                if (live_pos >= 0) position_ms_ = live_pos;
+                            }
+                            handover_pos_ms = position_ms_ > 0 ? position_ms_ : 0;
+                            handover_paused = is_phase_paused(playback_phase_);
+                            playback_id_ = generate_playback_id_32hex();
+                            handover_track = *current_track_;
+                            video_start_ctx = build_video_start_context_locked(handover_track);
+                            should_handover = true;
+                            if (tp) {
+                                sync_token = ++next_player_sync_token_;
+                                pending_player_sync_token_ = sync_token;
+                            }
+                        }
                     }
                     if (info.duration_ms > 0) {
                         if (duration_ms_ <= 0) {
@@ -4021,7 +4675,7 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
                 return;
             }
 
-            emit_state_locked();
+            emit_state_locked(!should_handover);
             emit_queue_locked();
             sc_cb = state_changed_callback_;
             qc_cb = queue_changed_callback_;
@@ -4033,20 +4687,28 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
+    if (should_handover && tp) {
+        if (cosmos && video_start_ctx.has_value()) {
+            cosmos->setNextStartContext(std::move(*video_start_ctx));
+        }
+        tp->start(handover_track, rendering::StartReason::PlayCommand, handover_pos_ms, handover_paused);
+        clear_pending_player_sync(sync_token);
+    }
 }
 
-void ContextPlayerImpl::on_track_player_error(int32_t /*code*/, const std::string& message) {
+void ContextPlayerImpl::on_track_player_error(int32_t code, const std::string& message) {
     ErrorCallback err_cb;
     StateChangedCallback sc_cb;
     std::vector<uint8_t> sc_bytes;
     ConnectDispatchBundle connect_bundle;
+    const std::string err_code_name = map_track_player_error_code_to_name(code);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (origin_ == PlaybackOrigin::kRemoteMirrored) {
             return;
         }
         playback_phase_ = SessionPlaybackPhase::Halted;
-        last_error_ = "LOAD_FAILED";
+        last_error_ = err_code_name;
         err_cb = error_callback_;
         emit_state_locked();
         sc_cb = state_changed_callback_;
@@ -4055,7 +4717,7 @@ void ContextPlayerImpl::on_track_player_error(int32_t /*code*/, const std::strin
     }
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
-    if (err_cb) err_cb("LOAD_FAILED", message);
+    if (err_cb) err_cb(err_code_name, message);
 }
 
 void ContextPlayerImpl::set_state_changed_callback(StateChangedCallback cb) {
@@ -4606,6 +5268,8 @@ bool ContextPlayerImpl::play(const uint8_t* payload, size_t len) {
     const bool start_paused = parsed.initially_paused.value_or(false);
 
     std::shared_ptr<rendering::TrackPlayer> tp;
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+    std::optional<rendering::VideoStartContext> video_start_ctx;
     context_view::Entry track_to_play;
     bool should_stop_player = false;
     std::optional<double> updated_speed;
@@ -4678,12 +5342,15 @@ bool ContextPlayerImpl::play(const uint8_t* payload, size_t len) {
                              : SessionPlaybackPhase::BufferingPlay);
             position_ms_ = seek_to_ms;
             decorate_local_queue_locked(pending_metadata);
+            classify_and_stamp_track_locked(*current_track_);
             LOGI("ContextPlayerImpl.play: context_uri=%s playing uri=%s uid=%s",
                  context_uri_.c_str(),
                  current_track_->uri.c_str(),
                  current_track_->uid.c_str());
             track_to_play = *current_track_;
             tp = track_player_;
+            cosmos = cosmos_track_player_;
+            video_start_ctx = build_video_start_context_locked(track_to_play);
             if (tp) {
                 sync_token = ++next_player_sync_token_;
                 pending_player_sync_token_ = sync_token;
@@ -4725,6 +5392,9 @@ bool ContextPlayerImpl::play(const uint8_t* payload, size_t len) {
     if (tp && !should_stop_player && !track_to_play.uri.empty()) {
         if (updated_speed.has_value()) {
             tp->setPlaybackSpeed(*updated_speed);
+        }
+        if (cosmos && video_start_ctx.has_value()) {
+            cosmos->setNextStartContext(std::move(*video_start_ctx));
         }
         tp->start(track_to_play, rendering::StartReason::PlayCommand, seek_to_ms, start_paused);
         clear_pending_player_sync(sync_token);
@@ -4797,6 +5467,8 @@ bool ContextPlayerImpl::pause() {
 
 bool ContextPlayerImpl::resume() {
     std::shared_ptr<rendering::TrackPlayer> tp;
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+    std::optional<rendering::VideoStartContext> video_start_ctx;
     std::optional<context_view::Entry> fallback_track;
     int64_t resume_pos = 0;
     uint64_t sync_token = 0;
@@ -4807,7 +5479,12 @@ bool ContextPlayerImpl::resume() {
         std::lock_guard<std::mutex> lock(mutex_);
         transition_to_local_locked();
         tp = track_player_;
-        fallback_track = current_track_;
+        cosmos = cosmos_track_player_;
+        if (current_track_.has_value()) {
+            classify_and_stamp_track_locked(*current_track_);
+            fallback_track = current_track_;
+            video_start_ctx = build_video_start_context_locked(*current_track_);
+        }
         if (position_ms_ < 0) {
             position_ms_ = 0;
         }
@@ -4830,6 +5507,9 @@ bool ContextPlayerImpl::resume() {
     dispatch_connect_listeners(connect_bundle);
     if (tp) {
         if (!tp->getCurrentTrack().has_value() && fallback_track.has_value()) {
+            if (cosmos && video_start_ctx.has_value()) {
+                cosmos->setNextStartContext(std::move(*video_start_ctx));
+            }
             tp->start(*fallback_track, rendering::StartReason::PlayCommand, resume_pos, false);
         } else {
             tp->resume();
@@ -4900,6 +5580,8 @@ bool ContextPlayerImpl::skip_next_impl(
         bool override_restrictions,
         const context_view::Entry& target_track) {
     std::shared_ptr<rendering::TrackPlayer> tp;
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+    std::optional<rendering::VideoStartContext> video_start_ctx;
     context_view::Entry next_track;
     bool should_play = false;
     bool should_stop_context = false;
@@ -5016,6 +5698,13 @@ bool ContextPlayerImpl::skip_next_impl(
                 }
             }
 
+            if (should_play && current_track_.has_value()) {
+                classify_and_stamp_track_locked(*current_track_);
+                next_track = *current_track_;
+                cosmos = cosmos_track_player_;
+                video_start_ctx = build_video_start_context_locked(next_track);
+            }
+
             if (tp && (should_play || should_stop_context)) {
                 sync_token = ++next_player_sync_token_;
                 pending_player_sync_token_ = sync_token;
@@ -5042,6 +5731,9 @@ bool ContextPlayerImpl::skip_next_impl(
     dispatch_connect_listeners(connect_bundle);
     if (tp) {
         if (should_play) {
+            if (cosmos && video_start_ctx.has_value()) {
+                cosmos->setNextStartContext(std::move(*video_start_ctx));
+            }
             tp->start(next_track, rendering::StartReason::SkipNext, 0, false);
         } else if (should_stop_context) {
             tp->stop(rendering::StopReason::ContextEnded);
@@ -5067,6 +5759,8 @@ bool ContextPlayerImpl::skip_prev_impl(
         bool allow_seeking,
         const context_view::Entry& target_track) {
     std::shared_ptr<rendering::TrackPlayer> tp;
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+    std::optional<rendering::VideoStartContext> video_start_ctx;
     context_view::Entry prev_track;
     bool should_play = false;
     bool should_seek_zero = false;
@@ -5124,6 +5818,12 @@ bool ContextPlayerImpl::skip_prev_impl(
                 }
             }
 
+            if (should_play && current_track_.has_value()) {
+                classify_and_stamp_track_locked(*current_track_);
+                prev_track = *current_track_;
+                cosmos = cosmos_track_player_;
+                video_start_ctx = build_video_start_context_locked(prev_track);
+            }
             if (should_seek_zero) {
                 position_ms_ = 0;
             }
@@ -5158,6 +5858,9 @@ bool ContextPlayerImpl::skip_prev_impl(
             tp->seek(0, rendering::SeekOrigin::User);
             clear_pending_player_sync(sync_token);
         } else if (should_play) {
+            if (cosmos && video_start_ctx.has_value()) {
+                cosmos->setNextStartContext(std::move(*video_start_ctx));
+            }
             tp->start(prev_track, rendering::StartReason::SkipPrev, 0, false);
             clear_pending_player_sync(sync_token);
         }
@@ -5181,6 +5884,8 @@ bool ContextPlayerImpl::skip_prev(const uint8_t* payload, size_t len) {
 
 void ContextPlayerImpl::advance_to_next_track(rendering::AdvanceReason reason) {
     std::shared_ptr<rendering::TrackPlayer> tp;
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+    std::optional<rendering::VideoStartContext> video_start_ctx;
     context_view::Entry next_track;
     bool should_play = false;
     bool should_repeat_current = false;
@@ -5272,6 +5977,13 @@ void ContextPlayerImpl::advance_to_next_track(rendering::AdvanceReason reason) {
                 }
             }
 
+            if (should_play && current_track_.has_value()) {
+                classify_and_stamp_track_locked(*current_track_);
+                next_track = *current_track_;
+                cosmos = cosmos_track_player_;
+                video_start_ctx = build_video_start_context_locked(next_track);
+            }
+
             if (tp && (should_play || should_stop_context)) {
                 sync_token = ++next_player_sync_token_;
                 pending_player_sync_token_ = sync_token;
@@ -5308,6 +6020,9 @@ void ContextPlayerImpl::advance_to_next_track(rendering::AdvanceReason reason) {
         clear_pending_player_sync(sync_token);
     } else if (tp && !should_repeat_current) {
         if (should_play) {
+            if (cosmos && video_start_ctx.has_value()) {
+                cosmos->setNextStartContext(std::move(*video_start_ctx));
+            }
             tp->advance(next_track, 0);
         } else if (should_stop_context) {
             tp->stop(rendering::StopReason::ContextEnded);
@@ -5653,6 +6368,9 @@ bool ContextPlayerImpl::stop() {
             session_page_instance_id_.clear();
             session_command_id_.clear();
             signals_.clear();
+            video_switch_node_ = VideoSwitchNode{};
+            music_video_node_ = MusicVideoNode{};
+            video_persistence_state_ = VideoPersistenceState{};
             sleep_timer_ = SleepTimerState{};
             bump_queue_revision_locked();
             emit_state_locked(false);
@@ -5708,6 +6426,8 @@ bool ContextPlayerImpl::prepare_play(const uint8_t* payload, size_t len) {
                                    : 0;
 
     std::shared_ptr<rendering::TrackPlayer> tp;
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+    std::optional<rendering::VideoStartContext> video_start_ctx;
     std::optional<context_view::Entry> track_to_prepare;
     bool should_stop_player = false;
     uint64_t sync_token = 0;
@@ -5765,7 +6485,10 @@ bool ContextPlayerImpl::prepare_play(const uint8_t* payload, size_t len) {
             begin_track_transition_locked(*resolved_cur, SessionPlaybackPhase::Paused);
             position_ms_ = seek_to_ms;
             decorate_local_queue_locked(pending_metadata);
+            classify_and_stamp_track_locked(*current_track_);
             track_to_prepare = current_track_;
+            cosmos = cosmos_track_player_;
+            video_start_ctx = build_video_start_context_locked(*current_track_);
             auto dur_it = current_track_->metadata.find("duration");
             if (dur_it != current_track_->metadata.end() && !dur_it->second.empty()) {
                 char* end = nullptr;
@@ -5814,6 +6537,9 @@ bool ContextPlayerImpl::prepare_play(const uint8_t* payload, size_t len) {
     dispatch_connect_listeners(connect_bundle);
 
     if (tp && track_to_prepare.has_value()) {
+        if (cosmos && video_start_ctx.has_value()) {
+            cosmos->setNextStartContext(std::move(*video_start_ctx));
+        }
         tp->start(*track_to_prepare, rendering::StartReason::PreparePlay, seek_to_ms, true);
         clear_pending_player_sync(sync_token);
     }
@@ -5878,6 +6604,14 @@ bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
     if (!payload || len == 0) return false;
     context_view::Entry entry;
     if (decode_track_or_provided_track(payload, len, entry)) {
+        std::shared_ptr<rendering::TrackPlayer> tp;
+        std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+        std::optional<rendering::VideoStartContext> video_start_ctx;
+        context_view::Entry handover_track;
+        int64_t handover_pos_ms = 0;
+        bool handover_paused = false;
+        bool should_handover = false;
+        uint64_t sync_token = 0;
         StateChangedCallback sc_cb;
         QueueChangedCallback qc_cb;
         std::vector<uint8_t> sc_bytes;
@@ -5893,6 +6627,19 @@ bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
 
             if (current_track_.has_value() &&
                 (current_track_->uri == entry.uri || current_track_->uid == entry.uid)) {
+                const std::string prev_player =
+                    meta_value_or_empty(*current_track_, "track_player");
+                const std::string prev_media_type =
+                    meta_value_or_empty(*current_track_, "media.type");
+                const bool incoming_has_track_player =
+                    entry.metadata.find("track_player") != entry.metadata.end();
+                const bool incoming_has_media_type =
+                    entry.metadata.find("media.type") != entry.metadata.end();
+                const bool incoming_has_override =
+                    entry.metadata.find("*track_player_override") != entry.metadata.end();
+                const bool incoming_has_live =
+                    entry.metadata.find("media.live") != entry.metadata.end();
+
                 if (has_vault_mask_flag) {
                     current_track_->metadata = entry.metadata;
                     if (!is_vault_masked_entry(*current_track_) &&
@@ -5912,6 +6659,51 @@ bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
                     char* end = nullptr;
                     const int64_t d = std::strtoll(it->second.c_str(), &end, 10);
                     if (end != it->second.c_str() && d > 0) duration_ms_ = d;
+                }
+
+                // If updated metadata changes `track_player` or `media.type`, re-classify and
+                // hand over via `track_player_` if active.
+                if (origin_ == PlaybackOrigin::kLocal &&
+                    !SpotifyPlaybackPolicy::is_vault_entry(*current_track_) &&
+                    !SpotifyPlaybackPolicy::is_local_entry(*current_track_) &&
+                    (incoming_has_track_player || incoming_has_media_type ||
+                     incoming_has_override || incoming_has_live)) {
+                    if (incoming_has_track_player && !incoming_has_media_type && !incoming_has_override) {
+                        const std::string explicit_tp =
+                            meta_value_or_empty(*current_track_, "track_player");
+                        if (!explicit_tp.empty()) {
+                            current_track_->metadata["*track_player_override"] = explicit_tp;
+                        }
+                    }
+                    classify_and_stamp_track_locked(*current_track_);
+                    const std::string next_player =
+                        meta_value_or_empty(*current_track_, "track_player");
+                    const std::string next_media_type =
+                        meta_value_or_empty(*current_track_, "media.type");
+                    if ((next_player != prev_player || next_media_type != prev_media_type) &&
+                        !next_player.empty() &&
+                        next_player != prev_player &&
+                        playback_phase_ != SessionPlaybackPhase::Idle &&
+                        playback_phase_ != SessionPlaybackPhase::Halted) {
+                        tp = track_player_;
+                        cosmos = cosmos_track_player_;
+                        if (tp && pending_player_sync_token_ == 0) {
+                            const int64_t live_pos = tp->getPosition();
+                            if (live_pos >= 0) position_ms_ = live_pos;
+                        }
+                        handover_pos_ms = position_ms_ > 0 ? position_ms_ : 0;
+                        handover_paused = is_phase_paused(playback_phase_);
+                        playback_id_ = generate_playback_id_32hex();
+                        playback_phase_ = handover_paused ? SessionPlaybackPhase::Paused
+                                                          : SessionPlaybackPhase::BufferingPlay;
+                        handover_track = *current_track_;
+                        video_start_ctx = build_video_start_context_locked(handover_track);
+                        should_handover = true;
+                        if (tp) {
+                            sync_token = ++next_player_sync_token_;
+                            pending_player_sync_token_ = sync_token;
+                        }
+                    }
                 }
                 updated = true;
             }
@@ -5934,7 +6726,7 @@ bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
 
             if (updated && origin_ == PlaybackOrigin::kLocal) {
                 bump_queue_revision_locked();
-                emit_state_locked();
+                emit_state_locked(!should_handover);
                 emit_queue_locked();
                 sc_cb = state_changed_callback_;
                 qc_cb = queue_changed_callback_;
@@ -5946,6 +6738,13 @@ bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
         if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
         if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
         dispatch_connect_listeners(connect_bundle);
+        if (should_handover && tp) {
+            if (cosmos && video_start_ctx.has_value()) {
+                cosmos->setNextStartContext(std::move(*video_start_ctx));
+            }
+            tp->start(handover_track, rendering::StartReason::PlayCommand, handover_pos_ms, handover_paused);
+            clear_pending_player_sync(sync_token);
+        }
         return true;
     }
     return false;
@@ -6048,6 +6847,12 @@ bool ContextPlayerImpl::apply_signal_value(
             }
         }
         return resume();
+    }
+    if (signal_id == "switch-to-video") {
+        return handle_video_switch_signal(true);
+    }
+    if (signal_id == "switch-to-audio") {
+        return handle_video_switch_signal(false);
     }
 
     StateChangedCallback sc_cb;
@@ -6156,6 +6961,9 @@ bool ContextPlayerImpl::delete_session(const uint8_t* payload, size_t len) {
         playback_id_.clear();
         signals_.clear();
         modes_.clear();
+        video_switch_node_ = VideoSwitchNode{};
+        music_video_node_ = MusicVideoNode{};
+        video_persistence_state_ = VideoPersistenceState{};
         sleep_timer_ = SleepTimerState{};
         playback_phase_ = SessionPlaybackPhase::Idle;
         position_ms_ = 0;
@@ -6432,6 +7240,10 @@ void ContextPlayerImpl::emit_state_locked(bool sync_player_position) {
          current_track_->uri.rfind("spotify:show:", 0) == 0);
     const bool has_active_sleep_timer = (sleep_timer_.mode != SleepTimerMode::kOff);
 
+    std::vector<std::string> effective_signals;
+    std::unordered_map<std::string, std::vector<std::string>> computed_disallow_signals;
+    evaluate_video_signals_and_restrictions_locked(effective_signals, computed_disallow_signals);
+
     const auto restrictions_bytes = restrictions_engine_.evaluate(
         playing_flag,
         paused_flag,
@@ -6442,7 +7254,8 @@ void ContextPlayerImpl::emit_state_locked(bool sync_player_position) {
         repeating_trk_flag,
         has_queue,
         supports_playback_speed,
-        has_active_sleep_timer);
+        has_active_sleep_timer,
+        computed_disallow_signals);
 
     const context_view::Entry* track_ptr = current_track_.has_value() ? &current_track_.value() : nullptr;
 
@@ -6469,7 +7282,7 @@ void ContextPlayerImpl::emit_state_locked(bool sync_player_position) {
     data.context_metadata = context_metadata_;
     data.page_metadata = page_metadata_;
     data.session_id = session_id_;
-    data.signals = signals_;
+    data.signals = effective_signals;
     data.session_command_id = session_command_id_;
     data.play_origin = play_origin_;
     data.page_index = 0;
@@ -6562,7 +7375,7 @@ void ContextPlayerImpl::emit_state_locked(bool sync_player_position) {
     latest_connect_snapshot_.context_metadata = context_metadata_;
     latest_connect_snapshot_.page_metadata = page_metadata_;
     latest_connect_snapshot_.modes = modes_;
-    latest_connect_snapshot_.signals = signals_;
+    latest_connect_snapshot_.signals = std::move(effective_signals);
     latest_connect_snapshot_.sleep_timer = sleep_timer_;
     latest_connect_snapshot_.has_player_state =
         !context_uri_.empty() || !context_url_.empty() || current_track_.has_value();
@@ -6788,6 +7601,8 @@ bool ContextPlayerImpl::handle_connect_transfer_command(
         ts.playback.current_track.has_value() ? ts.playback.current_track->uri : std::string{};
 
     std::shared_ptr<rendering::TrackPlayer> tp;
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+    std::optional<rendering::VideoStartContext> video_start_ctx;
     context_view::Entry track_to_play;
     uint64_t sync_token = 0;
     StateChangedCallback sc_cb;
@@ -6902,8 +7717,11 @@ bool ContextPlayerImpl::handle_connect_transfer_command(
                              : SessionPlaybackPhase::BufferingPlay);
             position_ms_ = seek_pos_ms;
             decorate_local_queue_locked(pending_metadata);
+            classify_and_stamp_track_locked(*current_track_);
             track_to_play = *current_track_;
             tp = track_player_;
+            cosmos = cosmos_track_player_;
+            video_start_ctx = build_video_start_context_locked(track_to_play);
             if (tp) {
                 sync_token = ++next_player_sync_token_;
                 pending_player_sync_token_ = sync_token;
@@ -6960,6 +7778,9 @@ bool ContextPlayerImpl::handle_connect_transfer_command(
     dispatch_connect_listeners(connect_bundle);
     if (tp && !track_to_play.uri.empty()) {
         tp->setPlaybackSpeed(transfer_speed);
+        if (cosmos && video_start_ctx.has_value()) {
+            cosmos->setNextStartContext(std::move(*video_start_ctx));
+        }
         tp->start(track_to_play, rendering::StartReason::PlayCommand, seek_pos_ms, start_paused);
         clear_pending_player_sync(sync_token);
     }
@@ -7698,6 +8519,8 @@ bool ContextPlayerImpl::apply_connect_remote_command(
         }
 
         std::shared_ptr<rendering::TrackPlayer> tp;
+        std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+        std::optional<rendering::VideoStartContext> video_start_ctx;
         context_view::Entry track_to_play;
         bool should_stop_player = false;
         uint64_t sync_token = 0;
@@ -7805,8 +8628,11 @@ bool ContextPlayerImpl::apply_connect_remote_command(
                                      : SessionPlaybackPhase::BufferingPlay);
                 position_ms_ = seek_to_ms;
                 decorate_local_queue_locked(pending_metadata);
+                classify_and_stamp_track_locked(*current_track_);
                 track_to_play = *current_track_;
                 tp = track_player_;
+                cosmos = cosmos_track_player_;
+                video_start_ctx = build_video_start_context_locked(track_to_play);
                 if (tp) {
                     sync_token = ++next_player_sync_token_;
                     pending_player_sync_token_ = sync_token;
@@ -7845,6 +8671,9 @@ bool ContextPlayerImpl::apply_connect_remote_command(
         if (tp && !should_stop_player && !track_to_play.uri.empty()) {
             if (speed_override.has_value()) {
                 tp->setPlaybackSpeed(*speed_override);
+            }
+            if (cosmos && video_start_ctx.has_value()) {
+                cosmos->setNextStartContext(std::move(*video_start_ctx));
             }
             tp->start(
                 track_to_play,

@@ -44,6 +44,7 @@
 #include "../ContextViewEntry.h"
 #include "../ProtobufWireHelper.h"
 #include "../metadata/TrackInfoProvider.h"
+#include "../rendering/CosmosTrackPlayer.h"
 #include "../rendering/TrackPlayer.h"
 #include "ContextResolveClient.h"
 #include "RemotePlaybackDelegate.h"
@@ -97,6 +98,53 @@ public:
     struct SleepTimerState {
         SleepTimerMode mode{SleepTimerMode::kOff};
         int64_t expires_at_ms{0};
+    };
+
+    /// 1:1 with `liborbit-jni-spotify.so` `video_switch_node.proto` & `video_persistence_state.proto`.
+    enum class PersistedMediaType : uint8_t {
+        kUnknown = 0,
+        kAudio = 1,
+        kVideo = 2,
+    };
+
+    enum class VideoContextType : uint8_t {
+        kNone = 1,
+        kIsVideoFirst = 2,
+        kPlaylistVideoToggle = 3,
+        kIsSingleTrackVideoContent = 4,
+    };
+
+    struct VideoSwitchNode {
+        bool switched_to_audio{false};
+        PersistedMediaType persisted_media_type{PersistedMediaType::kUnknown};
+    };
+
+    struct MusicVideoNode {
+        std::string video_gid;
+        std::string associated_audio;
+        std::string associated_video;
+        std::string switched_to_track;
+        std::string original_track_uri;
+        std::string original_track_uid;
+        std::string original_manifest_id;
+        std::string original_media_type;
+        bool unmapped_switched_to_audio{false};
+        bool did_query{false};
+        bool did_transitionmap_query{false};
+        bool audio_is_filtered{false};
+        bool video_is_filtered{false};
+    };
+
+    struct VideoPersistenceState {
+        PersistedMediaType current_media_type{PersistedMediaType::kAudio};
+        VideoContextType video_context_type{VideoContextType::kNone};
+    };
+
+    /// Policy gates corresponding to `[x20 + 472]` (mixed_video_enabled) and
+    /// `[x20 + 456]` (video_network_available) in `liborbit-jni-spotify.so` `0x0e62ed8`.
+    struct VideoPolicyState {
+        bool mixed_video_enabled{true};
+        bool video_network_available{true};
     };
 
     /// Callback invoked when ContextPlayerState changes, sending protobuf-encoded bytes
@@ -172,6 +220,26 @@ public:
 
     void set_track_player(std::shared_ptr<rendering::TrackPlayer> track_player);
     [[nodiscard]] std::shared_ptr<rendering::TrackPlayer> get_track_player() const;
+
+    void set_cosmos_track_player(std::shared_ptr<rendering::CosmosTrackPlayer> cosmos_player);
+    [[nodiscard]] std::shared_ptr<rendering::CosmosTrackPlayer> get_cosmos_track_player() const;
+
+    /// Updates mixed-video audio-only policy (`[x20 + 472]`) and video network gate (`[x20 + 456]`).
+    /// If an active local track's classification changes as a result, triggers `RoutingTrackPlayer` handover.
+    void set_video_policy(bool mixed_video_enabled, bool video_network_available);
+    [[nodiscard]] VideoPolicyState get_video_policy() const;
+
+    /// Updates runtime video config (`audio.episode.speed`, `video.subtitles`, `video.subtitles_cc`)
+    /// and forwards a `CONFIG` command to `CosmosTrackPlayer`.
+    void set_video_config(float playback_speed, const std::string& subtitle_lang, bool closed_captions);
+
+    /// 1:1 Spotify native track classifier (`liborbit-jni-spotify.so` @ `0x0e62ed8`).
+    /// Returns `"audio"`, `"video"`, or `""` for non-classifiable sentinel entries (`spotify:meta:null`).
+    [[nodiscard]] std::string classify_track_player(const context_view::Entry& track) const;
+
+    [[nodiscard]] VideoSwitchNode get_video_switch_node() const;
+    [[nodiscard]] MusicVideoNode get_music_video_node() const;
+    [[nodiscard]] VideoPersistenceState get_video_persistence_state() const;
 
     /// Callback registration
     void set_state_changed_callback(StateChangedCallback cb);
@@ -340,6 +408,16 @@ private:
         context_view::Entry& track,
         const metadata::TrackInfo& info);
 
+    [[nodiscard]] std::string classify_track_player_locked(const context_view::Entry& track) const;
+    void classify_and_stamp_track_locked(context_view::Entry& track) const;
+    [[nodiscard]] std::optional<rendering::VideoStartContext> build_video_start_context_locked(
+        const context_view::Entry& track,
+        std::string_view start_reason_override = {}) const;
+    void evaluate_video_signals_and_restrictions_locked(
+        std::vector<std::string>& out_signals,
+        std::unordered_map<std::string, std::vector<std::string>>& out_disallow_signals) const;
+    bool handle_video_switch_signal(bool switch_to_video);
+
     struct PendingMetadataRequest {
         std::string uri;
         network::AcquisitionIntent intent{network::AcquisitionIntent::BackgroundPrefetch};
@@ -366,6 +444,7 @@ private:
     mutable std::mutex mutex_;
 
     std::shared_ptr<rendering::TrackPlayer> track_player_;
+    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos_track_player_;
     metadata::TrackInfoProvider* track_info_provider_{nullptr};
     int32_t metadata_listener_id_{0};
     std::shared_ptr<std::atomic<bool>> alive_flag_{std::make_shared<std::atomic<bool>>(true)};
@@ -413,6 +492,11 @@ private:
     std::vector<std::string> signals_;
     std::unordered_map<std::string, std::string> modes_;
     std::string last_error_;
+
+    VideoPolicyState video_policy_;
+    VideoSwitchNode video_switch_node_;
+    MusicVideoNode music_video_node_;
+    VideoPersistenceState video_persistence_state_;
 
     SleepTimerState sleep_timer_;
     std::mutex sleep_timer_mutex_;

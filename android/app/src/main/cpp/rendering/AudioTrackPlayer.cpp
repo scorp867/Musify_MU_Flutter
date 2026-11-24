@@ -120,6 +120,14 @@ bool AudioTrackPlayer::canPlay(const context_view::Entry& track) const {
     if (track.is_delimiter() || track.is_placeholder() || track.uri.empty()) {
         return false;
     }
+    // 1:1 with liborbit-jni-spotify.so AudioTrackPlayer::canPlay (`0x0f53584`):
+    // inspects track.metadata["track_player"] (defaulting to "audio"), returning false for "video".
+    const auto tp_it = track.metadata.find("track_player");
+    if (tp_it != track.metadata.end() && !tp_it->second.empty()) {
+        if (tp_it->second == "video" || tp_it->second != "audio") {
+            return false;
+        }
+    }
     if (isLocalEntry(track)) {
         return !extractLocalPath(track).empty();
     }

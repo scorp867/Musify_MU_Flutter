@@ -92,6 +92,7 @@ add_library(musify_audio SHARED
     streamer/FileStreamerImpl.cpp
     rendering/CoreAudioTrackPlayer.cpp
     rendering/AudioTrackPlayer.cpp
+    rendering/CosmosTrackPlayer.cpp
     rendering/UnplayableTrackPlayer.cpp
     rendering/RoutingTrackPlayer.cpp
     player/ContextResolveClient.cpp

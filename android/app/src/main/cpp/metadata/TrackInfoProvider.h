@@ -53,12 +53,31 @@ struct TrackInfo {
     std::vector<AudioFileDescriptor> files;
     std::vector<std::string> alternative_uris;
     std::string pass_through_url;
+    std::string video_manifest_id;
+    std::string associated_video_id;
+    std::string video_association_uri;
+    std::string audio_association_uri;
+    std::string media_type;
+    std::string canvas_url;
+    std::string canvas_type;
+    std::string canvas_file_id;
+    std::string canvas_id;
+    std::string canvas_artist_name;
+    std::string canvas_artist_uri;
+    std::string canvas_artist_avatar;
+    bool canvas_explicit{false};
+    bool allow_background_playback{true};
+    bool has_allow_background_playback{false};
     bool track_v4_resolved{false};
     bool episode_v4_resolved{false};
     bool playback_trait_resolved{false};
 
     [[nodiscard]] bool hasPlayableSource() const noexcept {
         return !files.empty() || !pass_through_url.empty();
+    }
+
+    [[nodiscard]] bool hasVideoSource() const noexcept {
+        return !video_manifest_id.empty() || !associated_video_id.empty();
     }
 
     [[nodiscard]] bool hasDisplayMetadata() const noexcept {
@@ -166,6 +185,9 @@ private:
     static bool parseTrackV4Wire(const uint8_t* data, size_t len, TrackInfo& target);
     static bool parseEpisodeV4Wire(const uint8_t* data, size_t len, TrackInfo& target);
     static bool parsePlaybackTraitWire(const uint8_t* data, size_t len, TrackInfo& target);
+    static bool parseCanvasV1Wire(const uint8_t* data, size_t len, TrackInfo& target);
+    static bool parseOriginalVideoWire(const uint8_t* data, size_t len, TrackInfo& target);
+    static bool parseVideoAssociationsWire(const uint8_t* data, size_t len, TrackInfo& target);
 
     network::AuthSessionStore& auth_store_;
     network::NativeHttpClient* http_client_{nullptr};

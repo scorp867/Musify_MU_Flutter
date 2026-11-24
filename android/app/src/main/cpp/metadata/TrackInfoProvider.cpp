@@ -37,7 +37,37 @@ constexpr const char* kExtendedMetadataPath = "/extended-metadata/v0/extended-me
 
 constexpr int32_t kKindTrackV4 = 10;
 constexpr int32_t kKindEpisodeV4 = 12;
+constexpr int32_t kKindCanvasV1 = 16;
+constexpr int32_t kKindOriginalVideo = 85;
+constexpr int32_t kKindVideoAssociations = 99;
 constexpr int32_t kKindPlaybackTrait = 212;
+
+void updateDerivedMediaType(TrackInfo& target) {
+    const bool has_audio = !target.files.empty() || !target.pass_through_url.empty();
+    const bool has_video = !target.video_manifest_id.empty();
+    if (has_video && has_audio) {
+        target.media_type = "mixed";
+    } else if (has_video) {
+        target.media_type = "video";
+    } else if (has_audio && target.media_type.empty()) {
+        target.media_type = "audio";
+    }
+}
+
+const char* mapCanvasTypeEnum(uint64_t raw_type) noexcept {
+    switch (raw_type) {
+        case 0:
+            return "IMAGE";
+        case 1:
+            return "VIDEO";
+        case 2:
+            return "VIDEO_LOOPING";
+        case 3:
+            return "VIDEO_LOOPING_RANDOM";
+        default:
+            return "";
+    }
+}
 
 std::optional<std::string> normalizeSpclientBaseUrl(std::string_view raw) {
     size_t start = 0;
@@ -472,6 +502,7 @@ void TrackInfoProvider::clearCache() {
     }
     network::NativeTrafficController::instance().cancelByTagPrefix("metadata:");
     worker_cv_.notify_all();
+    (void)cleared_entries;
     TIP_LOGI("Cleared TrackInfoProvider cache (%zu entries evicted)", cleared_entries);
 }
 
@@ -1006,6 +1037,21 @@ TrackInfoProvider::BatchFetchResult TrackInfoProvider::fetchBatch(
                     if (target.image_large_url.empty()) target.image_large_url = it_alt->second.image_large_url;
                     if (target.image_xlarge_url.empty()) target.image_xlarge_url = it_alt->second.image_xlarge_url;
                     if (target.duration_ms <= 0) target.duration_ms = it_alt->second.duration_ms;
+                    if (target.video_manifest_id.empty()) {
+                        target.video_manifest_id = it_alt->second.video_manifest_id;
+                    }
+                    if (target.associated_video_id.empty()) {
+                        target.associated_video_id = it_alt->second.associated_video_id;
+                    }
+                    if (target.video_association_uri.empty()) {
+                        target.video_association_uri = it_alt->second.video_association_uri;
+                    }
+                    if (target.audio_association_uri.empty()) {
+                        target.audio_association_uri = it_alt->second.audio_association_uri;
+                    }
+                    if (target.media_type.empty()) {
+                        target.media_type = it_alt->second.media_type;
+                    }
                     if (!target.track_v4_resolved) target.track_v4_resolved = it_alt->second.track_v4_resolved;
                     if (updated_uri_set.insert(orig_uri).second) {
                         updated_uri_order.push_back(orig_uri);
@@ -1052,6 +1098,12 @@ bool TrackInfoProvider::applyExtensionLocked(int32_t extension_kind,
         ok = parseEpisodeV4Wire(payload, payload_len, entry);
     } else if (extension_kind == kKindPlaybackTrait) {
         ok = parsePlaybackTraitWire(payload, payload_len, entry);
+    } else if (extension_kind == kKindCanvasV1) {
+        ok = parseCanvasV1Wire(payload, payload_len, entry);
+    } else if (extension_kind == kKindOriginalVideo) {
+        ok = parseOriginalVideoWire(payload, payload_len, entry);
+    } else if (extension_kind == kKindVideoAssociations) {
+        ok = parseVideoAssociationsWire(payload, payload_len, entry);
     }
 
     if (ok) {
@@ -1213,6 +1265,28 @@ bool TrackInfoProvider::parseTrackV4Wire(const uint8_t* data, size_t len, TrackI
                     if (!player::skip_field(alt_p, alt_e, aw)) break;
                 }
             }
+        } else if (field_num == 38 && wire_type == 2) { // repeated Video original_video
+            uint64_t vlen = 0;
+            if (!player::decode_varint(ptr, end, vlen) || ptr + vlen > end) return false;
+            const uint8_t* vp = ptr;
+            const uint8_t* ve = ptr + vlen;
+            ptr += vlen;
+            while (vp < ve) {
+                uint64_t vtag = 0;
+                if (!player::decode_varint(vp, ve, vtag)) break;
+                const uint32_t vf = static_cast<uint32_t>(vtag >> 3);
+                const uint32_t vw = static_cast<uint32_t>(vtag & 0x07);
+                if (vf == 1 && vw == 2) { // optional bytes gid
+                    uint64_t glen = 0;
+                    if (!player::decode_varint(vp, ve, glen) || vp + glen > ve) break;
+                    if (glen > 0 && target.associated_video_id.empty()) {
+                        target.associated_video_id = bytesToLowerHex(vp, static_cast<size_t>(glen));
+                    }
+                    vp += glen;
+                } else {
+                    if (!player::skip_field(vp, ve, vw)) break;
+                }
+            }
         } else {
             if (!player::skip_field(ptr, end, wire_type)) return false;
         }
@@ -1239,6 +1313,7 @@ bool TrackInfoProvider::parseTrackV4Wire(const uint8_t* data, size_t len, TrackI
     if (!alt_uris.empty()) {
         target.alternative_uris = std::move(alt_uris);
     }
+    updateDerivedMediaType(target);
     target.track_v4_resolved = true;
     return true;
 }
@@ -1246,6 +1321,8 @@ bool TrackInfoProvider::parseTrackV4Wire(const uint8_t* data, size_t len, TrackI
 bool TrackInfoProvider::parseEpisodeV4Wire(const uint8_t* data, size_t len, TrackInfo& target) {
     const uint8_t* ptr = data;
     const uint8_t* end = data + len;
+
+    std::vector<AudioFileDescriptor> episode_audio_files;
 
     while (ptr < end) {
         uint64_t tag = 0;
@@ -1263,6 +1340,14 @@ bool TrackInfoProvider::parseEpisodeV4Wire(const uint8_t* data, size_t len, Trac
             if (!player::decode_varint(ptr, end, raw_dur)) return false;
             const int32_t dur_ms = decodeZigZag32(raw_dur);
             if (dur_ms > 0) target.duration_ms = static_cast<int64_t>(dur_ms);
+        } else if (field_num == 12 && wire_type == 2) { // repeated AudioFile audio
+            uint64_t flen = 0;
+            if (!player::decode_varint(ptr, end, flen) || ptr + flen > end) return false;
+            AudioFileDescriptor desc;
+            if (parseAudioFileMsg(ptr, static_cast<size_t>(flen), desc)) {
+                episode_audio_files.push_back(std::move(desc));
+            }
+            ptr += flen;
         } else if (field_num == 70 && wire_type == 0) { // bool explicit
             uint64_t exp_val = 0;
             if (!player::decode_varint(ptr, end, exp_val)) return false;
@@ -1304,11 +1389,58 @@ bool TrackInfoProvider::parseEpisodeV4Wire(const uint8_t* data, size_t len, Trac
                     if (!player::skip_field(sp, se, sw)) break;
                 }
             }
+        } else if (field_num == 72 && wire_type == 2) { // repeated VideoFile video
+            uint64_t vlen = 0;
+            if (!player::decode_varint(ptr, end, vlen) || ptr + vlen > end) return false;
+            const uint8_t* vp = ptr;
+            const uint8_t* ve = ptr + vlen;
+            ptr += vlen;
+            while (vp < ve) {
+                uint64_t vtag = 0;
+                if (!player::decode_varint(vp, ve, vtag)) break;
+                const uint32_t vf = static_cast<uint32_t>(vtag >> 3);
+                const uint32_t vw = static_cast<uint32_t>(vtag & 0x07);
+                if (vf == 1 && vw == 2) { // bytes file_id
+                    uint64_t flen = 0;
+                    if (!player::decode_varint(vp, ve, flen) || vp + flen > ve) break;
+                    if (flen > 0 && target.video_manifest_id.empty()) {
+                        target.video_manifest_id = bytesToLowerHex(vp, static_cast<size_t>(flen));
+                    }
+                    vp += flen;
+                } else {
+                    if (!player::skip_field(vp, ve, vw)) break;
+                }
+            }
+        } else if (field_num == 81 && wire_type == 0) { // bool allow_background_playback
+            uint64_t bg_val = 0;
+            if (!player::decode_varint(ptr, end, bg_val)) return false;
+            target.allow_background_playback = (bg_val != 0);
+            target.has_allow_background_playback = true;
+        } else if (field_num == 83 && wire_type == 2) { // string external_url
+            uint64_t ulen = 0;
+            if (!player::decode_varint(ptr, end, ulen) || ptr + ulen > end) return false;
+            if (ulen > 0 && target.pass_through_url.empty()) {
+                target.pass_through_url.assign(reinterpret_cast<const char*>(ptr), ulen);
+            }
+            ptr += ulen;
         } else {
             if (!player::skip_field(ptr, end, wire_type)) return false;
         }
     }
 
+    for (auto& af : episode_audio_files) {
+        bool exists = false;
+        for (const auto& existing : target.files) {
+            if (existing.format == af.format && existing.file_id_hex == af.file_id_hex) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            target.files.push_back(std::move(af));
+        }
+    }
+    updateDerivedMediaType(target);
     target.episode_v4_resolved = true;
     return true;
 }
@@ -1319,6 +1451,7 @@ bool TrackInfoProvider::parsePlaybackTraitWire(const uint8_t* data, size_t len, 
 
     std::vector<AudioFileDescriptor> hosted_files;
     std::string pass_through;
+    std::string video_manifest;
 
     while (ptr < end) {
         uint64_t tag = 0;
@@ -1416,6 +1549,62 @@ bool TrackInfoProvider::parsePlaybackTraitWire(const uint8_t* data, size_t len, 
                     if (!player::skip_field(ep, ee, ew)) break;
                 }
             }
+        } else if (field_num == 2 && wire_type == 2) { // repeated VideoMapEntry video
+            uint64_t elen = 0;
+            if (!player::decode_varint(ptr, end, elen) || ptr + elen > end) return false;
+            const uint8_t* ep = ptr;
+            const uint8_t* ee = ptr + elen;
+            ptr += elen;
+
+            while (ep < ee) {
+                uint64_t etag = 0;
+                if (!player::decode_varint(ep, ee, etag)) break;
+                const uint32_t ef = static_cast<uint32_t>(etag >> 3);
+                const uint32_t ew = static_cast<uint32_t>(etag & 0x07);
+
+                if (ef == 2 && ew == 2) { // VideoPlayback value
+                    uint64_t vlen = 0;
+                    if (!player::decode_varint(ep, ee, vlen) || ep + vlen > ee) break;
+                    const uint8_t* vp = ep;
+                    const uint8_t* ve = ep + vlen;
+                    ep += vlen;
+
+                    while (vp < ve) {
+                        uint64_t vtag = 0;
+                        if (!player::decode_varint(vp, ve, vtag)) break;
+                        const uint32_t vf = static_cast<uint32_t>(vtag >> 3);
+                        const uint32_t vw = static_cast<uint32_t>(vtag & 0x07);
+
+                        if (vf == 1 && vw == 2) { // VideoHosted hosted
+                            uint64_t hlen = 0;
+                            if (!player::decode_varint(vp, ve, hlen) || vp + hlen > ve) break;
+                            const uint8_t* hp = vp;
+                            const uint8_t* he = vp + hlen;
+                            vp += hlen;
+                            while (hp < he) {
+                                uint64_t htag = 0;
+                                if (!player::decode_varint(hp, he, htag)) break;
+                                const uint32_t hf = static_cast<uint32_t>(htag >> 3);
+                                const uint32_t hw = static_cast<uint32_t>(htag & 0x07);
+                                if (hf == 1 && hw == 2) { // bytes video_id
+                                    uint64_t id_len = 0;
+                                    if (!player::decode_varint(hp, he, id_len) || hp + id_len > he) break;
+                                    if (id_len > 0 && video_manifest.empty()) {
+                                        video_manifest = bytesToLowerHex(hp, static_cast<size_t>(id_len));
+                                    }
+                                    hp += id_len;
+                                } else {
+                                    if (!player::skip_field(hp, he, hw)) break;
+                                }
+                            }
+                        } else {
+                            if (!player::skip_field(vp, ve, vw)) break;
+                        }
+                    }
+                } else {
+                    if (!player::skip_field(ep, ee, ew)) break;
+                }
+            }
         } else {
             if (!player::skip_field(ptr, end, wire_type)) return false;
         }
@@ -1439,13 +1628,175 @@ bool TrackInfoProvider::parsePlaybackTraitWire(const uint8_t* data, size_t len, 
     if (!pass_through.empty()) {
         target.pass_through_url = std::move(pass_through);
     }
+    if (!video_manifest.empty()) {
+        target.video_manifest_id = std::move(video_manifest);
+    }
+    updateDerivedMediaType(target);
     target.playback_trait_resolved = true;
-    TIP_LOGI("Seeded PlaybackTrait for %s (hostedFiles=%zu, passThrough=%d, totalFiles=%zu)",
+    TIP_LOGI("Seeded PlaybackTrait for %s (hostedFiles=%zu, passThrough=%d, videoManifest=%d, totalFiles=%zu)",
              target.uri.c_str(),
              hosted_files.size(),
              target.pass_through_url.empty() ? 0 : 1,
+             target.video_manifest_id.empty() ? 0 : 1,
              target.files.size());
     return true;
+}
+
+bool TrackInfoProvider::parseCanvasV1Wire(const uint8_t* data, size_t len, TrackInfo& target) {
+    // 1:1 with com.spotify.extendedmetadata.extensions.canvasimpl.proto.EntityCanvazResponse$Canvaz
+    const uint8_t* ptr = data;
+    const uint8_t* end = data + len;
+    bool parsed_any = false;
+
+    while (ptr < end) {
+        uint64_t tag = 0;
+        if (!player::decode_varint(ptr, end, tag)) return false;
+        const uint32_t field_num = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wire_type = static_cast<uint32_t>(tag & 0x07);
+
+        if (field_num == 1 && wire_type == 2) { // id
+            uint64_t slen = 0;
+            if (!player::decode_varint(ptr, end, slen) || ptr + slen > end) return false;
+            target.canvas_id.assign(reinterpret_cast<const char*>(ptr), slen);
+            ptr += slen;
+            parsed_any = true;
+        } else if (field_num == 2 && wire_type == 2) { // url
+            uint64_t slen = 0;
+            if (!player::decode_varint(ptr, end, slen) || ptr + slen > end) return false;
+            target.canvas_url.assign(reinterpret_cast<const char*>(ptr), slen);
+            ptr += slen;
+            parsed_any = true;
+        } else if (field_num == 3 && wire_type == 2) { // file_id
+            uint64_t slen = 0;
+            if (!player::decode_varint(ptr, end, slen) || ptr + slen > end) return false;
+            target.canvas_file_id.assign(reinterpret_cast<const char*>(ptr), slen);
+            ptr += slen;
+            parsed_any = true;
+        } else if (field_num == 4 && wire_type == 0) { // type (d5e1 enum)
+            uint64_t type_val = 0;
+            if (!player::decode_varint(ptr, end, type_val)) return false;
+            const char* mapped = mapCanvasTypeEnum(type_val);
+            if (mapped[0] != '\0') {
+                target.canvas_type = mapped;
+                parsed_any = true;
+            }
+        } else if (field_num == 6 && wire_type == 2) { // Artist artist
+            uint64_t alen = 0;
+            if (!player::decode_varint(ptr, end, alen) || ptr + alen > end) return false;
+            const uint8_t* ap = ptr;
+            const uint8_t* ae = ptr + alen;
+            ptr += alen;
+            while (ap < ae) {
+                uint64_t atag = 0;
+                if (!player::decode_varint(ap, ae, atag)) break;
+                const uint32_t af = static_cast<uint32_t>(atag >> 3);
+                const uint32_t aw = static_cast<uint32_t>(atag & 0x07);
+                if ((af == 1 || af == 2 || af == 3) && aw == 2) {
+                    uint64_t flen = 0;
+                    if (!player::decode_varint(ap, ae, flen) || ap + flen > ae) break;
+                    if (af == 1) {
+                        target.canvas_artist_uri.assign(reinterpret_cast<const char*>(ap), flen);
+                    } else if (af == 2) {
+                        target.canvas_artist_name.assign(reinterpret_cast<const char*>(ap), flen);
+                    } else if (af == 3) {
+                        target.canvas_artist_avatar.assign(reinterpret_cast<const char*>(ap), flen);
+                    }
+                    ap += flen;
+                    parsed_any = true;
+                } else {
+                    if (!player::skip_field(ap, ae, aw)) break;
+                }
+            }
+        } else if (field_num == 7 && wire_type == 0) { // bool explicit
+            uint64_t exp_val = 0;
+            if (!player::decode_varint(ptr, end, exp_val)) return false;
+            target.canvas_explicit = (exp_val != 0);
+            parsed_any = true;
+        } else {
+            if (!player::skip_field(ptr, end, wire_type)) return false;
+        }
+    }
+    return parsed_any;
+}
+
+bool TrackInfoProvider::parseOriginalVideoWire(const uint8_t* data, size_t len, TrackInfo& target) {
+    // 1:1 with com.spotify.bumblebee.originalvideo.v1.OriginalVideo (`field 1: repeated bytes video_gid`)
+    const uint8_t* ptr = data;
+    const uint8_t* end = data + len;
+    bool parsed_any = false;
+
+    while (ptr < end) {
+        uint64_t tag = 0;
+        if (!player::decode_varint(ptr, end, tag)) return false;
+        const uint32_t field_num = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wire_type = static_cast<uint32_t>(tag & 0x07);
+
+        if (field_num == 1 && wire_type == 2) {
+            uint64_t glen = 0;
+            if (!player::decode_varint(ptr, end, glen) || ptr + glen > end) return false;
+            if (glen > 0 && target.associated_video_id.empty()) {
+                target.associated_video_id = bytesToLowerHex(ptr, static_cast<size_t>(glen));
+                parsed_any = true;
+            }
+            ptr += glen;
+        } else {
+            if (!player::skip_field(ptr, end, wire_type)) return false;
+        }
+    }
+    return parsed_any;
+}
+
+bool TrackInfoProvider::parseVideoAssociationsWire(const uint8_t* data, size_t len, TrackInfo& target) {
+    // 1:1 with com.spotify.extendedmetadata.extensions.videoassociationsimpl.proto.VideoAssociations
+    // field 1: repeated VideoAssociation { field 1: string track_uri }
+    const uint8_t* ptr = data;
+    const uint8_t* end = data + len;
+    bool parsed_any = false;
+
+    while (ptr < end) {
+        uint64_t tag = 0;
+        if (!player::decode_varint(ptr, end, tag)) return false;
+        const uint32_t field_num = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wire_type = static_cast<uint32_t>(tag & 0x07);
+
+        if (field_num == 1 && wire_type == 2) {
+            uint64_t alen = 0;
+            if (!player::decode_varint(ptr, end, alen) || ptr + alen > end) return false;
+            const uint8_t* ap = ptr;
+            const uint8_t* ae = ptr + alen;
+            ptr += alen;
+            while (ap < ae) {
+                uint64_t atag = 0;
+                if (!player::decode_varint(ap, ae, atag)) break;
+                const uint32_t af = static_cast<uint32_t>(atag >> 3);
+                const uint32_t aw = static_cast<uint32_t>(atag & 0x07);
+                if (af == 1 && aw == 2) { // string track_uri
+                    uint64_t ulen = 0;
+                    if (!player::decode_varint(ap, ae, ulen) || ap + ulen > ae) break;
+                    if (ulen > 0) {
+                        std::string assoc_uri(reinterpret_cast<const char*>(ap), ulen);
+                        if (target.media_type == "video") {
+                            if (target.audio_association_uri.empty()) {
+                                target.audio_association_uri = std::move(assoc_uri);
+                                parsed_any = true;
+                            }
+                        } else {
+                            if (target.video_association_uri.empty()) {
+                                target.video_association_uri = std::move(assoc_uri);
+                                parsed_any = true;
+                            }
+                        }
+                    }
+                    ap += ulen;
+                } else {
+                    if (!player::skip_field(ap, ae, aw)) break;
+                }
+            }
+        } else {
+            if (!player::skip_field(ptr, end, wire_type)) return false;
+        }
+    }
+    return parsed_any;
 }
 
 } // namespace spotify::metadata
