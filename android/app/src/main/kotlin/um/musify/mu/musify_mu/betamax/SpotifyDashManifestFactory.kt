@@ -60,7 +60,14 @@ object SpotifyDashManifestFactory {
         context: Context,
         mediaPlan: Map<*, *>,
         useSimpleCache: Boolean,
-        endPositionMs: Long?
+        endPositionMs: Long?,
+        reusableDrmProvider: ((
+            videoLicenseUrl: String?,
+            audioLicenseUrl: String?,
+            headers: Map<String, String>,
+            forceL3: Boolean,
+            useAudioLicense: Boolean
+        ) -> DrmSessionManager)? = null
     ): MediaSource {
         val sourceType = (mediaPlan["sourceType"] as? String)?.trim()
             ?: throw IllegalArgumentException("mediaPlan missing required 'sourceType'")
@@ -92,7 +99,8 @@ object SpotifyDashManifestFactory {
                 val drmSessionManager = buildDrmSessionManager(
                     drmMap = drmMap,
                     fallbackHeaders = planHeaders,
-                    useAudioLicense = useAudioLicense
+                    useAudioLicense = useAudioLicense,
+                    reusableDrmProvider = reusableDrmProvider
                 )
 
                 val dashManifest = buildDashManifest(
@@ -119,7 +127,8 @@ object SpotifyDashManifestFactory {
                 val drmSessionManager = buildDrmSessionManager(
                     drmMap = drmMap,
                     fallbackHeaders = planHeaders,
-                    useAudioLicense = false
+                    useAudioLicense = false,
+                    reusableDrmProvider = reusableDrmProvider
                 )
                 val hlsFactory = HlsMediaSource.Factory(cachedDataSourceFactory)
                 if (drmSessionManager != null) {
@@ -141,7 +150,8 @@ object SpotifyDashManifestFactory {
                 val drmSessionManager = buildDrmSessionManager(
                     drmMap = drmMap,
                     fallbackHeaders = planHeaders,
-                    useAudioLicense = false
+                    useAudioLicense = false,
+                    reusableDrmProvider = reusableDrmProvider
                 )
                 val progressiveFactory = ProgressiveMediaSource.Factory(cachedDataSourceFactory)
                 if (drmSessionManager != null) {
@@ -504,7 +514,14 @@ object SpotifyDashManifestFactory {
     private fun buildDrmSessionManager(
         drmMap: Map<*, *>?,
         fallbackHeaders: Map<String, String>,
-        useAudioLicense: Boolean
+        useAudioLicense: Boolean,
+        reusableDrmProvider: ((
+            videoLicenseUrl: String?,
+            audioLicenseUrl: String?,
+            headers: Map<String, String>,
+            forceL3: Boolean,
+            useAudioLicense: Boolean
+        ) -> DrmSessionManager)?
     ): DrmSessionManager? {
         if (drmMap == null) {
             return null
@@ -516,6 +533,16 @@ object SpotifyDashManifestFactory {
         mergedHeaders.putAll(fallbackHeaders)
         mergedHeaders.putAll(drmHeaders)
         val forceL3 = (drmMap["forceL3"] as? Boolean) ?: true
+
+        if (reusableDrmProvider != null) {
+            return reusableDrmProvider(
+                videoLicenseUrl,
+                audioLicenseUrl,
+                mergedHeaders,
+                forceL3,
+                useAudioLicense
+            )
+        }
 
         return BetamaxDrmBridge.createDrmSessionManager(
             videoLicenseUrl = videoLicenseUrl,

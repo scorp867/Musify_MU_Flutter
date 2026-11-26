@@ -67,6 +67,7 @@ class BetamaxExoSlot(
     private var isDisposed: Boolean = false
     private var isSurfaceAttachedDesired: Boolean = !isAudioOnlyBufferProfile
     private var volumeFadeAnimator: ValueAnimator? = null
+    private var reusableDrmHandle: BetamaxDrmBridge.ReusableDrmSessionHandle? = null
 
     val textureId: Long
         get() = surfaceProducer.id()
@@ -165,6 +166,9 @@ class BetamaxExoSlot(
 
         override fun onPlayerError(error: PlaybackException) {
             val classified = BetamaxDrmBridge.classifyPlaybackError(error)
+            if (classified.isDrmError) {
+                reusableDrmHandle?.markSessionFailed()
+            }
             val httpCause = findInvalidResponseCause(error)
             val detailSuffix = if (httpCause != null) {
                 val u = httpCause.dataSpec.uri
@@ -317,7 +321,16 @@ class BetamaxExoSlot(
             context = appContext,
             mediaPlan = mediaPlan,
             useSimpleCache = useSimpleCache,
-            endPositionMs = endPositionMs
+            endPositionMs = endPositionMs,
+            reusableDrmProvider = { videoLicenseUrl, audioLicenseUrl, headers, forceL3, useAudioLicense ->
+                acquireReusableDrmSessionManager(
+                    videoLicenseUrl = videoLicenseUrl,
+                    audioLicenseUrl = audioLicenseUrl,
+                    headers = headers,
+                    forceL3 = forceL3,
+                    useAudioLicense = useAudioLicense
+                )
+            }
         )
 
         setRepeatMode(repeatMode)
@@ -499,6 +512,10 @@ class BetamaxExoSlot(
             exoPlayer.removeListener(playerListener)
             exoPlayer.removeAnalyticsListener(analyticsListener)
             exoPlayer.clearVideoSurface()
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            reusableDrmHandle?.releasePermanently(exoPlayer.playbackLooper, RELEASE_TIMEOUT_MS)
+            reusableDrmHandle = null
             exoPlayer.release()
         } catch (e: Exception) {
             Log.w(TAG, "Error releasing ExoPlayer for slot '$slotId': ${e.message}")
@@ -509,6 +526,42 @@ class BetamaxExoSlot(
         } catch (e: Exception) {
             Log.w(TAG, "Error releasing SurfaceProducer for slot '$slotId': ${e.message}")
         }
+    }
+
+    private fun acquireReusableDrmSessionManager(
+        videoLicenseUrl: String?,
+        audioLicenseUrl: String?,
+        headers: Map<String, String>,
+        forceL3: Boolean,
+        useAudioLicense: Boolean
+    ): androidx.media3.exoplayer.drm.DrmSessionManager {
+        val existing = reusableDrmHandle
+        if (existing != null && existing.forceL3 == forceL3) {
+            existing.updateConfig(
+                videoLicenseUrl = videoLicenseUrl,
+                audioLicenseUrl = audioLicenseUrl,
+                headers = headers,
+                useAudioLicense = useAudioLicense
+            )
+            Log.i(TAG, "Slot '$slotId' reusing keepalive Widevine DrmSessionManager (forceL3=$forceL3)")
+            return existing.sessionManager
+        }
+        if (existing != null) {
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            existing.releasePermanently(exoPlayer.playbackLooper, RELEASE_TIMEOUT_MS)
+            reusableDrmHandle = null
+        }
+        val created = BetamaxDrmBridge.createReusableDrmSessionManager(
+            videoLicenseUrl = videoLicenseUrl,
+            audioLicenseUrl = audioLicenseUrl,
+            headers = headers,
+            forceL3 = forceL3,
+            useAudioLicense = useAudioLicense
+        )
+        reusableDrmHandle = created
+        Log.i(TAG, "Slot '$slotId' created keepalive Widevine DrmSessionManager (forceL3=$forceL3)")
+        return created.sessionManager
     }
 
     private fun attachProducerSurface() {

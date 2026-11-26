@@ -760,7 +760,8 @@ class NativePlaybackSessionBridge {
   }
 
   /// Returns live Spotify client profile headers (`User-Agent`, `app-platform`,
-  /// `spotify-app-version`) for Betamax spclient manifest and Widevine requests.
+  /// `spotify-app-version`, plus web-player `Origin`/`Referer` when required)
+  /// for Betamax spclient manifest and Widevine requests.
   Future<Map<String, String>> getLiveClientProfileHeaders() async {
     final profile = await _authSessionProvider.getActiveClientProfileConfig();
     return <String, String>{
@@ -768,6 +769,10 @@ class NativePlaybackSessionBridge {
       if (profile.appPlatform.isNotEmpty) 'app-platform': profile.appPlatform,
       if (profile.appVersion.isNotEmpty)
         'spotify-app-version': profile.appVersion,
+      if (profile.sendOriginHeaders) ...const <String, String>{
+        'Origin': 'https://open.spotify.com',
+        'Referer': 'https://open.spotify.com/',
+      },
     };
   }
 

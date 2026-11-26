@@ -614,5 +614,33 @@ void main() {
       expect(ffi.authSessions.last.catalogue, equals('premium'));
       expect(dataPool.ensureDiskLoadedCalls, equals(2));
     });
+
+    test('getLiveClientProfileHeaders() includes Origin and Referer only when profile.sendOriginHeaders is true', () async {
+      final ffi = _BridgeFakeFfiBindings();
+      final tokenStore = _FakeTokenStore();
+      final authProvider = _FakeAuthSessionProvider(tokenStore);
+      final bridge = NativePlaybackSessionBridge(
+        authSessionProvider: authProvider,
+        tokenStore: tokenStore,
+        runtimeContext: RuntimeContext(),
+        refreshMutex: TokenRefreshMutex(),
+        dataPool: _NoopDataPool(),
+        ffi: ffi,
+        cacheDirResolver: () async => '/tmp/musify_test_cache',
+      );
+      addTearDown(bridge.dispose);
+
+      authProvider.profileConfig = AuthClientProfileConfig.webPlayerDefault;
+      final webHeaders = await bridge.getLiveClientProfileHeaders();
+      expect(webHeaders['app-platform'], equals('WebPlayer'));
+      expect(webHeaders['Origin'], equals('https://open.spotify.com'));
+      expect(webHeaders['Referer'], equals('https://open.spotify.com/'));
+
+      authProvider.profileConfig = AuthClientProfileConfig.androidDefault;
+      final androidHeaders = await bridge.getLiveClientProfileHeaders();
+      expect(androidHeaders['app-platform'], equals('Android'));
+      expect(androidHeaders.containsKey('Origin'), isFalse);
+      expect(androidHeaders.containsKey('Referer'), isFalse);
+    });
   });
 }

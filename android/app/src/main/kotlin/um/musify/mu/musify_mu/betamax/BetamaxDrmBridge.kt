@@ -5,17 +5,22 @@ import android.media.MediaDrm
 import android.media.MediaDrmResetException
 import android.media.NotProvisionedException
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoTimeoutException
+import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
 import androidx.media3.exoplayer.drm.DrmSession
+import androidx.media3.exoplayer.drm.DrmSessionEventListener
 import androidx.media3.exoplayer.drm.DrmSessionManager
 import androidx.media3.exoplayer.drm.DummyExoMediaDrm
 import androidx.media3.exoplayer.drm.ExoMediaDrm
@@ -26,6 +31,7 @@ import androidx.media3.exoplayer.drm.UnsupportedDrmException
 import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import java.io.IOException
 import java.net.ConnectException
 import java.net.HttpURLConnection
@@ -33,6 +39,10 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 1:1 Spotify Widevine DRM pipeline and Media3 error classifier
@@ -88,9 +98,48 @@ object BetamaxDrmBridge {
     const val DIAG_DRM_DENIED_BY_SERVER = 29
     const val DIAG_DRM_OTHER = 30
 
+    // Exact Spotify `DefaultDrmSessionManager` session keepalive window (`n0r.java:111`: 300_000 ms)
+    const val SESSION_KEEPALIVE_MS = 300_000L
+
     private const val MAX_MEDIA_DRM_RETRIES = 2
+    private const val MAX_TRANSIENT_DRM_LOAD_RETRIES = 2
     private const val HTTP_CONNECT_TIMEOUT_MS = 15_000
     private const val HTTP_READ_TIMEOUT_MS = 15_000
+
+    data class DrmRequestConfig(
+        val videoLicenseUrl: String?,
+        val audioLicenseUrl: String?,
+        val headers: Map<String, String>,
+        val useAudioLicense: Boolean
+    )
+
+    class ReusableDrmSessionHandle(
+        val sessionManager: KeepAliveDrmSessionManager,
+        val callback: SpotifyWidevineMediaDrmCallback,
+        val forceL3: Boolean
+    ) {
+        fun updateConfig(
+            videoLicenseUrl: String?,
+            audioLicenseUrl: String?,
+            headers: Map<String, String>,
+            useAudioLicense: Boolean
+        ) {
+            callback.updateConfig(
+                videoLicenseUrl = videoLicenseUrl,
+                audioLicenseUrl = audioLicenseUrl,
+                headers = headers,
+                useAudioLicense = useAudioLicense
+            )
+        }
+
+        fun markSessionFailed() {
+            sessionManager.markSessionFailed()
+        }
+
+        fun releasePermanently(playbackLooper: Looper, timeoutMs: Long = 500L) {
+            sessionManager.releasePermanently(playbackLooper, timeoutMs)
+        }
+    }
 
     data class ClassifiedBetamaxError(
         val okyCode: Int,
@@ -109,11 +158,195 @@ object BetamaxDrmBridge {
     ) : Exception(message, cause)
 
     /**
-     * Exact Spotify `DefaultDrmSessionManager` builder (`a0f1.java:161-178`, `oj81.java`):
+     * Load error policy for Widevine license/provisioning HTTP calls:
+     * - Returns [C.TIME_UNSET] (0 retries) on HTTP 429 (rate limit), non-408 4xx client errors
+     *   (400/401/403/404), and deterministic [BetamaxDrmErrorException]s so a rate-limited or
+     *   rejected request never storms Spotify's Widevine server with 4 back-to-back POSTs.
+     * - Allows up to [MAX_TRANSIENT_DRM_LOAD_RETRIES] retries for transient 5xx/socket failures.
+     */
+    class BetamaxDrmLoadErrorHandlingPolicy :
+        DefaultLoadErrorHandlingPolicy(MAX_TRANSIENT_DRM_LOAD_RETRIES) {
+
+        override fun getRetryDelayMsFor(
+            loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo
+        ): Long {
+            var current: Throwable? = loadErrorInfo.exception
+            var depth = 0
+            while (current != null && depth < 12) {
+                if (current is BetamaxDrmErrorException) {
+                    return C.TIME_UNSET
+                }
+                if (current is HttpDataSource.InvalidResponseCodeException) {
+                    val code = current.responseCode
+                    if (code == 429 || (code in 400..499 && code != 408)) {
+                        Log.w(
+                            TAG,
+                            "Aborting Widevine DRM retry for non-retryable HTTP $code"
+                        )
+                        return C.TIME_UNSET
+                    }
+                    break
+                }
+                val next = current.cause
+                if (next === current) break
+                current = next
+                depth += 1
+            }
+            return super.getRetryDelayMsFor(loadErrorInfo)
+        }
+    }
+
+    /**
+     * Keeps a slot-scoped [DefaultDrmSessionManager] prepared across MediaSource swaps and
+     * `stop()` calls so Media3's 5-minute [SESSION_KEEPALIVE_MS] cache (`n0r.java:111`) survives
+     * track replays and `A -> B -> A` switches with zero redundant Widevine HTTP requests.
+     *
+     * Whenever a DRM request fails, [markSessionFailed] flags the manager to flush its delegate on
+     * the next playback-looper `release()`/`prepare()` so errored sessions are never served stale.
+     */
+    class KeepAliveDrmSessionManager(
+        private val delegate: DefaultDrmSessionManager
+    ) : DrmSessionManager {
+        private val flushPending = AtomicBoolean(false)
+        private val isPermanentlyReleased = AtomicBoolean(false)
+        private var isPrepared = false
+
+        fun markSessionFailed() {
+            flushPending.set(true)
+        }
+
+        override fun setPlayer(playbackLooper: Looper, playerId: PlayerId) {
+            delegate.setPlayer(playbackLooper, playerId)
+        }
+
+        override fun prepare() {
+            if (isPermanentlyReleased.get()) {
+                return
+            }
+            if (isPrepared && flushPending.compareAndSet(true, false)) {
+                Log.i(TAG, "Flushing failed DRM session cache before prepare")
+                delegate.release()
+                isPrepared = false
+            }
+            if (!isPrepared) {
+                delegate.prepare()
+                isPrepared = true
+            }
+        }
+
+        override fun release() {
+            if (isPermanentlyReleased.get()) {
+                if (isPrepared) {
+                    delegate.release()
+                    isPrepared = false
+                }
+                return
+            }
+            if (isPrepared && flushPending.compareAndSet(true, false)) {
+                Log.i(TAG, "Flushing failed DRM session cache on source release")
+                delegate.release()
+                isPrepared = false
+            }
+        }
+
+        override fun preacquireSession(
+            eventDispatcher: DrmSessionEventListener.EventDispatcher?,
+            format: Format
+        ): DrmSessionManager.DrmSessionReference {
+            return delegate.preacquireSession(eventDispatcher, format)
+        }
+
+        override fun acquireSession(
+            eventDispatcher: DrmSessionEventListener.EventDispatcher?,
+            format: Format
+        ): DrmSession? {
+            return delegate.acquireSession(eventDispatcher, format)
+        }
+
+        override fun getCryptoType(format: Format): Int {
+            return delegate.getCryptoType(format)
+        }
+
+        fun releasePermanently(playbackLooper: Looper, timeoutMs: Long = 500L) {
+            if (!isPermanentlyReleased.compareAndSet(false, true)) {
+                return
+            }
+            val releaseAction = Runnable {
+                if (isPrepared) {
+                    try {
+                        delegate.release()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Error releasing KeepAliveDrmSessionManager: ${e.message}")
+                    } finally {
+                        isPrepared = false
+                    }
+                }
+            }
+            if (Looper.myLooper() == playbackLooper) {
+                releaseAction.run()
+            } else {
+                val latch = CountDownLatch(1)
+                val posted = Handler(playbackLooper).post {
+                    try {
+                        releaseAction.run()
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                if (posted) {
+                    try {
+                        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Builds a slot-reusable Widevine [ReusableDrmSessionHandle] matching Spotify's
+     * `DefaultDrmSessionManager` (`a0f1.java:161-178`, `n0r.java:111`):
      * - `C.WIDEVINE_UUID` + [ForcedL3MediaDrmProvider]
-     * - `playClearSamplesWithoutKeys = true`
-     * - `useDrmSessionsForClearContent = []`
-     * - `DefaultLoadErrorHandlingPolicy(-1)`
+     * - `multiSession = true` + `sessionKeepaliveMs = 300_000L` (5-minute session cache)
+     * - `playClearSamplesWithoutKeys = true`, `useDrmSessionsForClearContent = []`
+     * - [BetamaxDrmLoadErrorHandlingPolicy] (zero retries on HTTP 429 and non-408 4xx)
+     */
+    fun createReusableDrmSessionManager(
+        videoLicenseUrl: String?,
+        audioLicenseUrl: String?,
+        headers: Map<String, String>,
+        forceL3: Boolean,
+        useAudioLicense: Boolean
+    ): ReusableDrmSessionHandle {
+        var keepAliveManager: KeepAliveDrmSessionManager? = null
+        val callback = SpotifyWidevineMediaDrmCallback(
+            videoLicenseUrl = videoLicenseUrl,
+            audioLicenseUrl = audioLicenseUrl,
+            headers = headers,
+            useAudioLicense = useAudioLicense,
+            onRequestFailure = { keepAliveManager?.markSessionFailed() }
+        )
+        val delegate = DefaultDrmSessionManager.Builder()
+            .setUuidAndExoMediaDrmProvider(WIDEVINE_UUID, ForcedL3MediaDrmProvider(forceL3))
+            .setMultiSession(true)
+            .setSessionKeepaliveMs(SESSION_KEEPALIVE_MS)
+            .setPlayClearSamplesWithoutKeys(true)
+            .setUseDrmSessionsForClearContent()
+            .setLoadErrorHandlingPolicy(BetamaxDrmLoadErrorHandlingPolicy())
+            .build(callback)
+        val wrapped = KeepAliveDrmSessionManager(delegate)
+        keepAliveManager = wrapped
+        return ReusableDrmSessionHandle(
+            sessionManager = wrapped,
+            callback = callback,
+            forceL3 = forceL3
+        )
+    }
+
+    /**
+     * One-shot Spotify `DefaultDrmSessionManager` builder (`a0f1.java:161-178`, `oj81.java`)
+     * used when a caller does not supply a slot-scoped reusable manager.
      */
     fun createDrmSessionManager(
         videoLicenseUrl: String?,
@@ -130,9 +363,11 @@ object BetamaxDrmBridge {
         )
         return DefaultDrmSessionManager.Builder()
             .setUuidAndExoMediaDrmProvider(WIDEVINE_UUID, ForcedL3MediaDrmProvider(forceL3))
+            .setMultiSession(true)
+            .setSessionKeepaliveMs(SESSION_KEEPALIVE_MS)
             .setPlayClearSamplesWithoutKeys(true)
             .setUseDrmSessionsForClearContent()
-            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(-1))
+            .setLoadErrorHandlingPolicy(BetamaxDrmLoadErrorHandlingPolicy())
             .build(callback)
     }
 
@@ -200,22 +435,52 @@ object BetamaxDrmBridge {
     /**
      * Exact Spotify Widevine [MediaDrmCallback] (`sy61.java:719-757,964-990`, `tq81.java`):
      * - Key requests POST raw challenge bytes with `Content-Type: application/octet-stream`
-     *   plus auth headers (`Authorization`, `client-token`, `X-rid`) to video or audio license URL.
-     * - Provisioning requests POST `"signedRequest=" + utf8(request.data)` with
-     *   `Content-Type: application/x-www-form-urlencoded` to `request.defaultUrl`.
+     *   plus live auth/profile headers (`Authorization`, `client-token`, `Accept`, `X-rid`) to
+     *   video or audio license URL.
+     * - Provisioning requests append `signedRequest=<utf8>` as a URL query parameter and POST an
+     *   empty body with `Content-Type: application/x-www-form-urlencoded` (`sy61.java:968-975`).
+     * - Thread-safe live config updates via [AtomicReference] allow reusing a single callback and
+     *   [DefaultDrmSessionManager] across track switches while always picking up refreshed tokens.
      */
     class SpotifyWidevineMediaDrmCallback(
-        private val videoLicenseUrl: String?,
-        private val audioLicenseUrl: String?,
-        private val headers: Map<String, String>,
-        private val useAudioLicense: Boolean
+        videoLicenseUrl: String?,
+        audioLicenseUrl: String?,
+        headers: Map<String, String>,
+        useAudioLicense: Boolean,
+        private val onRequestFailure: (() -> Unit)? = null
     ) : MediaDrmCallback {
+
+        private val configRef = AtomicReference(
+            DrmRequestConfig(
+                videoLicenseUrl = videoLicenseUrl,
+                audioLicenseUrl = audioLicenseUrl,
+                headers = LinkedHashMap(headers),
+                useAudioLicense = useAudioLicense
+            )
+        )
+
+        fun updateConfig(
+            videoLicenseUrl: String?,
+            audioLicenseUrl: String?,
+            headers: Map<String, String>,
+            useAudioLicense: Boolean
+        ) {
+            configRef.set(
+                DrmRequestConfig(
+                    videoLicenseUrl = videoLicenseUrl,
+                    audioLicenseUrl = audioLicenseUrl,
+                    headers = LinkedHashMap(headers),
+                    useAudioLicense = useAudioLicense
+                )
+            )
+        }
 
         override fun executeKeyRequest(
             uuid: UUID,
             request: ExoMediaDrm.KeyRequest
         ): ByteArray {
             if (uuid != WIDEVINE_UUID) {
+                onRequestFailure?.invoke()
                 val err = BetamaxDrmErrorException(
                     okyCode = OKY_ERROR_DRM_UNSUPPORTED_SCHEME,
                     diagnosticCode = DIAG_DRM_UNSUPPORTED,
@@ -230,8 +495,10 @@ object BetamaxDrmBridge {
                 )
             }
 
-            val resolvedUrl = resolveLicenseUrl(request.licenseServerUrl)
+            val config = configRef.get()
+            val resolvedUrl = resolveLicenseUrl(request.licenseServerUrl, config)
             if (resolvedUrl.isNullOrBlank()) {
+                onRequestFailure?.invoke()
                 val err = BetamaxDrmErrorException(
                     okyCode = OKY_ERROR_DRM_NO_LICENSE_SERVER,
                     diagnosticCode = DIAG_DRM_CONTENT_OR_SCHEME_MISSING,
@@ -256,6 +523,7 @@ object BetamaxDrmBridge {
                 urlString = resolvedUrl,
                 contentType = "application/octet-stream",
                 bodyBytes = request.data,
+                requestHeaders = config.headers,
                 includeAuthHeaders = true
             )
         }
@@ -264,8 +532,24 @@ object BetamaxDrmBridge {
             uuid: UUID,
             request: ExoMediaDrm.ProvisionRequest
         ): ByteArray {
+            if (uuid != WIDEVINE_UUID) {
+                onRequestFailure?.invoke()
+                throw MediaDrmCallbackException(
+                    DataSpec(Uri.EMPTY),
+                    Uri.EMPTY,
+                    emptyMap(),
+                    0L,
+                    BetamaxDrmErrorException(
+                        okyCode = OKY_ERROR_DRM_UNSUPPORTED_SCHEME,
+                        diagnosticCode = DIAG_DRM_UNSUPPORTED,
+                        message = "Unsupported DRM scheme: $uuid"
+                    )
+                )
+            }
+
             val provisionUrl = request.defaultUrl
             if (provisionUrl.isBlank()) {
+                onRequestFailure?.invoke()
                 throw MediaDrmCallbackException(
                     DataSpec(Uri.EMPTY),
                     Uri.EMPTY,
@@ -279,22 +563,39 @@ object BetamaxDrmBridge {
                 )
             }
 
-            val formBody = "signedRequest=${String(request.data, Charsets.UTF_8)}"
+            // Mirror Spotify sy61.java:968-975: append signedRequest as URL query parameter
+            // and POST an empty body.
+            val separator = if (provisionUrl.contains("?")) "&" else "?"
+            val signedRequest = String(request.data, Charsets.UTF_8)
+            val fullProvisionUrl = "${provisionUrl}${separator}signedRequest=$signedRequest"
+            Log.i(TAG, "Executing Widevine ProvisionRequest url=$provisionUrl signedBytes=${request.data.size}")
             return executeHttpPost(
-                urlString = provisionUrl,
+                urlString = fullProvisionUrl,
                 contentType = "application/x-www-form-urlencoded",
-                bodyBytes = formBody.toByteArray(Charsets.UTF_8),
+                bodyBytes = ByteArray(0),
+                requestHeaders = emptyMap(),
                 includeAuthHeaders = false
             )
         }
 
-        private fun resolveLicenseUrl(requestUrl: String?): String? {
+        private fun resolveLicenseUrl(
+            requestUrl: String?,
+            config: DrmRequestConfig
+        ): String? {
             val trimmedRequestUrl = requestUrl?.trim().orEmpty()
             if (trimmedRequestUrl.isNotEmpty()) {
                 return normalizeSpotifyUrl(trimmedRequestUrl)
             }
-            val preferred = if (useAudioLicense) audioLicenseUrl else videoLicenseUrl
-            val fallback = if (useAudioLicense) videoLicenseUrl else audioLicenseUrl
+            val preferred = if (config.useAudioLicense) {
+                config.audioLicenseUrl
+            } else {
+                config.videoLicenseUrl
+            }
+            val fallback = if (config.useAudioLicense) {
+                config.videoLicenseUrl
+            } else {
+                config.audioLicenseUrl
+            }
             val candidate = preferred?.trim()?.takeIf { it.isNotEmpty() }
                 ?: fallback?.trim()?.takeIf { it.isNotEmpty() }
                 ?: return null
@@ -313,6 +614,7 @@ object BetamaxDrmBridge {
             urlString: String,
             contentType: String,
             bodyBytes: ByteArray,
+            requestHeaders: Map<String, String>,
             includeAuthHeaders: Boolean
         ): ByteArray {
             val uri = Uri.parse(urlString)
@@ -337,16 +639,23 @@ object BetamaxDrmBridge {
                     setRequestProperty("Content-Type", contentType)
 
                     var hasXRid = false
+                    var hasAccept = false
                     if (includeAuthHeaders) {
-                        for ((key, value) in headers) {
+                        for ((key, value) in requestHeaders) {
                             if (key.equals("Content-Type", ignoreCase = true)) {
                                 continue
                             }
                             if (key.equals("X-rid", ignoreCase = true)) {
                                 hasXRid = true
                             }
+                            if (key.equals("Accept", ignoreCase = true)) {
+                                hasAccept = true
+                            }
                             setRequestProperty(key, value)
                         }
+                    }
+                    if (!hasAccept) {
+                        setRequestProperty("Accept", "*/*")
                     }
                     if (!hasXRid) {
                         setRequestProperty("X-rid", UUID.randomUUID().toString().replace("-", ""))
@@ -355,7 +664,9 @@ object BetamaxDrmBridge {
                 }
 
                 connection.outputStream.use { out ->
-                    out.write(bodyBytes)
+                    if (bodyBytes.isNotEmpty()) {
+                        out.write(bodyBytes)
+                    }
                     out.flush()
                 }
 
@@ -383,6 +694,7 @@ object BetamaxDrmBridge {
                     return responseBytes
                 }
 
+                val retryAfter = connection.getHeaderField("Retry-After")
                 val errorBody = try {
                     connection.errorStream?.use { it.readBytes() }?.toString(Charsets.UTF_8)
                 } catch (_: Exception) {
@@ -391,12 +703,22 @@ object BetamaxDrmBridge {
                 Log.e(
                     TAG,
                     "Widevine KeyResponse FAILED status=$statusCode url=$finalUri " +
-                        "challengeBytes=${bodyBytes.size} body='${errorBody?.take(256)}'"
+                        "retryAfter=$retryAfter challengeBytes=${bodyBytes.size} " +
+                        "body='${errorBody?.take(256)}'"
                 )
+                onRequestFailure?.invoke()
+                val retryAfterSuffix = if (!retryAfter.isNullOrBlank()) {
+                    " (Retry-After: $retryAfter)"
+                } else {
+                    ""
+                }
                 val ioError = HttpDataSource.InvalidResponseCodeException(
                     statusCode,
                     connection.responseMessage,
-                    IOException("Widevine HTTP $statusCode: ${errorBody ?: connection.responseMessage}"),
+                    IOException(
+                        "Widevine HTTP $statusCode$retryAfterSuffix: " +
+                            "${errorBody ?: connection.responseMessage}"
+                    ),
                     responseHeaders,
                     dataSpec,
                     Util.EMPTY_BYTE_ARRAY
@@ -409,8 +731,10 @@ object BetamaxDrmBridge {
                     ioError
                 )
             } catch (e: MediaDrmCallbackException) {
+                onRequestFailure?.invoke()
                 throw e
             } catch (e: Exception) {
+                onRequestFailure?.invoke()
                 throw MediaDrmCallbackException(
                     dataSpec,
                     finalUri,
@@ -655,6 +979,30 @@ object BetamaxDrmBridge {
         }
 
         if (causeChain.any { it is MediaDrmCallbackException }) {
+            val invalidHttp = causeChain
+                .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                .firstOrNull()
+            if (invalidHttp != null &&
+                invalidHttp.responseCode in 400..499 &&
+                invalidHttp.responseCode != 408
+            ) {
+                val okyCode = when (invalidHttp.responseCode) {
+                    403 -> OKY_ERROR_UNAVAILABLE
+                    else -> OKY_ERROR_UNKNOWN
+                }
+                val diagCode = when (invalidHttp.responseCode) {
+                    403 -> DIAG_DRM_DENIED_BY_SERVER
+                    else -> DIAG_DRM_LICENSE_ACQUISITION
+                }
+                return ClassifiedBetamaxError(
+                    okyCode = okyCode,
+                    diagnosticCode = diagCode,
+                    message = message,
+                    isNetworkError = false,
+                    isDrmError = true
+                )
+            }
+
             val isTimeout = causeChain.any { it is SocketTimeoutException }
             val isNet = isTimeout || causeChain.any {
                 it is UnknownHostException ||
