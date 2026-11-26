@@ -733,5 +733,96 @@ void main() {
       gateway.dispose();
       await bridge.close();
     });
+
+    test('preserves live video position in posted sp://videoplayer/v1/state across surface swaps and background/disabled toggles', () async {
+      var nowMs = 5_000_000;
+      final bridge = FakeBetamaxPlatformBridge();
+      final surfaceManager = VideoSurfaceManager();
+      surfaceManager.registerSurface(
+        const VideoSurfaceEntry(
+          surfaceId: 'mini-bar',
+          configuration: VideoSurfaceConfiguration.nowPlayingBar,
+          priority: VideoSurfacePriority.low,
+        ),
+      );
+      final disablingController = VideoDisablingController(
+        surfaceManager: surfaceManager,
+      );
+      final gateway = FakeVideoPlayerCosmosGateway();
+      final factory = BetamaxPlayerFactory(
+        bridge: bridge,
+        surfaceManager: surfaceManager,
+        clockMs: () => nowMs,
+      );
+      final coordinator = ContextPlayerVideoCoordinator(
+        gateway: gateway,
+        playerFactory: factory,
+        disablingController: disablingController,
+      );
+
+      await coordinator.start();
+      gateway.emitCommandMap(
+        _makeStartCommand(
+          playbackId: 'pb-mv-live-pos',
+          trackUri: 'spotify:track:mv-pos',
+          isBackgroundable: true,
+        ),
+      );
+      await coordinator.idle;
+
+      bridge.emitEvent(
+        PlaybackStatePlatformEvent(
+          slotId: ContextPlayerVideoCoordinator.mainSlotId,
+          state: ExoPlaybackState.ready,
+          playWhenReady: true,
+          isPlaying: true,
+          positionMs: 0,
+          bufferedPositionMs: 30_000,
+          durationMs: 210_000,
+          playbackSpeed: 1.0,
+          timestampMs: nowMs,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      await coordinator.idle;
+
+      // 18s into playback: open PlayerScreen (surface switches mini-bar -> portrait).
+      nowMs += 18_000;
+      surfaceManager.registerSurface(
+        const VideoSurfaceEntry(
+          surfaceId: 'npv-portrait',
+          configuration: VideoSurfaceConfiguration.nowPlayingViewVerticalPortrait,
+          priority: VideoSurfacePriority.medium,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      await coordinator.idle;
+
+      final afterSurfaceSwap =
+          jsonDecode(gateway.postedStates.last) as Map<String, Object?>;
+      expect(afterSurfaceSwap['position_as_of_timestamp'], 18_000);
+      expect(afterSurfaceSwap['timestamp'], nowMs);
+      expect(
+        afterSurfaceSwap['video_surface'],
+        VideoSurfaceConfiguration.nowPlayingViewVerticalPortrait.identifier,
+      );
+
+      // 7s later: toggle backgrounded (audio-only) -> posted state must report 25_000ms, not 0!
+      nowMs += 7_000;
+      disablingController.setBackgrounded(true);
+      await Future<void>.delayed(Duration.zero);
+      await coordinator.idle;
+
+      final afterBg =
+          jsonDecode(gateway.postedStates.last) as Map<String, Object?>;
+      expect(afterBg['position_as_of_timestamp'], 25_000);
+      expect(afterBg['timestamp'], nowMs);
+
+      await coordinator.dispose();
+      disablingController.dispose();
+      surfaceManager.dispose();
+      gateway.dispose();
+      await bridge.close();
+    });
   });
 }

@@ -653,7 +653,7 @@ final class ContextPlayerVideoCoordinator {
     if (session == null) {
       return;
     }
-    final positionMs = positionOverrideMs ?? session.positionMs;
+    final positionMs = positionOverrideMs ?? session.positionAt(timestampMs);
     final isBuffering = isBufferingOverride ?? session.isBuffering;
     final isPaused = isPausedOverride ?? session.isPaused;
     final playbackId = session.playable.media.contextPlaybackId;

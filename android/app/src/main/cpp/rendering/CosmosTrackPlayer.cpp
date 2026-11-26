@@ -6,6 +6,7 @@
 
 #include "../player/ContextResolveClient.h"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -175,7 +176,13 @@ void CosmosTrackPlayer::setConfig(const VideoPlayerConfig& config) {
     std::string cfg_json;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        config_.playback_speed = config.playback_speed > 0.0 ? config.playback_speed : 1.0;
+        const double next_speed = config.playback_speed > 0.0 ? config.playback_speed : 1.0;
+        if (telemetry_.playback_speed != next_speed) {
+            const int64_t now_ms = nowEpochMs();
+            telemetry_.position_ms = extrapolatedPositionLocked(now_ms);
+            telemetry_.timestamp_ms = now_ms;
+        }
+        config_.playback_speed = next_speed;
         config_.subtitle_language = config.subtitle_language;
         config_.closed_captions = config.closed_captions;
         telemetry_.playback_speed = config_.playback_speed;
@@ -300,6 +307,7 @@ bool CosmosTrackPlayer::start(const context_view::Entry& track,
         automatically_sync_to_live_head_ = ctx.automatically_sync_to_live_head;
 
         telemetry_ = VideoTelemetrySnapshot{};
+        telemetry_.timestamp_ms = nowEpochMs();
         telemetry_.playback_id = active_playback_id_;
         telemetry_.session_id = active_session_id_;
         telemetry_.position_ms = effective_start_ms;
@@ -378,6 +386,9 @@ bool CosmosTrackPlayer::pause() {
         if (!current_track_.has_value()) {
             return false;
         }
+        const int64_t now_ms = nowEpochMs();
+        telemetry_.position_ms = extrapolatedPositionLocked(now_ms);
+        telemetry_.timestamp_ms = now_ms;
         telemetry_.is_paused = true;
         telemetry_.is_buffering = false;
         phase_ = TrackPlayerPhase::Paused;
@@ -405,6 +416,9 @@ bool CosmosTrackPlayer::resume() {
         if (!current_track_.has_value()) {
             return false;
         }
+        const int64_t now_ms = nowEpochMs();
+        telemetry_.position_ms = extrapolatedPositionLocked(now_ms);
+        telemetry_.timestamp_ms = now_ms;
         telemetry_.is_paused = false;
         phase_ = telemetry_.is_buffering ? TrackPlayerPhase::Buffering : TrackPlayerPhase::Playing;
         sink = command_sink_;
@@ -428,8 +442,10 @@ bool CosmosTrackPlayer::seek(int64_t position_ms, SeekOrigin origin) {
         if (!current_track_.has_value()) {
             return false;
         }
-        telemetry_.former_position_ms = telemetry_.position_ms;
+        const int64_t now_ms = nowEpochMs();
+        telemetry_.former_position_ms = extrapolatedPositionLocked(now_ms);
         telemetry_.position_ms = clamped_pos;
+        telemetry_.timestamp_ms = now_ms;
         sink = command_sink_;
         seek_json = buildSeekToJsonLocked(clamped_pos, origin == SeekOrigin::Internal);
         state_snap = buildStateLocked();
@@ -448,6 +464,9 @@ void CosmosTrackPlayer::setPlaybackSpeed(double speed) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (config_.playback_speed != normalized) {
+            const int64_t now_ms = nowEpochMs();
+            telemetry_.position_ms = extrapolatedPositionLocked(now_ms);
+            telemetry_.timestamp_ms = now_ms;
             config_.playback_speed = normalized;
             telemetry_.playback_speed = normalized;
             should_emit = true;
@@ -462,7 +481,7 @@ void CosmosTrackPlayer::setPlaybackSpeed(double speed) {
 
 int64_t CosmosTrackPlayer::getPosition() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return telemetry_.position_ms;
+    return extrapolatedPositionLocked(nowEpochMs());
 }
 
 int64_t CosmosTrackPlayer::getDuration() const {
@@ -531,12 +550,16 @@ int32_t CosmosTrackPlayer::postState(std::string_view json_utf8) {
             return -2;
         }
 
-        if (const auto ts = parsed->get_int64("timestamp"); ts.has_value()) {
-            telemetry_.timestamp_ms = *ts;
-        }
-        if (const auto pos = parsed->get_int64("position_as_of_timestamp");
-            pos.has_value() && *pos >= 0) {
+        const int64_t now_ms = nowEpochMs();
+        const auto ts = parsed->get_int64("timestamp");
+        const auto pos = parsed->get_int64("position_as_of_timestamp");
+        const int64_t effective_ts = (ts.has_value() && *ts > 0) ? *ts : now_ms;
+        if (pos.has_value() && *pos >= 0) {
             telemetry_.position_ms = *pos;
+            telemetry_.timestamp_ms = effective_ts;
+        } else {
+            telemetry_.position_ms = extrapolatedPositionLocked(effective_ts);
+            telemetry_.timestamp_ms = effective_ts;
         }
         if (const auto dur = parsed->get_int64("duration");
             dur.has_value() && *dur > 0) {
@@ -793,10 +816,40 @@ void CosmosTrackPlayer::emitStateChanged(
     }
 }
 
+int64_t CosmosTrackPlayer::nowEpochMs() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+int64_t CosmosTrackPlayer::extrapolatedPositionLocked(int64_t now_ms) const noexcept {
+    const int64_t base = std::max<int64_t>(0, telemetry_.position_ms);
+    int64_t dur = telemetry_.duration_ms;
+    if (dur <= 0 && current_track_.has_value()) {
+        dur = extractDurationHintMs(*current_track_);
+    }
+    const bool actively_playing =
+        phase_ == TrackPlayerPhase::Playing &&
+        !telemetry_.is_paused &&
+        !telemetry_.is_buffering;
+    if (!actively_playing || telemetry_.timestamp_ms <= 0 || now_ms <= telemetry_.timestamp_ms) {
+        return (dur > 0 && base > dur) ? dur : base;
+    }
+    const double speed =
+        (std::isfinite(telemetry_.playback_speed) && telemetry_.playback_speed > 0.0)
+            ? telemetry_.playback_speed
+            : 1.0;
+    const int64_t elapsed_ms = now_ms - telemetry_.timestamp_ms;
+    const int64_t extrapolated =
+        base + static_cast<int64_t>(std::llround(static_cast<double>(elapsed_ms) * speed));
+    const int64_t non_negative = std::max<int64_t>(0, extrapolated);
+    return (dur > 0 && non_negative > dur) ? dur : non_negative;
+}
+
 TrackPlayerState CosmosTrackPlayer::buildStateLocked() const noexcept {
     TrackPlayerState st;
     st.phase = phase_;
-    st.position_ms = telemetry_.position_ms;
+    st.position_ms = extrapolatedPositionLocked(nowEpochMs());
     st.duration_ms = telemetry_.duration_ms;
     if (st.duration_ms <= 0 && current_track_.has_value()) {
         st.duration_ms = extractDurationHintMs(*current_track_);

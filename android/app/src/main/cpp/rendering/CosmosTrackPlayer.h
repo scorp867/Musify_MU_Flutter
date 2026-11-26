@@ -221,6 +221,8 @@ private:
         const std::vector<context_view::Entry>& tracks) const;
 
     [[nodiscard]] TrackPlayerState buildStateLocked() const noexcept;
+    [[nodiscard]] int64_t extrapolatedPositionLocked(int64_t now_ms) const noexcept;
+    [[nodiscard]] static int64_t nowEpochMs() noexcept;
 
     static int64_t extractDurationHintMs(const context_view::Entry& track) noexcept;
     static std::optional<int64_t> extractInt64Metadata(const context_view::Entry& track,

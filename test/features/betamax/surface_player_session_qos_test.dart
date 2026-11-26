@@ -846,5 +846,144 @@ void main() {
         null,
       );
     });
+
+    test('extrapolates live position across surface swaps, format changes, speed changes, and pause without resetting to zero', () async {
+      var nowMs = 1_000_000;
+      final bridge = FakeBetamaxPlatformBridge();
+      final surfaceManager = VideoSurfaceManager();
+      final surfacePositions = <int>[];
+      final audioPositions = <int>[];
+      final speedPositions = <int>[];
+
+      final observer = _PositionCapturingListener(
+        onSurfacePos: surfacePositions.add,
+        onAudioPos: audioPositions.add,
+        onSpeedPos: speedPositions.add,
+      );
+
+      final miniBar = const VideoSurfaceEntry(
+        surfaceId: 'mini-bar',
+        configuration: VideoSurfaceConfiguration.nowPlayingBar,
+        priority: VideoSurfacePriority.low,
+      );
+      final portrait = const VideoSurfaceEntry(
+        surfaceId: 'npv-portrait',
+        configuration: VideoSurfaceConfiguration.nowPlayingViewVerticalPortrait,
+        priority: VideoSurfacePriority.medium,
+      );
+      surfaceManager.registerSurface(miniBar);
+
+      final player = BetamaxPlayer(
+        slotId: 'slot-pos',
+        bridge: bridge,
+        surfaceManager: surfaceManager,
+        clockMs: () => nowMs,
+        initialListeners: <PlaybackListener>[observer],
+      );
+
+      final playable = Playable.create(
+        media: PlayableMedia(uri: 'https://cdn.example/mv.mp4'),
+        featureOrigin: 'context-player',
+      );
+      final session = await player.play(playable, PlayOptions());
+
+      // ExoPlayer enters READY + isPlaying at position 0ms, t = 1_000_000ms.
+      bridge.emitEvent(
+        PlaybackStatePlatformEvent(
+          slotId: 'slot-pos',
+          state: ExoPlaybackState.ready,
+          playWhenReady: true,
+          isPlaying: true,
+          positionMs: 0,
+          bufferedPositionMs: 20_000,
+          durationMs: 180_000,
+          playbackSpeed: 1.0,
+          timestampMs: nowMs,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      // 15 seconds pass; user opens PlayerScreen -> surface hot-swaps mini-bar -> portrait.
+      nowMs += 15_000;
+      surfaceManager.registerSurface(portrait);
+      await Future<void>.delayed(Duration.zero);
+      expect(surfacePositions.last, 15_000);
+      expect(session.positionMs, 15_000);
+
+      // 5 more seconds pass; ABR switches audio format with authoritative ExoPlayer position 20_120ms.
+      nowMs += 5_000;
+      bridge.emitEvent(
+        AudioFormatPlatformEvent(
+          slotId: 'slot-pos',
+          bitrate: 128000,
+          mimeType: 'audio/mp4',
+          codec: 'mp4a.40.2',
+          availableBitrates: const <int>[96000, 128000],
+          positionMs: 20_120,
+          timestampMs: nowMs,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(audioPositions.last, 20_120);
+
+      // 4 more seconds pass; user changes speed to 2.0x -> anchor snapshots at 24_120ms.
+      nowMs += 4_000;
+      await player.setPlaybackSpeed(2.0);
+      expect(speedPositions.last, 24_120);
+
+      // 3 more seconds pass at 2.0x (+6_000ms); user closes PlayerScreen back to mini-bar.
+      nowMs += 3_000;
+      surfaceManager.unregisterSurface('npv-portrait');
+      await Future<void>.delayed(Duration.zero);
+      expect(surfacePositions.last, 30_120);
+
+      // Pause freezes anchor at 30_120ms; advancing clock by 10s must not drift while paused.
+      await player.pause();
+      nowMs += 10_000;
+      expect(session.positionMs, 30_120);
+
+      await player.dispose();
+      surfaceManager.dispose();
+      await bridge.close();
+    });
   });
+}
+
+final class _PositionCapturingListener extends PlaybackListener {
+  _PositionCapturingListener({
+    required this.onSurfacePos,
+    required this.onAudioPos,
+    required this.onSpeedPos,
+  });
+
+  final void Function(int positionMs) onSurfacePos;
+  final void Function(int positionMs) onAudioPos;
+  final void Function(int positionMs) onSpeedPos;
+
+  @override
+  void onSurfaceChanged({
+    required VideoSurfaceEntry? surface,
+    required int positionMs,
+    required int timestampMs,
+  }) {
+    onSurfacePos(positionMs);
+  }
+
+  @override
+  void onAudioFormatChanged({
+    required AudioFormat format,
+    required int positionMs,
+    required int timestampMs,
+  }) {
+    onAudioPos(positionMs);
+  }
+
+  @override
+  void onPlaybackSpeedChanged({
+    required double speed,
+    required int positionMs,
+    required int timestampMs,
+  }) {
+    onSpeedPos(positionMs);
+  }
 }

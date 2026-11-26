@@ -65,7 +65,7 @@ final class PlaybackSession {
        _selectedSubtitle = initialSubtitle,
        _attachedSurface = initialSurface,
        _maxVideoBitrate = initialMaxVideoBitrate,
-       _positionMs = playOptions.startPositionMs;
+       _positionAnchorMs = playOptions.startPositionMs;
 
   static int _defaultClockMs() => DateTime.now().millisecondsSinceEpoch;
 
@@ -108,7 +108,8 @@ final class PlaybackSession {
   bool _hasAttemptedBackgroundRecovery = false;
   int _liveRetryCount = 0;
 
-  int _positionMs;
+  int _positionAnchorMs;
+  int _positionAnchorTimestampMs = 0;
   int _bufferedPositionMs = 0;
   int? _durationMs;
   double _playbackSpeed;
@@ -131,8 +132,42 @@ final class PlaybackSession {
   bool get isVideoDisabled => _isVideoRendererDisabled;
   bool get isBackgrounded => _isBackgrounded;
   bool get isFinished => _hasFinished;
-  int get positionMs => _positionMs;
+  int get positionMs => positionAt(_clockMs());
   int get bufferedPositionMs => _bufferedPositionMs;
+
+  /// Computes the live playback position at [nowMs] (epoch ms) by extrapolating
+  /// from the latest authoritative ExoPlayer anchor (`_positionAnchorMs`,
+  /// `_positionAnchorTimestampMs`, `_playbackSpeed`).
+  int positionAt(int nowMs) {
+    final base = _positionAnchorMs < 0 ? 0 : _positionAnchorMs;
+    final activelyPlaying =
+        _isPlaying && !_isBuffering && _playWhenReady && !_hasFinished;
+    if (!activelyPlaying ||
+        _positionAnchorTimestampMs <= 0 ||
+        nowMs <= _positionAnchorTimestampMs) {
+      return _boundToDuration(base);
+    }
+    final speed = _playbackSpeed > 0.0 ? _playbackSpeed : 1.0;
+    final elapsedMs = nowMs - _positionAnchorTimestampMs;
+    final extrapolated = base + (elapsedMs * speed).round();
+    return _boundToDuration(extrapolated < 0 ? 0 : extrapolated);
+  }
+
+  void _updatePositionAnchor({
+    required int positionMs,
+    required int timestampMs,
+  }) {
+    _positionAnchorMs = positionMs < 0 ? 0 : positionMs;
+    _positionAnchorTimestampMs = timestampMs;
+  }
+
+  int _boundToDuration(int rawMs) {
+    final dur = _durationMs;
+    if (dur != null && dur > 0 && rawMs > dur) {
+      return dur;
+    }
+    return rawMs;
+  }
   int? get durationMs => _durationMs;
   double get playbackSpeed => _playbackSpeed;
   double get volume => _volume;
@@ -256,7 +291,10 @@ final class PlaybackSession {
     if (_isDisposed || _hasFinished) {
       return;
     }
+    final nowMs = _clockMs();
+    _updatePositionAnchor(positionMs: positionAt(nowMs), timestampMs: nowMs);
     _playWhenReady = false;
+    _isPlaying = false;
     await _bridge.pause(slotId: slotId);
   }
 
@@ -271,8 +309,8 @@ final class PlaybackSession {
         'positionMs must be non-negative',
       );
     }
-    final fromPosition = _positionMs;
     final nowMs = _clockMs();
+    final fromPosition = positionAt(nowMs);
     _dispatchListeners(
       (listener) => listener.onSeekStarted(
         fromPositionMs: fromPosition,
@@ -280,13 +318,15 @@ final class PlaybackSession {
         timestampMs: nowMs,
       ),
     );
-    _positionMs = positionMs;
+    _updatePositionAnchor(positionMs: positionMs, timestampMs: nowMs);
     await _bridge.seekTo(slotId: slotId, positionMs: positionMs);
+    final completedMs = _clockMs();
+    _updatePositionAnchor(positionMs: positionMs, timestampMs: completedMs);
     _dispatchListeners(
       (listener) => listener.onSeekCompleted(
         fromPositionMs: fromPosition,
         toPositionMs: positionMs,
-        timestampMs: _clockMs(),
+        timestampMs: completedMs,
       ),
     );
   }
@@ -298,13 +338,18 @@ final class PlaybackSession {
     if (speed <= 0) {
       throw ArgumentError.value(speed, 'speed', 'speed must be positive');
     }
+    final beforeMs = _clockMs();
+    _updatePositionAnchor(positionMs: positionAt(beforeMs), timestampMs: beforeMs);
     _playbackSpeed = speed;
     await _bridge.setPlaybackSpeed(slotId: slotId, speed: speed);
+    final afterMs = _clockMs();
+    final currentPos = positionAt(afterMs);
+    _updatePositionAnchor(positionMs: currentPos, timestampMs: afterMs);
     _dispatchListeners(
       (listener) => listener.onPlaybackSpeedChanged(
         speed: speed,
-        positionMs: _positionMs,
-        timestampMs: _clockMs(),
+        positionMs: currentPos,
+        timestampMs: afterMs,
       ),
     );
   }
@@ -318,10 +363,11 @@ final class PlaybackSession {
     }
     _volume = volume;
     await _bridge.setVolume(slotId: slotId, volume: volume);
+    final currentPos = positionAt(_clockMs());
     _dispatchListeners(
       (listener) => listener.onVolumeChanged(
         volume: volume,
-        positionMs: _positionMs,
+        positionMs: currentPos,
       ),
     );
   }
@@ -378,11 +424,13 @@ final class PlaybackSession {
     await _applySurfaceAndSubtitleState();
 
     if (changed) {
+      final nowMs = _clockMs();
+      final currentPos = positionAt(nowMs);
       _dispatchListeners(
         (listener) => listener.onSurfaceChanged(
           surface: surface,
-          positionMs: _positionMs,
-          timestampMs: _clockMs(),
+          positionMs: currentPos,
+          timestampMs: nowMs,
         ),
       );
     }
@@ -399,11 +447,13 @@ final class PlaybackSession {
       languageCode: subtitle?.languageCode,
       closedCaption: subtitle?.isClosedCaption ?? false,
     );
+    final nowMs = _clockMs();
+    final currentPos = positionAt(nowMs);
     _dispatchListeners(
       (listener) => listener.onSubtitleChanged(
         subtitle: subtitle,
-        positionMs: _positionMs,
-        timestampMs: _clockMs(),
+        positionMs: currentPos,
+        timestampMs: nowMs,
       ),
     );
   }
@@ -610,11 +660,24 @@ final class PlaybackSession {
           codec: event.codec,
         );
         _videoFormat = format;
+        final int eventTs;
+        final int eventPos;
+        if (event.positionMs case final pos?) {
+          eventTs = switch (event.timestampMs) {
+            final ts? when ts > 0 => ts,
+            _ => _clockMs(),
+          };
+          _updatePositionAnchor(positionMs: pos, timestampMs: eventTs);
+          eventPos = pos;
+        } else {
+          eventTs = _clockMs();
+          eventPos = positionAt(eventTs);
+        }
         _dispatchListeners(
           (listener) => listener.onVideoFormatChanged(
             format: format,
-            positionMs: _positionMs,
-            timestampMs: _clockMs(),
+            positionMs: eventPos,
+            timestampMs: eventTs,
           ),
         );
       case AudioFormatPlatformEvent():
@@ -625,18 +688,34 @@ final class PlaybackSession {
           availableBitrates: event.availableBitrates,
         );
         _audioFormat = format;
+        final int eventTs;
+        final int eventPos;
+        if (event.positionMs case final pos?) {
+          eventTs = switch (event.timestampMs) {
+            final ts? when ts > 0 => ts,
+            _ => _clockMs(),
+          };
+          _updatePositionAnchor(positionMs: pos, timestampMs: eventTs);
+          eventPos = pos;
+        } else {
+          eventTs = _clockMs();
+          eventPos = positionAt(eventTs);
+        }
         _dispatchListeners(
           (listener) => listener.onAudioFormatChanged(
             format: format,
-            positionMs: _positionMs,
-            timestampMs: _clockMs(),
+            positionMs: eventPos,
+            timestampMs: eventTs,
           ),
         );
       case SubtitleCuesPlatformEvent():
         _subtitleCues = event.cues;
         onSubtitleCuesChanged?.call(event.cues);
       case PositionDiscontinuityPlatformEvent():
-        _positionMs = event.newPositionMs;
+        _updatePositionAnchor(
+          positionMs: event.newPositionMs,
+          timestampMs: event.timestampMs,
+        );
         _dispatchListeners(
           (listener) => listener.onPositionDiscontinuity(
             formerPositionMs: event.formerPositionMs,
@@ -665,9 +744,14 @@ final class PlaybackSession {
     _exoState = event.state;
     _playWhenReady = event.playWhenReady;
     _isPlaying = event.isPlaying;
-    _positionMs = event.positionMs;
+    _updatePositionAnchor(
+      positionMs: event.positionMs,
+      timestampMs: event.timestampMs,
+    );
     _bufferedPositionMs = event.bufferedPositionMs;
-    _durationMs = event.durationMs >= 0 ? event.durationMs : null;
+    if (event.durationMs > 0) {
+      _durationMs = event.durationMs;
+    }
     _playbackSpeed = event.playbackSpeed;
 
     switch (event.state) {
@@ -739,10 +823,11 @@ final class PlaybackSession {
         _liveRetryCount < _config.maxLiveRetries &&
         event.errorCode != BetamaxErrorCode.errorPlaybackKilled) {
       _liveRetryCount += 1;
+      final currentPos = positionAt(nowMs);
       _dispatchListeners(
         (listener) => listener.onRecoverableError(
           error: exception,
-          positionMs: _positionMs,
+          positionMs: currentPos,
           timestampMs: nowMs,
         ),
       );
@@ -763,10 +848,11 @@ final class PlaybackSession {
     if (eligibleForBackgroundRecovery) {
       _hasAttemptedBackgroundRecovery = true;
       _isVideoRendererDisabled = true;
+      final currentPos = positionAt(nowMs);
       _dispatchListeners(
         (listener) => listener.onRecoverableError(
           error: exception,
-          positionMs: _positionMs,
+          positionMs: currentPos,
           timestampMs: nowMs,
         ),
       );
@@ -797,10 +883,12 @@ final class PlaybackSession {
     if (_hasFinished) {
       return;
     }
+    final finalPos = positionAt(timestampMs);
+    _updatePositionAnchor(positionMs: finalPos, timestampMs: timestampMs);
     _dispatchListeners(
       (listener) => listener.onFatalError(
         error: exception,
-        positionMs: _positionMs,
+        positionMs: finalPos,
         timestampMs: timestampMs,
       ),
     );
@@ -814,13 +902,15 @@ final class PlaybackSession {
     if (_hasFinished) {
       return;
     }
+    final finalPos = positionAt(timestampMs);
+    _updatePositionAnchor(positionMs: finalPos, timestampMs: timestampMs);
     _hasFinished = true;
     _isPlaying = false;
     _setBuffering(false);
     _dispatchListeners(
       (listener) => listener.onSessionFinished(
         reason: reason,
-        positionMs: _positionMs,
+        positionMs: finalPos,
         timestampMs: timestampMs,
       ),
     );

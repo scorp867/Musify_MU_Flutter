@@ -62,6 +62,8 @@ sealed class BetamaxPlatformEvent extends Equatable {
           height: JsonParsingUtils.requireInt(map, 'height'),
           frameRate: JsonParsingUtils.requireDouble(map, 'frameRate'),
           codec: JsonParsingUtils.optionalString(map, 'codec'),
+          positionMs: JsonParsingUtils.optionalInt(map, 'positionMs'),
+          timestampMs: JsonParsingUtils.optionalInt(map, 'timestampMs'),
         );
       case 'audioFormat':
         return AudioFormatPlatformEvent(
@@ -73,6 +75,8 @@ sealed class BetamaxPlatformEvent extends Equatable {
             map,
             'availableBitrates',
           ),
+          positionMs: JsonParsingUtils.optionalInt(map, 'positionMs'),
+          timestampMs: JsonParsingUtils.optionalInt(map, 'timestampMs'),
         );
       case 'subtitleCues':
         final rawCues = JsonParsingUtils.requireList(map, 'cues');
@@ -209,6 +213,8 @@ final class VideoFormatPlatformEvent extends BetamaxPlatformEvent {
     required this.height,
     required this.frameRate,
     this.codec,
+    this.positionMs,
+    this.timestampMs,
   });
 
   final int bitrate;
@@ -216,6 +222,8 @@ final class VideoFormatPlatformEvent extends BetamaxPlatformEvent {
   final int height;
   final double frameRate;
   final String? codec;
+  final int? positionMs;
+  final int? timestampMs;
 
   @override
   List<Object?> get props => <Object?>[
@@ -225,6 +233,8 @@ final class VideoFormatPlatformEvent extends BetamaxPlatformEvent {
     height,
     frameRate,
     codec,
+    positionMs,
+    timestampMs,
   ];
 }
 
@@ -236,6 +246,8 @@ final class AudioFormatPlatformEvent extends BetamaxPlatformEvent {
     this.mimeType,
     this.codec,
     List<int> availableBitrates = const <int>[],
+    this.positionMs,
+    this.timestampMs,
   }) : availableBitrates = UnmodifiableListView<int>(
          List<int>.from(availableBitrates),
        );
@@ -244,6 +256,8 @@ final class AudioFormatPlatformEvent extends BetamaxPlatformEvent {
   final String? mimeType;
   final String? codec;
   final List<int> availableBitrates;
+  final int? positionMs;
+  final int? timestampMs;
 
   @override
   List<Object?> get props => <Object?>[
@@ -252,6 +266,8 @@ final class AudioFormatPlatformEvent extends BetamaxPlatformEvent {
     mimeType,
     codec,
     availableBitrates,
+    positionMs,
+    timestampMs,
   ];
 }
 

@@ -229,7 +229,9 @@ class BetamaxExoSlot(
                     } else {
                         0.0
                     },
-                    "codec" to format.codecs
+                    "codec" to format.codecs,
+                    "positionMs" to normalizeMs(exoPlayer.currentPosition),
+                    "timestampMs" to System.currentTimeMillis()
                 )
             )
         }
@@ -246,7 +248,9 @@ class BetamaxExoSlot(
                     "bitrate" to if (format.bitrate != Format.NO_VALUE) format.bitrate else 0,
                     "mimeType" to format.sampleMimeType,
                     "codec" to format.codecs,
-                    "availableBitrates" to collectAvailableAudioBitrates()
+                    "availableBitrates" to collectAvailableAudioBitrates(),
+                    "positionMs" to normalizeMs(exoPlayer.currentPosition),
+                    "timestampMs" to System.currentTimeMillis()
                 )
             )
         }
