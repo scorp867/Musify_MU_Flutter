@@ -123,6 +123,9 @@ final class SpotifyManifestParser {
           encryptionInfo: selectedEnc,
           keyIdBase64: profile.keyId,
         );
+        final resolvedLicenseUrl = selectedEnc == null
+            ? null
+            : _resolveLicenseServerUrl(selectedEnc.licenseServerEndpoint);
         resolvedVideoProfiles.add(
           ResolvedVideoProfile(
             id: profile.id,
@@ -145,6 +148,7 @@ final class SpotifyManifestParser {
             keyIdBase64: profile.keyId,
             psshBase64: resolvedPssh,
             encryptionScheme: selectedEnc?.encryptionScheme,
+            licenseServerUrl: resolvedLicenseUrl,
           ),
         );
       }
@@ -167,6 +171,9 @@ final class SpotifyManifestParser {
           encryptionInfo: selectedEnc,
           keyIdBase64: profile.keyId,
         );
+        final resolvedLicenseUrl = selectedEnc == null
+            ? null
+            : _resolveLicenseServerUrl(selectedEnc.licenseServerEndpoint);
         resolvedAudioProfiles.add(
           ResolvedAudioProfile(
             id: profile.id,
@@ -189,6 +196,7 @@ final class SpotifyManifestParser {
             keyIdBase64: profile.keyId,
             psshBase64: resolvedPssh,
             encryptionScheme: selectedEnc?.encryptionScheme,
+            licenseServerUrl: resolvedLicenseUrl,
           ),
         );
       }
@@ -209,6 +217,9 @@ final class SpotifyManifestParser {
           encryptionInfo: selectedEnc,
           keyIdBase64: null,
         );
+        final resolvedLicenseUrl = selectedEnc == null
+            ? null
+            : _resolveLicenseServerUrl(selectedEnc.licenseServerEndpoint);
         final initUrl = substituteMediaTemplate(
           manifest.initializationTemplate,
           fileType: legacy.fileType,
@@ -241,6 +252,7 @@ final class SpotifyManifestParser {
               segmentTemplateUrl: segmentUrl,
               psshBase64: resolvedPssh,
               encryptionScheme: selectedEnc?.encryptionScheme,
+              licenseServerUrl: resolvedLicenseUrl,
             ),
           );
         }
@@ -260,6 +272,7 @@ final class SpotifyManifestParser {
               segmentTemplateUrl: segmentUrl,
               psshBase64: resolvedPssh,
               encryptionScheme: selectedEnc?.encryptionScheme,
+              licenseServerUrl: resolvedLicenseUrl,
             ),
           );
         }
@@ -531,12 +544,19 @@ final class SpotifyManifestParser {
     );
   }
 
-  /// Synthesizes a Widevine v1 PSSH box (`gbu.f81757a`) from a base64 16-byte `key_id`.
+  /// Synthesizes a Widevine v1 PSSH box (`gbu.f81757a`) from a base64 16-byte `key_id`,
+  /// embedding the `WidevinePsshData` protobuf (`0x12 0x10 <keyId>`) so Android
+  /// `FrameworkMediaDrm` / `PsshAtomUtil.parseSchemeSpecificData` extracts a valid key_id.
   static Uint8List buildWidevinePsshFromKeyIdBase64(String keyIdBase64) {
     final decoded = _decodeKeyId16(keyIdBase64);
+    final widevinePsshData = Uint8List(18);
+    widevinePsshData[0] = 0x12; // field 2 (key_id), wire type 2 (length-delimited)
+    widevinePsshData[1] = 0x10; // length = 16 bytes
+    widevinePsshData.setRange(2, 18, decoded);
     return buildPsshBox(
       systemUuid: widevineUuid,
       keyIds: <Uint8List>[decoded],
+      initData: widevinePsshData,
     );
   }
 
@@ -675,14 +695,21 @@ final class SpotifyManifestParser {
     if (keyIdBase64 != null && keyIdBase64.isNotEmpty) {
       final decoded = base64Decode(keyIdBase64);
       if (decoded.length == 16) {
-        final box = buildPsshBox(
-          systemUuid: widevineUuid,
-          keyIds: <Uint8List>[Uint8List.fromList(decoded)],
-        );
-        return base64Encode(box);
+        return base64Encode(buildWidevinePsshFromKeyIdBase64(keyIdBase64));
       }
     }
     return null;
+  }
+
+  String _resolveLicenseServerUrl(String endpoint) {
+    final trimmed = endpoint.trim();
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return trimmed;
+    }
+    if (trimmed.startsWith('/')) {
+      return '${config.spClientBaseUrl}$trimmed';
+    }
+    return '${config.spClientBaseUrl}/$trimmed';
   }
 
   ResolvedDrmConfig? _buildDrmConfig({
@@ -693,11 +720,9 @@ final class SpotifyManifestParser {
       return null;
     }
     final primary = filteredEncryption.values.first;
-    final endpoint = primary.licenseServerEndpoint;
-    final resolvedVideoLicenseUrl =
-        endpoint.startsWith('http://') || endpoint.startsWith('https://')
-        ? endpoint
-        : '${config.spClientBaseUrl}$endpoint';
+    final resolvedVideoLicenseUrl = _resolveLicenseServerUrl(
+      primary.licenseServerEndpoint,
+    );
 
     return ResolvedDrmConfig(
       videoLicenseUrl: resolvedVideoLicenseUrl,

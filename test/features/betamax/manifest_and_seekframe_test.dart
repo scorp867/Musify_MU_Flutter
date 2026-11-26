@@ -197,12 +197,19 @@ void main() {
 
       final widevinePssh =
           SpotifyManifestParser.buildWidevinePsshFromKeyIdBase64(keyIdB64);
+      expect(widevinePssh.length, 70);
+      final wvView = ByteData.sublistView(widevinePssh);
+      expect(wvView.getUint32(0, Endian.big), 70);
       expect(
         widevinePssh.sublist(12, 28),
         SpotifyManifestParser.parseUuidBytes(
           SpotifyManifestParser.widevineUuid,
         ),
       );
+      expect(wvView.getUint32(48, Endian.big), 18); // WidevinePsshData proto length
+      expect(widevinePssh[52], 0x12); // field 2 (key_id), length-delimited
+      expect(widevinePssh[53], 0x10); // 16 bytes
+      expect(widevinePssh.sublist(54, 70), rawKeyId);
     });
 
     test('substitutes templates and serializes exact MethodChannel mediaPlan contract', () {

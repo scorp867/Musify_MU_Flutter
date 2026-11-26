@@ -246,6 +246,12 @@ object BetamaxDrmBridge {
                 )
             }
 
+            Log.i(
+                TAG,
+                "Executing Widevine KeyRequest url=$resolvedUrl " +
+                    "requestDefaultUrl='${request.licenseServerUrl}' " +
+                    "challengeBytes=${request.data.size}"
+            )
             return executeHttpPost(
                 urlString = resolvedUrl,
                 contentType = "application/octet-stream",
@@ -369,7 +375,12 @@ object BetamaxDrmBridge {
                 }
 
                 if (statusCode in 200..299) {
-                    return connection.inputStream.use { it.readBytes() }
+                    val responseBytes = connection.inputStream.use { it.readBytes() }
+                    Log.i(
+                        TAG,
+                        "Widevine KeyResponse status=$statusCode url=$finalUri licenseBytes=${responseBytes.size}"
+                    )
+                    return responseBytes
                 }
 
                 val errorBody = try {
@@ -377,6 +388,11 @@ object BetamaxDrmBridge {
                 } catch (_: Exception) {
                     null
                 }
+                Log.e(
+                    TAG,
+                    "Widevine KeyResponse FAILED status=$statusCode url=$finalUri " +
+                        "challengeBytes=${bodyBytes.size} body='${errorBody?.take(256)}'"
+                )
                 val ioError = HttpDataSource.InvalidResponseCodeException(
                     statusCode,
                     connection.responseMessage,

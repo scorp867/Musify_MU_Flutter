@@ -52,6 +52,7 @@ final class ResolvedVideoProfile extends Equatable {
     this.keyIdBase64,
     this.psshBase64,
     this.encryptionScheme,
+    this.licenseServerUrl,
   });
 
   final int id;
@@ -66,6 +67,7 @@ final class ResolvedVideoProfile extends Equatable {
   final String? keyIdBase64;
   final String? psshBase64;
   final String? encryptionScheme;
+  final String? licenseServerUrl;
 
   Map<String, Object?> toMethodChannelMap() => <String, Object?>{
     'id': id,
@@ -80,6 +82,7 @@ final class ResolvedVideoProfile extends Equatable {
     'keyIdBase64': keyIdBase64,
     'psshBase64': psshBase64,
     'encryptionScheme': encryptionScheme,
+    'licenseServerUrl': licenseServerUrl,
   };
 
   @override
@@ -96,6 +99,7 @@ final class ResolvedVideoProfile extends Equatable {
     keyIdBase64,
     psshBase64,
     encryptionScheme,
+    licenseServerUrl,
   ];
 }
 
@@ -115,6 +119,7 @@ final class ResolvedAudioProfile extends Equatable {
     this.keyIdBase64,
     this.psshBase64,
     this.encryptionScheme,
+    this.licenseServerUrl,
   });
 
   final int id;
@@ -129,6 +134,7 @@ final class ResolvedAudioProfile extends Equatable {
   final String? keyIdBase64;
   final String? psshBase64;
   final String? encryptionScheme;
+  final String? licenseServerUrl;
 
   Map<String, Object?> toMethodChannelMap() => <String, Object?>{
     'id': id,
@@ -143,6 +149,7 @@ final class ResolvedAudioProfile extends Equatable {
     'keyIdBase64': keyIdBase64,
     'psshBase64': psshBase64,
     'encryptionScheme': encryptionScheme,
+    'licenseServerUrl': licenseServerUrl,
   };
 
   @override
@@ -159,6 +166,7 @@ final class ResolvedAudioProfile extends Equatable {
     keyIdBase64,
     psshBase64,
     encryptionScheme,
+    licenseServerUrl,
   ];
 }
 

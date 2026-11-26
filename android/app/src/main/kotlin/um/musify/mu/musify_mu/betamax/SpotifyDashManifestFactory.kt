@@ -245,13 +245,21 @@ object SpotifyDashManifestFactory {
             )
         }
 
+        val sampleVideo = filteredVideoProfiles.firstOrNull()
+        val sampleAudio = filteredAudioProfiles.firstOrNull()
         Log.i(
             TAG,
             "Built DashManifest durationMs=$durationMs segLenSec=$segmentLengthSec " +
                 "baseUrls=${baseUrls.size} videoSets=${adaptationSets.count { it.type == C.TRACK_TYPE_VIDEO }} " +
                 "videoProfiles=${filteredVideoProfiles.size}/${videoProfiles.size} " +
                 "audioSets=${adaptationSets.count { it.type == C.TRACK_TYPE_AUDIO }} " +
-                "audioProfiles=${filteredAudioProfiles.size}/${audioProfiles.size}"
+                "audioProfiles=${filteredAudioProfiles.size}/${audioProfiles.size} " +
+                "sampleVideo=(mime=${sampleVideo?.get("mimeType")} codec=${sampleVideo?.get("codec")} " +
+                "enc=${sampleVideo?.get("encryptionScheme")} lic=${sampleVideo?.get("licenseServerUrl")} " +
+                "psshB64Len=${(sampleVideo?.get("psshBase64") as? String)?.length ?: 0}) " +
+                "sampleAudio=(mime=${sampleAudio?.get("mimeType")} codec=${sampleAudio?.get("codec")} " +
+                "enc=${sampleAudio?.get("encryptionScheme")} lic=${sampleAudio?.get("licenseServerUrl")} " +
+                "psshB64Len=${(sampleAudio?.get("psshBase64") as? String)?.length ?: 0})"
         )
 
         val period = Period("0", 0L, adaptationSets)
@@ -313,7 +321,7 @@ object SpotifyDashManifestFactory {
             psshBase64 = profile["psshBase64"] as? String,
             keyIdBase64 = profile["keyIdBase64"] as? String,
             encryptionScheme = profile["encryptionScheme"] as? String,
-            mimeType = containerMime
+            licenseServerUrl = profile["licenseServerUrl"] as? String
         )
 
         val formatBuilder = Format.Builder()
@@ -370,7 +378,7 @@ object SpotifyDashManifestFactory {
             psshBase64 = profile["psshBase64"] as? String,
             keyIdBase64 = profile["keyIdBase64"] as? String,
             encryptionScheme = profile["encryptionScheme"] as? String,
-            mimeType = containerMime
+            licenseServerUrl = profile["licenseServerUrl"] as? String
         )
 
         val formatBuilder = Format.Builder()
@@ -443,10 +451,17 @@ object SpotifyDashManifestFactory {
         psshBase64: String?,
         keyIdBase64: String?,
         encryptionScheme: String?,
-        mimeType: String
+        licenseServerUrl: String?
     ): DrmInitData? {
         val psshBytes: ByteArray = when {
-            !psshBase64.isNullOrBlank() -> Base64.decode(psshBase64.trim(), Base64.DEFAULT)
+            !psshBase64.isNullOrBlank() -> {
+                val decoded = Base64.decode(psshBase64.trim(), Base64.DEFAULT)
+                if (PsshAtomUtil.parsePsshAtom(decoded) != null) {
+                    decoded
+                } else {
+                    PsshAtomUtil.buildPsshAtom(BetamaxDrmBridge.WIDEVINE_UUID, decoded)
+                }
+            }
             !keyIdBase64.isNullOrBlank() -> {
                 val rawKeyId = Base64.decode(keyIdBase64.trim(), Base64.DEFAULT)
                 if (rawKeyId.size != 16) {
@@ -473,9 +488,14 @@ object SpotifyDashManifestFactory {
             "cenc/cbcs", "cbcs" -> C.CENC_TYPE_cbcs
             else -> C.CENC_TYPE_cenc
         }
+        val normalizedLicenseUrl = licenseServerUrl?.trim()?.takeIf { it.isNotEmpty() }
+        // Mirror Spotify g121.java:494 (`new vau(gbu.f81757a, licenseUrl, "video/mp4", psshBytes)`):
+        // ALWAYS use "video/mp4" (CENC PSSH format), never "video/webm" / "audio/webm", so
+        // FrameworkMediaDrm parses the PSSH atom cleanly instead of treating it as a raw WebM keyId.
         val schemeData = DrmInitData.SchemeData(
             BetamaxDrmBridge.WIDEVINE_UUID,
-            mimeType,
+            normalizedLicenseUrl,
+            MimeTypes.VIDEO_MP4,
             psshBytes
         )
         return DrmInitData(schemeType, schemeData)
