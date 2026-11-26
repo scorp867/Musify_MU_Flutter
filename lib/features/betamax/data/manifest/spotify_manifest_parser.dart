@@ -56,6 +56,13 @@ final class SpotifyManifestParser {
     'video/3gpp',
   };
 
+  /// Excluded adaptive DASH container MIME types mirroring `lq81.f142168a`
+  /// (`g121.java:620, 927`). MPEG-TS profiles have no DASH init segment on CDN.
+  static const Set<String> excludedAdaptiveMimeTypes = <String>{
+    'video/mp2t',
+    'audio/mp2t',
+  };
+
   /// Android API level threshold for CBCS support (`g121.java:491`).
   static const int cbcsMinAndroidApiLevel = 25;
 
@@ -99,10 +106,19 @@ final class SpotifyManifestParser {
 
     if (content.videoProfiles.isNotEmpty || content.audioProfiles.isNotEmpty) {
       for (final profile in content.videoProfiles) {
+        if (_isExcludedAdaptiveMimeType(profile.mimeType)) {
+          continue;
+        }
+        final indices = profile.encryptionIndices;
         final selectedEnc = _selectEncryptionForProfile(
-          profile.encryptionIndices,
+          indices,
           filteredEncryption,
         );
+        // Mirror g121.java:621-631, 778-788: drop encrypted profiles whose
+        // encryption_indices do not match any supported Widevine entry.
+        if (indices != null && indices.isNotEmpty && selectedEnc == null) {
+          continue;
+        }
         final resolvedPssh = _resolveProfilePsshBase64(
           encryptionInfo: selectedEnc,
           keyIdBase64: profile.keyId,
@@ -134,10 +150,19 @@ final class SpotifyManifestParser {
       }
 
       for (final profile in content.audioProfiles) {
+        if (_isExcludedAdaptiveMimeType(profile.mimeType)) {
+          continue;
+        }
+        final indices = profile.encryptionIndices;
         final selectedEnc = _selectEncryptionForProfile(
-          profile.encryptionIndices,
+          indices,
           filteredEncryption,
         );
+        // Mirror g121.java:928-938, 979-993: drop encrypted audio profiles
+        // that have no supported Widevine encryption entry.
+        if (indices != null && indices.isNotEmpty && selectedEnc == null) {
+          continue;
+        }
         final resolvedPssh = _resolveProfilePsshBase64(
           encryptionInfo: selectedEnc,
           keyIdBase64: profile.keyId,
@@ -150,6 +175,7 @@ final class SpotifyManifestParser {
             codec: profile.codec,
             mimeType: profile.mimeType,
             language: profile.language,
+            originalLanguage: profile.originalLanguage == true,
             initUrl: substituteMediaTemplate(
               manifest.initializationTemplate,
               fileType: profile.fileType,
@@ -168,10 +194,17 @@ final class SpotifyManifestParser {
       }
     } else {
       for (final legacy in content.profiles) {
+        if (_isExcludedAdaptiveMimeType(legacy.mimeType)) {
+          continue;
+        }
+        final indices = legacy.effectiveEncryptionIndices;
         final selectedEnc = _selectEncryptionForProfile(
-          legacy.effectiveEncryptionIndices,
+          indices,
           filteredEncryption,
         );
+        if (indices.isNotEmpty && selectedEnc == null) {
+          continue;
+        }
         final resolvedPssh = _resolveProfilePsshBase64(
           encryptionInfo: selectedEnc,
           keyIdBase64: null,
@@ -222,6 +255,7 @@ final class SpotifyManifestParser {
               maxBitrate: legacy.maxBitrate,
               codec: audioCodec,
               mimeType: legacy.mimeType,
+              originalLanguage: true,
               initUrl: initUrl,
               segmentTemplateUrl: segmentUrl,
               psshBase64: resolvedPssh,
@@ -623,11 +657,18 @@ final class SpotifyManifestParser {
     return null;
   }
 
+  static bool _isExcludedAdaptiveMimeType(String mimeType) {
+    return excludedAdaptiveMimeTypes.contains(mimeType.trim().toLowerCase());
+  }
+
   String? _resolveProfilePsshBase64({
     required EncryptionInfo? encryptionInfo,
     required String? keyIdBase64,
   }) {
-    final existingData = encryptionInfo?.encryptionData;
+    if (encryptionInfo == null) {
+      return null;
+    }
+    final existingData = encryptionInfo.encryptionData;
     if (existingData != null && existingData.isNotEmpty) {
       return existingData;
     }
@@ -635,7 +676,7 @@ final class SpotifyManifestParser {
       final decoded = base64Decode(keyIdBase64);
       if (decoded.length == 16) {
         final box = buildPsshBox(
-          systemUuid: commonPsshUuid,
+          systemUuid: widevineUuid,
           keyIds: <Uint8List>[Uint8List.fromList(decoded)],
         );
         return base64Encode(box);

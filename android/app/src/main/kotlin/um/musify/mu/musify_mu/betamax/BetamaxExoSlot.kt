@@ -16,6 +16,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -164,9 +165,16 @@ class BetamaxExoSlot(
 
         override fun onPlayerError(error: PlaybackException) {
             val classified = BetamaxDrmBridge.classifyPlaybackError(error)
+            val httpCause = findInvalidResponseCause(error)
+            val detailSuffix = if (httpCause != null) {
+                val u = httpCause.dataSpec.uri
+                " [http=${httpCause.responseCode} uri=${u.scheme}://${u.host}${u.path}]"
+            } else {
+                ""
+            }
             Log.e(
                 TAG,
-                "Slot '$slotId' playback error oky=${classified.okyCode} diag=${classified.diagnosticCode}: ${classified.message}",
+                "Slot '$slotId' playback error oky=${classified.okyCode} diag=${classified.diagnosticCode}: ${classified.message}$detailSuffix",
                 error
             )
             emitEvent(
@@ -175,12 +183,27 @@ class BetamaxExoSlot(
                     "event" to "error",
                     "okyCode" to classified.okyCode,
                     "diagnosticCode" to classified.diagnosticCode,
-                    "message" to classified.message,
+                    "message" to "${classified.message}$detailSuffix",
                     "isNetworkError" to classified.isNetworkError,
                     "isDrmError" to classified.isDrmError,
                     "isAudioOnlyNotAllowed" to classified.isAudioOnlyNotAllowed
                 )
             )
+        }
+
+        private fun findInvalidResponseCause(root: Throwable): HttpDataSource.InvalidResponseCodeException? {
+            var cur: Throwable? = root
+            var depth = 0
+            while (cur != null && depth < 12) {
+                if (cur is HttpDataSource.InvalidResponseCodeException) {
+                    return cur
+                }
+                val next = cur.cause
+                if (next === cur) break
+                cur = next
+                depth += 1
+            }
+            return null
         }
     }
 

@@ -3,6 +3,7 @@ package um.musify.mu.musify_mu.betamax
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.DrmInitData
@@ -14,6 +15,7 @@ import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.dash.manifest.AdaptationSet
@@ -49,8 +51,10 @@ import java.util.UUID
  */
 @OptIn(UnstableApi::class)
 object SpotifyDashManifestFactory {
+    private const val TAG = "[BETAMAX-DASH]"
     private const val HTTP_CONNECT_TIMEOUT_MS = 15_000
     private const val HTTP_READ_TIMEOUT_MS = 15_000
+    private val EXCLUDED_ADAPTIVE_MIME_TYPES = setOf("video/mp2t", "audio/mp2t")
 
     fun createMediaSource(
         context: Context,
@@ -180,45 +184,75 @@ object SpotifyDashManifestFactory {
             listOf(BaseUrl(""))
         }
 
-        val adaptationSets = mutableListOf<AdaptationSet>()
+        val filteredVideoProfiles = videoProfiles.filterNot { isExcludedAdaptiveProfile(it) }
+        val filteredAudioProfiles = audioProfiles.filterNot { isExcludedAdaptiveProfile(it) }
 
-        if (videoProfiles.isNotEmpty()) {
-            val videoReps = videoProfiles.map { profile ->
-                buildVideoRepresentation(profile, segmentLengthSec, baseUrlObjects)
+        val adaptationSets = mutableListOf<AdaptationSet>()
+        var nextAdaptationSetId = 0L
+
+        if (filteredVideoProfiles.isNotEmpty()) {
+            // Group video representations by codec family (matching lq81.m60980e) so
+            // Media3 never mixes incompatible codecs (e.g. av01/vp09/avc1/hev1) inside
+            // a single adaptive switching set.
+            val groupedVideo = LinkedHashMap<String, MutableList<Representation>>()
+            for (profile in filteredVideoProfiles) {
+                val rep = buildVideoRepresentation(profile, segmentLengthSec, baseUrlObjects)
+                val groupKey = resolveVideoAdaptationGroupKey(rep.format)
+                groupedVideo.getOrPut(groupKey) { mutableListOf() }.add(rep)
             }
-            adaptationSets.add(
-                AdaptationSet(
-                    /* id= */ 0L,
-                    /* type= */ C.TRACK_TYPE_VIDEO,
-                    /* representations= */ videoReps,
-                    /* accessibilityDescriptors= */ emptyList(),
-                    /* essentialProperties= */ emptyList(),
-                    /* supplementalProperties= */ emptyList()
+            for ((_, reps) in groupedVideo) {
+                adaptationSets.add(
+                    AdaptationSet(
+                        /* id= */ nextAdaptationSetId++,
+                        /* type= */ C.TRACK_TYPE_VIDEO,
+                        /* representations= */ reps,
+                        /* accessibilityDescriptors= */ emptyList(),
+                        /* essentialProperties= */ emptyList(),
+                        /* supplementalProperties= */ emptyList()
+                    )
                 )
-            )
+            }
         }
 
-        if (audioProfiles.isNotEmpty()) {
-            val audioReps = audioProfiles.map { profile ->
-                buildAudioRepresentation(profile, segmentLengthSec, baseUrlObjects)
+        if (filteredAudioProfiles.isNotEmpty()) {
+            // Mirror g121.java:900-915, 1038-1040: group audio representations into
+            // separate AdaptationSets per (language, sampleMimeType).
+            val groupedAudio = LinkedHashMap<String, MutableList<Representation>>()
+            for (profile in filteredAudioProfiles) {
+                val rep = buildAudioRepresentation(profile, segmentLengthSec, baseUrlObjects)
+                val langKey = rep.format.language?.lowercase().orEmpty()
+                val mimeKey = rep.format.sampleMimeType.orEmpty()
+                val groupKey = "$langKey|$mimeKey"
+                groupedAudio.getOrPut(groupKey) { mutableListOf() }.add(rep)
             }
-            adaptationSets.add(
-                AdaptationSet(
-                    /* id= */ 1L,
-                    /* type= */ C.TRACK_TYPE_AUDIO,
-                    /* representations= */ audioReps,
-                    /* accessibilityDescriptors= */ emptyList(),
-                    /* essentialProperties= */ emptyList(),
-                    /* supplementalProperties= */ emptyList()
+            for ((_, reps) in groupedAudio) {
+                adaptationSets.add(
+                    AdaptationSet(
+                        /* id= */ nextAdaptationSetId++,
+                        /* type= */ C.TRACK_TYPE_AUDIO,
+                        /* representations= */ reps,
+                        /* accessibilityDescriptors= */ emptyList(),
+                        /* essentialProperties= */ emptyList(),
+                        /* supplementalProperties= */ emptyList()
+                    )
                 )
-            )
+            }
         }
 
         if (adaptationSets.isEmpty()) {
             throw IllegalArgumentException(
-                "spotify_adaptive mediaPlan requires at least one videoProfile or audioProfile"
+                "spotify_adaptive mediaPlan requires at least one supported videoProfile or audioProfile"
             )
         }
+
+        Log.i(
+            TAG,
+            "Built DashManifest durationMs=$durationMs segLenSec=$segmentLengthSec " +
+                "baseUrls=${baseUrls.size} videoSets=${adaptationSets.count { it.type == C.TRACK_TYPE_VIDEO }} " +
+                "videoProfiles=${filteredVideoProfiles.size}/${videoProfiles.size} " +
+                "audioSets=${adaptationSets.count { it.type == C.TRACK_TYPE_AUDIO }} " +
+                "audioProfiles=${filteredAudioProfiles.size}/${audioProfiles.size}"
+        )
 
         val period = Period("0", 0L, adaptationSets)
         val manifestDurationMs = if (durationMs > 0L) durationMs else C.TIME_UNSET
@@ -237,6 +271,22 @@ object SpotifyDashManifestFactory {
             /* location= */ null,
             /* periods= */ listOf(period)
         )
+    }
+
+    private fun isExcludedAdaptiveProfile(profile: Map<*, *>): Boolean {
+        val mime = (profile["mimeType"] as? String)?.trim()?.lowercase().orEmpty()
+        return mime in EXCLUDED_ADAPTIVE_MIME_TYPES
+    }
+
+    private fun resolveVideoAdaptationGroupKey(format: Format): String {
+        val codec = format.codecs?.trim()?.lowercase().orEmpty()
+        return when {
+            codec.startsWith("av01") -> "av1"
+            codec.startsWith("hev1") || codec.startsWith("hvc1") -> "h265"
+            codec.startsWith("vp09") || codec.startsWith("vp9") -> "vp9"
+            codec.startsWith("avc1") || codec.startsWith("avc3") -> "h264"
+            else -> format.sampleMimeType ?: format.containerMimeType ?: "video"
+        }
     }
 
     private fun buildVideoRepresentation(
@@ -307,6 +357,7 @@ object SpotifyDashManifestFactory {
         val maxBitrate = extractInt(profile["maxBitrate"]) ?: bitrate
         val codec = (profile["codec"] as? String)?.trim().orEmpty()
         val language = (profile["language"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val originalLanguage = (profile["originalLanguage"] as? Boolean) ?: false
         val containerMime = (profile["mimeType"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
             ?: MimeTypes.AUDIO_MP4
         val initUrl = (profile["initUrl"] as? String)?.trim()
@@ -328,6 +379,10 @@ object SpotifyDashManifestFactory {
             .setSampleMimeType(sampleMime)
             .setAverageBitrate(bitrate)
             .setPeakBitrate(maxBitrate)
+            // Mirror g121.java:953-959: ROLE_FLAG_MAIN (1) for original_language,
+            // ROLE_FLAG_DUB (16) for dubbed alternates, plus SELECTION_FLAG_DEFAULT.
+            .setRoleFlags(if (originalLanguage) C.ROLE_FLAG_MAIN else C.ROLE_FLAG_DUB)
+            .setSelectionFlags(if (originalLanguage) C.SELECTION_FLAG_DEFAULT else 0)
 
         if (codec.isNotEmpty()) {
             formatBuilder.setCodecs(codec)
@@ -545,7 +600,16 @@ object SpotifyDashManifestFactory {
                     .setHttpRequestHeaders(merged)
                     .build()
             }
-            return upstream.open(updatedSpec)
+            return try {
+                upstream.open(updatedSpec)
+            } catch (e: HttpDataSource.InvalidResponseCodeException) {
+                Log.e(
+                    TAG,
+                    "Media HTTP ${e.responseCode} for uri=${e.dataSpec.uri.scheme}://" +
+                        "${e.dataSpec.uri.host}${e.dataSpec.uri.path}"
+                )
+                throw e
+            }
         }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {

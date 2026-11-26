@@ -111,6 +111,7 @@ final class ResolvedAudioProfile extends Equatable {
     required this.segmentTemplateUrl,
     this.maxBitrate,
     this.language,
+    this.originalLanguage = false,
     this.keyIdBase64,
     this.psshBase64,
     this.encryptionScheme,
@@ -122,6 +123,7 @@ final class ResolvedAudioProfile extends Equatable {
   final String codec;
   final String mimeType;
   final String? language;
+  final bool originalLanguage;
   final String initUrl;
   final String segmentTemplateUrl;
   final String? keyIdBase64;
@@ -135,6 +137,7 @@ final class ResolvedAudioProfile extends Equatable {
     'codec': codec,
     'mimeType': mimeType,
     'language': language,
+    'originalLanguage': originalLanguage,
     'initUrl': initUrl,
     'segmentTemplateUrl': segmentTemplateUrl,
     'keyIdBase64': keyIdBase64,
@@ -150,6 +153,7 @@ final class ResolvedAudioProfile extends Equatable {
     codec,
     mimeType,
     language,
+    originalLanguage,
     initUrl,
     segmentTemplateUrl,
     keyIdBase64,

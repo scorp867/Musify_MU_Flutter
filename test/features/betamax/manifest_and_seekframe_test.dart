@@ -216,7 +216,13 @@ void main() {
         'seg/101/{segment}.mp4',
       );
       expect(plan.audioProfiles.single.initUrl, 'init/201.m4a');
+      expect(plan.audioProfiles.single.originalLanguage, isTrue);
       expect(plan.videoProfiles.single.psshBase64, isNotNull);
+      final decodedPssh = base64Decode(plan.videoProfiles.single.psshBase64 ?? '');
+      expect(
+        decodedPssh.sublist(12, 28),
+        SpotifyManifestParser.parseUuidBytes(SpotifyManifestParser.widevineUuid),
+      );
       expect(plan.subtitles.length, 2);
       expect(plan.subtitles[0].mimeType, 'text/vtt');
       expect(plan.subtitles[0].closedCaption, isTrue);
@@ -231,6 +237,150 @@ void main() {
       expect(channelMap['segmentLengthSec'], 4);
       expect(channelMap['originalLoudness'], -14.2);
       expect(channelMap['volumeGainApplied'], -2.5);
+    });
+
+    test('filters out video/mp2t, audio/mp2t, and unsupported encryption_indices (g121/lq81 parity)', () {
+      final keyId = base64Encode(List<int>.generate(16, (i) => i + 7));
+      final rawManifest = <String, Object?>{
+        'contents': <Object?>[
+          <String, Object?>{
+            'segment_length': 4,
+            'start_time_millis': 0,
+            'end_time_millis': 60000,
+            'video_profiles': <Object?>[
+              <String, Object?>{
+                'id': 10,
+                'bitrate': 1000000,
+                'codec': 'avc1.64001f',
+                'resolution': 720,
+                'width': 1280,
+                'height': 720,
+                'mime_type': 'video/mp2t',
+                'file_type': 'ts',
+                'max_bitrate': 1200000,
+                'encryption_indices': <int>[0],
+              },
+              <String, Object?>{
+                'id': 11,
+                'bitrate': 1500000,
+                'codec': 'vp09.00.21.08',
+                'resolution': 720,
+                'width': 1280,
+                'height': 720,
+                'mime_type': 'video/mp4',
+                'key_id': keyId,
+                'file_type': 'mp4',
+                'max_bitrate': 1800000,
+                'encryption_indices': <int>[2], // FairPlay-only -> must drop!
+              },
+              <String, Object?>{
+                'id': 12,
+                'bitrate': 1200000,
+                'codec': 'vp09.00.21.08',
+                'resolution': 720,
+                'width': 1280,
+                'height': 720,
+                'mime_type': 'video/mp4',
+                'key_id': keyId,
+                'file_type': 'mp4',
+                'max_bitrate': 1400000,
+                'encryption_indices': <int>[0], // CTR-only dropped when CBCS exists on API 34!
+              },
+              <String, Object?>{
+                'id': 13,
+                'bitrate': 1400000,
+                'codec': 'vp09.00.21.08',
+                'resolution': 720,
+                'width': 1280,
+                'height': 720,
+                'mime_type': 'video/mp4',
+                'key_id': keyId,
+                'file_type': 'mp4',
+                'max_bitrate': 1600000,
+                'encryption_indices': <int>[1], // Widevine CBCS -> kept!
+              },
+            ],
+            'audio_profiles': <Object?>[
+              <String, Object?>{
+                'id': 20,
+                'bitrate': 128000,
+                'codec': 'mp4a.40.2',
+                'mime_type': 'audio/mp2t',
+                'file_type': 'ts',
+                'max_bitrate': 160000,
+                'encryption_indices': <int>[1],
+              },
+              <String, Object?>{
+                'id': 21,
+                'bitrate': 128000,
+                'codec': 'mp4a.40.2',
+                'mime_type': 'audio/mp4',
+                'key_id': keyId,
+                'file_type': 'm4a',
+                'max_bitrate': 160000,
+                'encryption_indices': <int>[2], // FairPlay-only -> must drop!
+              },
+              <String, Object?>{
+                'id': 22,
+                'bitrate': 128000,
+                'codec': 'mp4a.40.2',
+                'mime_type': 'audio/mp4',
+                'key_id': keyId,
+                'file_type': 'm4a',
+                'max_bitrate': 160000,
+                'encryption_indices': <int>[1],
+                'language': 'en',
+                'original_language': true,
+              },
+              <String, Object?>{
+                'id': 23,
+                'bitrate': 128000,
+                'codec': 'mp4a.40.2',
+                'mime_type': 'audio/mp4',
+                'file_type': 'm4a',
+                'max_bitrate': 160000,
+                'language': 'es',
+                'original_language': false,
+              },
+            ],
+            'encryption_infos': <Object?>[
+              <String, Object?>{
+                'key_system': 'widevine',
+                'encryption_scheme': 'cenc/ctr',
+                'license_server_endpoint': '/widevine-license/v1/video/license',
+              },
+              <String, Object?>{
+                'key_system': 'widevine',
+                'encryption_scheme': 'cenc/cbcs',
+                'license_server_endpoint': '/widevine-license/v1/video/license',
+              },
+              <String, Object?>{
+                'key_system': 'fairplay',
+                'encryption_scheme': 'cenc/cbcs',
+                'license_server_endpoint': '/fairplay-license/v1/video/license',
+              },
+            ],
+          },
+        ],
+        'start_time_millis': 0,
+        'end_time_millis': 60000,
+        'initialization_template': 'init/{{profile_id}}.{{file_type}}',
+        'segment_template': 'seg/{{profile_id}}/{{segment_timestamp}}.{{file_type}}',
+        'base_urls': <String>['https://cdn.spotify.example/video/'],
+      };
+
+      final manifest = SpotifyJsonManifest.fromJson(rawManifest);
+      const parser = SpotifyManifestParser(androidApiLevel: 34);
+      final plan = parser.buildAdaptiveMediaPlan(manifest);
+
+      expect(plan.videoProfiles.map((p) => p.id), <int>[13]);
+      expect(plan.videoProfiles.single.encryptionScheme, 'cenc/cbcs');
+      expect(plan.audioProfiles.map((p) => p.id), <int>[22, 23]);
+      expect(plan.audioProfiles[0].originalLanguage, isTrue);
+      expect(plan.audioProfiles[0].encryptionScheme, 'cenc/cbcs');
+      expect(plan.audioProfiles[1].originalLanguage, isFalse);
+      expect(plan.audioProfiles[1].encryptionScheme, isNull);
+      expect(plan.audioProfiles[1].psshBase64, isNull);
     });
 
     test('resolves legacy subtitle_template with {{language_code}} and -x-cc parsing', () {
