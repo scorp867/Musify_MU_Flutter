@@ -181,6 +181,9 @@ class NativeEsperantoTransport implements EsperantoTransport {
     _refreshCachedQueue();
   }
 
+  /// Native `ContextPlayerImpl` handle pointer owned by this transport.
+  Pointer<Void> get cpiHandle => _nThis;
+
   /// Native `ConnectSubsystem` bundle pointer owned by this transport.
   Pointer<Void> get connectHandle => _connectHandle;
 

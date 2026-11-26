@@ -15,6 +15,7 @@ import 'package:musify_mu/core/ui/widgets/connect_spotify_prompt.dart';
 import 'package:musify_mu/features/auth/application/auth_bloc.dart';
 import 'package:musify_mu/features/auth/domain/entities/auth_state.dart';
 import 'package:musify_mu/features/auth/presentation/widgets/account_switcher_overlay.dart';
+import 'package:musify_mu/features/betamax/betamax.dart';
 import 'package:musify_mu/features/browse/application/browse_bloc.dart';
 import 'package:musify_mu/features/browse/presentation/browse_view.dart';
 import 'package:musify_mu/features/browse/presentation/offline_browse_view.dart';
@@ -31,7 +32,9 @@ import 'package:musify_mu/features/library/presentation/library_view.dart';
 import 'package:musify_mu/features/library/presentation/offline_library_view.dart';
 import 'package:musify_mu/features/player/application/queue/player_queue_bloc.dart';
 import 'package:musify_mu/features/player/data/queue/context_track_extensions.dart';
+import 'package:musify_mu/features/player/domain/models/now_playing_view_model.dart';
 import 'package:musify_mu/features/player/presentation/widgets/mini_player.dart';
+import 'package:musify_mu/features/player/presentation/widgets/player_artwork.dart';
 import 'package:musify_mu/features/shell/presentation/widgets/bottom_navigation.dart';
 import 'package:musify_mu/features/shell/presentation/widgets/network_status_bottom_bar.dart';
 
@@ -87,6 +90,9 @@ class MainScreen extends StatefulWidget {
   final PlayerQueueMobiusController? queueBloc;
   final ConnectOutputStatusPolicy? outputStatusPolicy;
   final UbiLogger? ubiLogger;
+  final ContextPlayerVideoCoordinator? videoCoordinator;
+  final VideoSurfaceManager? videoSurfaceManager;
+  final VideoDisablingController? videoDisablingController;
 
   const MainScreen({
     super.key,
@@ -101,6 +107,9 @@ class MainScreen extends StatefulWidget {
     this.queueBloc,
     this.outputStatusPolicy,
     this.ubiLogger,
+    this.videoCoordinator,
+    this.videoSurfaceManager,
+    this.videoDisablingController,
   });
 
   @override
@@ -160,6 +169,40 @@ class _MainScreenState extends State<MainScreen> {
       return explicit;
     }
     return context.read<UbiLogger?>();
+  }
+
+  ContextPlayerVideoCoordinator? _resolveVideoCoordinator() {
+    if (widget.videoCoordinator case final explicit?) {
+      return explicit;
+    }
+    return context.read<ContextPlayerVideoCoordinator?>();
+  }
+
+  VideoSurfaceManager? _resolveVideoSurfaceManager() {
+    if (widget.videoSurfaceManager case final explicit?) {
+      return explicit;
+    }
+    return context.read<VideoSurfaceManager?>();
+  }
+
+  VideoDisablingController? _resolveVideoDisablingController() {
+    if (widget.videoDisablingController case final explicit?) {
+      return explicit;
+    }
+    return context.read<VideoDisablingController?>();
+  }
+
+  static bool _isVideoEnabledForMiniPlayer(
+    VideoAvailabilityState availability,
+    VideoSurfaceManager surfaceManager,
+  ) {
+    return switch (availability) {
+      VideoEnabled() => true,
+      VideoDisabled(:final reasons) =>
+        reasons.length == 1 &&
+            reasons.contains(VideoDisablingReason.noSurfaceAttached) &&
+            !surfaceManager.hasRegisteredSurfaces,
+    };
   }
 
   @override
@@ -422,6 +465,9 @@ class _MainScreenState extends State<MainScreen> {
     final connectController = _resolveConnectController();
     final policy = _resolveOutputStatusPolicy();
     final colorService = context.read<ColorExtractionService?>();
+    final videoCoordinator = _resolveVideoCoordinator();
+    final surfaceManager = _resolveVideoSurfaceManager();
+    final disablingController = _resolveVideoDisablingController();
 
     if (queueController != null) {
       return ValueListenableBuilder<QueueModel>(
@@ -429,17 +475,92 @@ class _MainScreenState extends State<MainScreen> {
         builder: (context, queueState, _) {
           final track = queueState.nowPlaying;
           if (track != null) {
-            return MiniPlayer(
-              title: track.title,
-              artist: track.artist,
-              imageUrl: track.imageUrl,
-              isPlaying: queueState.isPlaying,
-              queueBloc: queueController,
-              currentTrack: track,
-              colorService: colorService,
-              connectController: connectController,
-              outputStatusPolicy: policy,
-            );
+            final vm = NowPlayingViewModel.fromPlayerQueueState(queueState);
+            final isMasked = vm.isVaultMasked;
+            final isVideoCandidate =
+                !isMasked && (vm.isVideo || vm.isVideoFirstMode);
+
+            Widget buildMiniPlayer(MiniPlayerMediaSlot mediaSlot) {
+              return MiniPlayer(
+                title: track.title,
+                artist: track.artist,
+                imageUrl: track.imageUrl,
+                isPlaying: queueState.isPlaying,
+                queueBloc: queueController,
+                currentTrack: track,
+                colorService: colorService,
+                connectController: connectController,
+                outputStatusPolicy: policy,
+                mediaSlot: mediaSlot,
+              );
+            }
+
+            if (!isVideoCandidate ||
+                videoCoordinator == null ||
+                surfaceManager == null ||
+                disablingController == null) {
+              return buildMiniPlayer(const MiniPlayerArtworkSlot());
+            }
+
+            Widget buildWithVideoState(ConnectState? connectState) {
+              final isRemoteOutputActive = connectState != null &&
+                  policy.isRemoteOutputActive(connectState);
+              return ValueListenableBuilder<BetamaxPlayer?>(
+                valueListenable: videoCoordinator.activePlayerListenable,
+                builder: (context, activePlayer, _) {
+                  return ValueListenableBuilder<VideoAvailabilityState>(
+                    valueListenable: disablingController.availabilityListenable,
+                    builder: (context, availability, _) {
+                      final canRenderVideo = !isRemoteOutputActive &&
+                          activePlayer != null &&
+                          _isVideoEnabledForMiniPlayer(
+                            availability,
+                            surfaceManager,
+                          );
+                      if (!canRenderVideo) {
+                        return buildMiniPlayer(const MiniPlayerArtworkSlot());
+                      }
+                      final placeholderImageUrl =
+                          switch (track.thumbnailImageUrl) {
+                        final url? when url.isNotEmpty => url,
+                        _ => track.imageUrl,
+                      };
+                      return buildMiniPlayer(
+                        MiniPlayerVideoSlot(
+                          videoBuilder: (BuildContext slotContext) {
+                            return VideoSurfaceView(
+                              key: const ValueKey<String>(
+                                'mini_player_betamax_surface',
+                              ),
+                              player: activePlayer,
+                              surfaceManager: surfaceManager,
+                              configuration:
+                                  VideoSurfaceConfiguration.nowPlayingBar,
+                              priority: VideoSurfacePriority.low,
+                              scaleType: VideoSurfaceScaleType.aspectFit,
+                              isVaultMasked: isMasked,
+                              placeholder: PlayerArtworkImage(
+                                imageUrl: placeholderImageUrl,
+                              ),
+                            );
+                          },
+                        ),
+                      );
+                    },
+                  );
+                },
+              );
+            }
+
+            if (connectController case final activeConnect?) {
+              return ValueListenableBuilder<ConnectState>(
+                valueListenable: activeConnect,
+                builder: (context, connectState, _) {
+                  return buildWithVideoState(connectState);
+                },
+              );
+            }
+            return buildWithVideoState(null);
           }
           return _buildRemoteActiveFallbackIfNeeded(
             connectController: connectController,

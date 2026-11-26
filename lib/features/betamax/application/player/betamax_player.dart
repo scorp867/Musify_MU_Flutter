@@ -67,6 +67,14 @@ final class BetamaxPlayer implements VideoSurfaceManagerListener {
       ValueNotifier<bool>(false);
   final ValueNotifier<VideoSurfaceEntry?> _attachedSurfaceNotifier =
       ValueNotifier<VideoSurfaceEntry?>(null);
+  final ValueNotifier<SeekFrameResolver?> _seekFrameResolverNotifier =
+      ValueNotifier<SeekFrameResolver?>(null);
+  final ValueNotifier<List<Subtitle>> _availableSubtitlesNotifier =
+      ValueNotifier<List<Subtitle>>(const <Subtitle>[]);
+  final ValueNotifier<Subtitle?> _selectedSubtitleNotifier =
+      ValueNotifier<Subtitle?>(null);
+  final ValueNotifier<double> _playbackSpeedNotifier =
+      ValueNotifier<double>(1.0);
 
   PlaybackSession? _activeSession;
   Future<int>? _slotInitFuture;
@@ -89,10 +97,19 @@ final class BetamaxPlayer implements VideoSurfaceManagerListener {
       _hasRenderedFirstFrameNotifier;
   ValueListenable<VideoSurfaceEntry?> get attachedSurfaceListenable =>
       _attachedSurfaceNotifier;
+  ValueListenable<SeekFrameResolver?> get seekFrameResolverListenable =>
+      _seekFrameResolverNotifier;
+  ValueListenable<List<Subtitle>> get availableSubtitlesListenable =>
+      _availableSubtitlesNotifier;
+  ValueListenable<Subtitle?> get selectedSubtitleListenable =>
+      _selectedSubtitleNotifier;
+  ValueListenable<double> get playbackSpeedListenable =>
+      _playbackSpeedNotifier;
 
   PlaybackSession? get activeSession => _activeSession;
   Playable? get currentPlayable => _activeSession?.playable;
   SeekFrameResolver? get seekFrameResolver => _activeSession?.seekFrameResolver;
+  List<Subtitle> get availableSubtitles => _availableSubtitlesNotifier.value;
   bool get isDisposed => _isDisposed;
   bool get isVideoDisabled => _videoDisabled;
   bool get isBackgrounded => _isBackgrounded;
@@ -161,6 +178,8 @@ final class BetamaxPlayer implements VideoSurfaceManagerListener {
     _subtitleCuesNotifier.value = const <SubtitleCue>[];
     _isBufferingNotifier.value = false;
     _hasRenderedFirstFrameNotifier.value = false;
+    _seekFrameResolverNotifier.value = null;
+    _availableSubtitlesNotifier.value = const <Subtitle>[];
 
     final winningSurface = _surfaceManager.selectWinningSurface(playable);
     _updateAttachedSurfaceCallbacks(winningSurface);
@@ -202,6 +221,17 @@ final class BetamaxPlayer implements VideoSurfaceManagerListener {
           _hasRenderedFirstFrameNotifier.value = hasRendered;
         }
       },
+      onSeekFrameResolverChanged: (resolver) {
+        if (!_isDisposed) {
+          _seekFrameResolverNotifier.value = resolver;
+        }
+      },
+      onAvailableSubtitlesChanged: (subtitles) {
+        if (!_isDisposed) {
+          _availableSubtitlesNotifier.value =
+              UnmodifiableListView<Subtitle>(subtitles);
+        }
+      },
     );
 
     _activeSession = session;
@@ -238,6 +268,8 @@ final class BetamaxPlayer implements VideoSurfaceManagerListener {
     _isBufferingNotifier.value = false;
     _hasRenderedFirstFrameNotifier.value = false;
     _subtitleCuesNotifier.value = const <SubtitleCue>[];
+    _seekFrameResolverNotifier.value = null;
+    _availableSubtitlesNotifier.value = const <Subtitle>[];
   }
 
   Future<void> seekTo(int positionMs) async {
@@ -253,6 +285,9 @@ final class BetamaxPlayer implements VideoSurfaceManagerListener {
       throw ArgumentError.value(speed, 'speed', 'speed must be positive');
     }
     _playbackSpeed = speed;
+    if (!_isDisposed) {
+      _playbackSpeedNotifier.value = speed;
+    }
     final session = _activeSession;
     if (session != null && !_isDisposed) {
       await session.setPlaybackSpeed(speed);
@@ -295,6 +330,9 @@ final class BetamaxPlayer implements VideoSurfaceManagerListener {
 
   Future<void> selectSubtitle(Subtitle? subtitle) async {
     _selectedSubtitle = subtitle;
+    if (!_isDisposed) {
+      _selectedSubtitleNotifier.value = subtitle;
+    }
     final session = _activeSession;
     if (session != null && !_isDisposed) {
       await session.selectSubtitle(subtitle);
@@ -361,6 +399,10 @@ final class BetamaxPlayer implements VideoSurfaceManagerListener {
     _isBufferingNotifier.dispose();
     _hasRenderedFirstFrameNotifier.dispose();
     _attachedSurfaceNotifier.dispose();
+    _seekFrameResolverNotifier.dispose();
+    _availableSubtitlesNotifier.dispose();
+    _selectedSubtitleNotifier.dispose();
+    _playbackSpeedNotifier.dispose();
   }
 
   Future<void> _reconcileSurface() async {

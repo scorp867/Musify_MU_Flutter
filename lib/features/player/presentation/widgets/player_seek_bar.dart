@@ -1,13 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:musify_mu/core/ui/formatters/duration_formatter.dart';
+import 'package:musify_mu/features/betamax/betamax.dart';
 import 'package:musify_mu/features/player/domain/models/now_playing_view_model.dart';
 
-/// Seek bar with elapsed/total duration, scrubber interaction, and flowing
-/// silver wave animation during unplayed segment buffering.
+/// Seek bar with elapsed/total duration, scrubber interaction, flowing
+/// silver wave animation during unplayed segment buffering, and optional
+/// Spotify SeekFrame sprite thumbnail preview during video scrubbing.
 ///
 /// Citations:
 /// - Decompiled Java: `com/spotify/music/nowplaying/` (Seek bar and scrubber timeline)
 /// - Decompiled Java: `p199p/ac0.java` (Player transport and seek layout)
+/// - Decompiled Java: `p199p/xd31.java`, `p199p/ce31.java`, `p199p/ht81.java` (SeekFrame)
 /// - Native binary: `spotify::connect::ConnectStateClientImpl` (`liborbit-jni-spotify.so` @ `0x1522e9`)
 class PlayerSeekBar extends StatefulWidget {
   const PlayerSeekBar({
@@ -19,6 +22,8 @@ class PlayerSeekBar extends StatefulWidget {
     this.transportPhase = NowPlayingTransportPhase.paused,
     required this.onDragPositionChanged,
     this.onSeek,
+    this.seekFrameResolver,
+    this.seekFrameImageProviderFactory,
   });
 
   final Duration duration;
@@ -28,6 +33,8 @@ class PlayerSeekBar extends StatefulWidget {
   final NowPlayingTransportPhase transportPhase;
   final ValueChanged<Duration?> onDragPositionChanged;
   final ValueChanged<Duration>? onSeek;
+  final SeekFrameResolver? seekFrameResolver;
+  final SeekFrameImageProviderFactory? seekFrameImageProviderFactory;
 
   @override
   State<PlayerSeekBar> createState() => _PlayerSeekBarState();
@@ -109,7 +116,7 @@ class _PlayerSeekBarState extends State<PlayerSeekBar>
       secondaryVal = bufferedMs;
     }
 
-    return Column(
+    final Widget seekBarColumn = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         AnimatedBuilder(
@@ -176,6 +183,39 @@ class _PlayerSeekBarState extends State<PlayerSeekBar>
                 ),
               ),
             ],
+          ),
+        ),
+      ],
+    );
+
+    final resolver = widget.seekFrameResolver;
+    if (resolver == null || widget.dragPosition == null) {
+      return seekBarColumn;
+    }
+
+    final double rawFraction = maxVal > 0.0 ? (sliderVal / maxVal) : 0.0;
+    final double boundedFraction = rawFraction < 0.0
+        ? 0.0
+        : (rawFraction > 1.0 ? 1.0 : rawFraction);
+    final double thumbAlignmentX = (boundedFraction * 2.0) - 1.0;
+
+    return Stack(
+      clipBehavior: Clip.none,
+      alignment: Alignment.bottomCenter,
+      children: <Widget>[
+        seekBarColumn,
+        Positioned(
+          left: 0.0,
+          right: 0.0,
+          bottom: 62.0,
+          child: Align(
+            alignment: Alignment(thumbAlignmentX, 1.0),
+            child: SeekFramePreviewOverlay(
+              key: const ValueKey<String>('player_seek_bar_frame_preview'),
+              resolver: resolver,
+              positionMs: currentPos.inMilliseconds,
+              imageProviderFactory: widget.seekFrameImageProviderFactory,
+            ),
           ),
         ),
       ],

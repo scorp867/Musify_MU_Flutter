@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
+
 import '../../../player/domain/models/context_track.dart';
 import '../../data/coordinator/models/video_player_advance_reason.dart';
 import '../../data/coordinator/models/video_player_command.dart';
@@ -79,6 +81,8 @@ final class ContextPlayerVideoCoordinator {
   BetamaxPlayer? _adPlayer;
 
   BetamaxPlayer? _activePlayer;
+  final ValueNotifier<BetamaxPlayer?> _activePlayerNotifier =
+      ValueNotifier<BetamaxPlayer?>(null);
   VideoPlayerCommand? _deferredAppLoadCommand;
   String _currentSessionId = '';
   double _configuredPlaybackSpeed = 1.0;
@@ -90,6 +94,9 @@ final class ContextPlayerVideoCoordinator {
   BetamaxPlayer? get mainPlayer => _mainPlayer;
   BetamaxPlayer? get adPlayer => _adPlayer;
   BetamaxPlayer? get activePlayer => _activePlayer;
+  ValueListenable<BetamaxPlayer?> get activePlayerListenable =>
+      _activePlayerNotifier;
+  bool get isStarted => _isStarted;
   VideoPlayerCommand? get deferredAppLoadCommand => _deferredAppLoadCommand;
   VideoMarkerTracker get markerTracker => _markerTracker;
   StopPositionTracker get stopPositionTracker => _stopPositionTracker;
@@ -143,6 +150,75 @@ final class ContextPlayerVideoCoordinator {
     return completer.future;
   }
 
+  /// Updates playback speed and subtitle configuration across active player
+  /// slots and forwards the configuration to native C++ `ContextPlayerImpl`.
+  Future<void> updateVideoConfig({
+    required double playbackSpeed,
+    Subtitle? subtitle,
+  }) async {
+    if (_isDisposed) {
+      return;
+    }
+    _configuredPlaybackSpeed = playbackSpeed;
+    _configuredSubtitle = subtitle;
+    if (_mainPlayer case final main?) {
+      await main.setPlaybackSpeed(playbackSpeed);
+      await main.selectSubtitle(subtitle);
+    }
+    if (_adPlayer case final ad?) {
+      await ad.setPlaybackSpeed(playbackSpeed);
+      await ad.selectSubtitle(subtitle);
+    }
+    await _gateway.updateVideoConfig(
+      playbackSpeed: playbackSpeed,
+      subtitleLang: subtitle?.languageCode,
+      closedCaptions: subtitle?.isClosedCaption == true,
+    );
+  }
+
+  /// Forwards mixed-video and network availability policy updates to native C++.
+  Future<void> updateVideoPolicy({
+    required bool mixedVideoEnabled,
+    required bool videoNetworkAvailable,
+  }) async {
+    if (_isDisposed) {
+      return;
+    }
+    await _gateway.updateVideoPolicy(
+      mixedVideoEnabled: mixedVideoEnabled,
+      videoNetworkAvailable: videoNetworkAvailable,
+    );
+  }
+
+  /// Stops active playback slots and resets session-scoped state during logout
+  /// or account switch while preserving the Cosmos command subscription for the
+  /// incoming user session.
+  Future<void> resetForSessionTeardown() async {
+    if (_isDisposed) {
+      return;
+    }
+    _deferredAppLoadCommand = null;
+    _disablingController.setPlaybackDeferred(false);
+    _disablingController.setCurrentTrack(null);
+    _stopPositionTracker.reset();
+    _markerTracker.clearAll();
+    _currentSessionId = '';
+    if (_mainPlayer case final main?) {
+      await main.stop();
+    }
+    if (_adPlayer case final ad?) {
+      await ad.stop();
+    }
+    _setActivePlayer(null);
+  }
+
+  void _setActivePlayer(BetamaxPlayer? player) {
+    _activePlayer = player;
+    if (!_isDisposed && !identical(_activePlayerNotifier.value, player)) {
+      _activePlayerNotifier.value = player;
+    }
+  }
+
   Future<void> dispose() async {
     if (_isDisposed) {
       return;
@@ -171,6 +247,7 @@ final class ContextPlayerVideoCoordinator {
       await ad.dispose();
     }
     _activePlayer = null;
+    _activePlayerNotifier.dispose();
     _deferredAppLoadCommand = null;
   }
 
@@ -275,7 +352,7 @@ final class ContextPlayerVideoCoordinator {
       }
       if (command.seekToInMs >= 0) {
         await _pauseSibling(siblingPlayer);
-        _activePlayer = targetPlayer;
+        _setActivePlayer(targetPlayer);
         await targetPlayer.setVideoDisabled(
           _disablingController.isVideoDisabled,
         );
@@ -350,7 +427,7 @@ final class ContextPlayerVideoCoordinator {
     final target = _resolveCommandSlotOrActive(command);
     if (target != null) {
       await _pauseSibling(_resolveSiblingSlot(target));
-      _activePlayer = target;
+      _setActivePlayer(target);
       await target.resume();
     }
   }
@@ -405,7 +482,7 @@ final class ContextPlayerVideoCoordinator {
     }
 
     await _pauseSibling(siblingPlayer);
-    _activePlayer = targetPlayer;
+    _setActivePlayer(targetPlayer);
 
     final isAdvertisement = command.isAdvertisement;
     final isAudioOnlyAllowed = _isAudioOnlyAllowed(track);

@@ -10,6 +10,8 @@
 library;
 
 import 'package:flutter/foundation.dart';
+import 'package:musify_mu/features/canvas/domain/models/canvas_metadata.dart';
+import 'package:musify_mu/features/musicvideos/domain/models/video_switch_state.dart';
 import 'package:musify_mu/features/player/application/queue/player_queue_state.dart';
 import 'package:musify_mu/features/player/data/queue/context_track_extensions.dart';
 import 'package:musify_mu/features/player/domain/models/context_track.dart';
@@ -48,6 +50,16 @@ class NowPlayingViewModel {
   final bool canSeek;
   final bool canSkipNext;
   final bool canSkipPrev;
+  final bool isVaultMasked;
+  final bool isVideo;
+  final bool isVideoFirstMode;
+  final String mediaType;
+  final String? videoManifestId;
+  final bool isVideoRenderingEnabled;
+  final bool pipDisallowed;
+  final bool isAdvertisement;
+  final VideoSwitchAvailability videoSwitchAvailability;
+  final CanvasMetadata? canvasMetadata;
 
   const NowPlayingViewModel({
     required this.trackUri,
@@ -68,6 +80,16 @@ class NowPlayingViewModel {
     this.canSeek = true,
     this.canSkipNext = true,
     this.canSkipPrev = true,
+    this.isVaultMasked = false,
+    this.isVideo = false,
+    this.isVideoFirstMode = false,
+    this.mediaType = ContextTrackMediaType.audio,
+    this.videoManifestId,
+    this.isVideoRenderingEnabled = false,
+    this.pipDisallowed = false,
+    this.isAdvertisement = false,
+    this.videoSwitchAvailability = const VideoSwitchUnavailable(),
+    this.canvasMetadata,
   });
 
   /// URI prefixes that must never trigger ScrollSita or lyrics network fetches.
@@ -222,6 +244,13 @@ class NowPlayingViewModel {
           }
         : '';
 
+    final canSeek = switch (state?.restrictions) {
+      final r? => r.disallowSeekingReasons.isEmpty,
+      null => switch (state?.playerState?.restrictions) {
+          final r? => r.disallowSeekingReasons.isEmpty,
+          null => true,
+        },
+    };
     final canSkipNext = switch (state?.canSkipNext) {
       final can? => can,
       null => true,
@@ -230,6 +259,83 @@ class NowPlayingViewModel {
       final can? => can,
       null => true,
     };
+
+    final trackPlayer = switch (track?.metadata[ContextTrackMetadata.keyTrackPlayer]) {
+      final raw? => raw.trim().toLowerCase(),
+      null => '',
+    };
+    final rawMediaType = switch (track?.metadata[ContextTrackMetadata.keyMediaType]) {
+      final raw? => raw.trim().toLowerCase(),
+      null => '',
+    };
+    final mediaType = isVaultMasked
+        ? ContextTrackMediaType.audio
+        : switch (rawMediaType) {
+            ContextTrackMediaType.video => ContextTrackMediaType.video,
+            ContextTrackMediaType.mixed => ContextTrackMediaType.mixed,
+            ContextTrackMediaType.audio || _ => ContextTrackMediaType.audio,
+          };
+
+    final isVideoRenderingEnabled = !isVaultMasked &&
+        track?.metadata[ContextTrackMetadata.keyVideoRenderingEnabled]
+                ?.trim()
+                .toLowerCase() ==
+            'true';
+
+    final isVideo = !isVaultMasked &&
+        (trackPlayer == ContextTrackPlayer.video ||
+            mediaType == ContextTrackMediaType.video);
+
+    final mediaMode = switch (
+        state?.playerState?.options.modes[VideoSwitchMediaModes.mediaKey]
+    ) {
+      final raw? => raw.trim().toLowerCase(),
+      null => '',
+    };
+    final isVideoFirstMode = !isVaultMasked &&
+        ((trackPlayer == ContextTrackPlayer.video && isVideoRenderingEnabled) ||
+            mediaMode == VideoSwitchMediaModes.videoValue);
+
+    final videoManifestId = isVaultMasked
+        ? null
+        : switch (track?.metadata[ContextTrackMetadata.keyMediaManifestId]) {
+            final id? when id.trim().isNotEmpty => id.trim(),
+            _ => null,
+          };
+
+    final pipDisallowed = isVaultMasked ||
+        track?.metadata[ContextTrackMetadata.keyPipDisallowed]
+                ?.trim()
+                .toLowerCase() ==
+            'true';
+
+    final isAdvertisement = !isVaultMasked &&
+        (track?.metadata[ContextTrackMetadata.keyIsAdvertisement]
+                    ?.trim()
+                    .toLowerCase() ==
+                'true' ||
+            trackUri.startsWith('spotify:ad:'));
+
+    final VideoSwitchAvailability videoSwitchAvailability;
+    if (isVaultMasked) {
+      videoSwitchAvailability = const VideoSwitchUnavailable();
+    } else if (state?.playerState case final ps?) {
+      final effectivePlayerState = ps.track == null && track != null
+          ? ps.toBuilder().track(track).build()
+          : ps;
+      videoSwitchAvailability =
+          VideoSwitchAvailabilityResolver.resolve(effectivePlayerState);
+    } else if (track != null) {
+      videoSwitchAvailability = VideoSwitchAvailabilityResolver.resolve(
+        PlayerState(track: track),
+      );
+    } else {
+      videoSwitchAvailability = const VideoSwitchUnavailable();
+    }
+
+    final canvasMetadata = isVaultMasked || track == null
+        ? null
+        : CanvasMetadata.fromContextTrack(track);
 
     return NowPlayingViewModel(
       trackUri: trackUri,
@@ -250,9 +356,19 @@ class NowPlayingViewModel {
       shuffleMode: shuffleMode,
       repeatMode: repeatMode,
       artistUri: artistUri,
-      canSeek: true,
+      canSeek: canSeek,
       canSkipNext: canSkipNext,
       canSkipPrev: canSkipPrev,
+      isVaultMasked: isVaultMasked,
+      isVideo: isVideo,
+      isVideoFirstMode: isVideoFirstMode,
+      mediaType: mediaType,
+      videoManifestId: videoManifestId,
+      isVideoRenderingEnabled: isVideoRenderingEnabled,
+      pipDisallowed: pipDisallowed,
+      isAdvertisement: isAdvertisement,
+      videoSwitchAvailability: videoSwitchAvailability,
+      canvasMetadata: canvasMetadata,
     );
   }
 
@@ -275,6 +391,16 @@ class NowPlayingViewModel {
     bool? canSeek,
     bool? canSkipNext,
     bool? canSkipPrev,
+    bool? isVaultMasked,
+    bool? isVideo,
+    bool? isVideoFirstMode,
+    String? mediaType,
+    String? videoManifestId,
+    bool? isVideoRenderingEnabled,
+    bool? pipDisallowed,
+    bool? isAdvertisement,
+    VideoSwitchAvailability? videoSwitchAvailability,
+    CanvasMetadata? canvasMetadata,
   }) {
     return NowPlayingViewModel(
       trackUri: switch (trackUri) {
@@ -348,6 +474,46 @@ class NowPlayingViewModel {
       canSkipPrev: switch (canSkipPrev) {
         final c? => c,
         null => this.canSkipPrev,
+      },
+      isVaultMasked: switch (isVaultMasked) {
+        final m? => m,
+        null => this.isVaultMasked,
+      },
+      isVideo: switch (isVideo) {
+        final v? => v,
+        null => this.isVideo,
+      },
+      isVideoFirstMode: switch (isVideoFirstMode) {
+        final v? => v,
+        null => this.isVideoFirstMode,
+      },
+      mediaType: switch (mediaType) {
+        final m? => m,
+        null => this.mediaType,
+      },
+      videoManifestId: switch (videoManifestId) {
+        final id? => id,
+        null => this.videoManifestId,
+      },
+      isVideoRenderingEnabled: switch (isVideoRenderingEnabled) {
+        final e? => e,
+        null => this.isVideoRenderingEnabled,
+      },
+      pipDisallowed: switch (pipDisallowed) {
+        final d? => d,
+        null => this.pipDisallowed,
+      },
+      isAdvertisement: switch (isAdvertisement) {
+        final a? => a,
+        null => this.isAdvertisement,
+      },
+      videoSwitchAvailability: switch (videoSwitchAvailability) {
+        final avail? => avail,
+        null => this.videoSwitchAvailability,
+      },
+      canvasMetadata: switch (canvasMetadata) {
+        final c? => c,
+        null => this.canvasMetadata,
       },
     );
   }

@@ -50,6 +50,8 @@ final class PlaybackSession {
     this.onSubtitleCuesChanged,
     this.onBufferingChanged,
     this.onFirstFrameRendered,
+    this.onSeekFrameResolverChanged,
+    this.onAvailableSubtitlesChanged,
   }) : _bridge = bridge,
        _listeners = listeners,
        _config = config,
@@ -82,10 +84,13 @@ final class PlaybackSession {
   final void Function(List<SubtitleCue> cues)? onSubtitleCuesChanged;
   final void Function(bool isBuffering)? onBufferingChanged;
   final void Function(bool hasRenderedFirstFrame)? onFirstFrameRendered;
+  final void Function(SeekFrameResolver? resolver)? onSeekFrameResolverChanged;
+  final void Function(List<Subtitle> subtitles)? onAvailableSubtitlesChanged;
 
   StreamSubscription<BetamaxPlatformEvent>? _eventSubscription;
   ManifestRequestCancelToken? _manifestCancelToken;
   SeekFrameResolver? _seekFrameResolver;
+  List<Subtitle> _availableSubtitles = const <Subtitle>[];
 
   ExoPlaybackState _exoState = ExoPlaybackState.idle;
   PlaybackSource _playbackSource = PlaybackSource.unknown;
@@ -138,6 +143,7 @@ final class PlaybackSession {
   List<SubtitleCue> get subtitleCues => _subtitleCues;
   Size get videoSize => _videoSize;
   SeekFrameResolver? get seekFrameResolver => _seekFrameResolver;
+  List<Subtitle> get availableSubtitles => _availableSubtitles;
   int get liveRetryCount => _liveRetryCount;
 
   /// Starts the session by resolving media, applying renderer/surface state,
@@ -474,8 +480,22 @@ final class PlaybackSession {
               throttleMs: _config.seekFrameDebounceMs,
             )
           : null;
+      onSeekFrameResolverChanged?.call(_seekFrameResolver);
 
-      return _manifestParser.buildAdaptiveMediaPlan(manifest);
+      final adaptivePlan = _manifestParser.buildAdaptiveMediaPlan(manifest);
+      _availableSubtitles = List<Subtitle>.unmodifiable(
+        adaptivePlan.subtitles.map(
+          (track) => Subtitle(
+            languageCode: track.languageCode,
+            isClosedCaption: track.closedCaption,
+            mimeType: track.mimeType,
+            url: track.url,
+          ),
+        ),
+      );
+      onAvailableSubtitlesChanged?.call(_availableSubtitles);
+
+      return adaptivePlan;
     }
 
     if (uri.contains('.m3u8')) {

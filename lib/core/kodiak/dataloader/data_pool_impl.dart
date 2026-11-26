@@ -83,8 +83,22 @@ class DataPoolImpl implements DataPool {
     _initNetworkListener();
   }
 
+  /// Kodiak extension kinds forwarded to native C++ `TrackInfoProvider`
+  /// (`10` = `TRACK_V4`, `12` = `EPISODE_V4`, `16` = `CANVAS_V1`,
+  /// `85` = `ORIGINAL_VIDEO`, `99` = `VIDEO_ASSOCIATIONS`,
+  /// `212` = `PLAYBACK_TRAIT`).
+  static const Set<int> _nativeSeededExtensionKinds = <int>{
+    10,
+    12,
+    16,
+    85,
+    99,
+    212,
+  };
+
   /// Registers or clears a binary payload observer (used to seed C++
-  /// `TrackInfoProvider` with playback-relevant extensions `10`, `12`, `212`).
+  /// `TrackInfoProvider` with playback-relevant extensions `10`, `12`, `16`,
+  /// `85`, `99`, `212`).
   /// Immediately replays any already-cached playback payloads.
   void setRawPayloadObserver(RawPayloadObserver? observer) {
     _onRawPayloadIngested = observer;
@@ -98,7 +112,7 @@ class DataPoolImpl implements DataPool {
   void _emitRawPayload(int kind, String uri, Uint8List bytes) {
     final observer = _onRawPayloadIngested;
     if (observer == null || uri.isEmpty || bytes.isEmpty) return;
-    if (kind == 10 || kind == 12 || kind == 212) {
+    if (_nativeSeededExtensionKinds.contains(kind)) {
       observer(kind, uri, bytes);
     }
   }

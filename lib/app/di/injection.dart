@@ -1,4 +1,7 @@
+import 'dart:io' show Platform;
+
 import 'package:get_it/get_it.dart';
+import 'package:http/http.dart' as http;
 import 'package:musify_mu/app/di/connect_injection.dart';
 import 'package:musify_mu/app/di/mode_persistence.dart';
 import 'package:musify_mu/app/di/vault_injection.dart';
@@ -54,10 +57,12 @@ import 'package:musify_mu/features/auth/data/spotify_profile_fetcher.dart';
 import 'package:musify_mu/features/auth/domain/entities/saved_account.dart';
 import 'package:musify_mu/features/auth/domain/entities/spotify_user.dart';
 import 'package:musify_mu/features/auth/domain/interfaces/session_teardown_service.dart';
+import 'package:musify_mu/features/betamax/betamax.dart';
 import 'package:musify_mu/features/browse/application/browse_bloc.dart';
 import 'package:musify_mu/features/browse/data/browse_repository.dart';
 import 'package:musify_mu/features/browse/domain/repositories/browse_repository.dart';
 import 'package:musify_mu/features/browse/domain/usecases/load_browse.dart';
+import 'package:musify_mu/features/canvas/canvas.dart';
 import 'package:musify_mu/features/connect/application/lifecycle/connect_session_coordinator.dart';
 import 'package:musify_mu/features/connect/domain/interfaces/connect_native_gateway.dart';
 import 'package:musify_mu/features/home_feed/application/home_feed_bloc.dart';
@@ -79,6 +84,7 @@ import 'package:musify_mu/features/local_music/data/repositories/local_music_rep
 import 'package:musify_mu/features/local_music/data/services/local_music_sync_service.dart';
 import 'package:musify_mu/features/local_music/domain/repositories/local_music_repository.dart';
 import 'package:musify_mu/features/local_music/presentation/bloc/local_music_bloc.dart';
+import 'package:musify_mu/features/musicvideos/musicvideos.dart';
 import 'package:musify_mu/features/player/application/queue/player_queue_bloc.dart';
 import 'package:musify_mu/features/player/application/scroll/now_playing_scroll_bloc.dart';
 import 'package:musify_mu/features/player/data/datasources/color_lyrics_client.dart';
@@ -107,6 +113,7 @@ import 'package:musify_mu/features/playlist/data/decorator/playlist_kodiak_decor
 import 'package:musify_mu/features/playlist/data/repositories/playlist_repository_impl.dart';
 import 'package:musify_mu/features/playlist/domain/repositories/playlist_repository.dart';
 import 'package:on_audio_query/on_audio_query.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 final getIt = GetIt.instance;
 
@@ -120,6 +127,17 @@ Future<void> setupInjection() async {
   final cacheManager = AppCacheManager();
   await cacheManager.init();
   getIt.registerSingleton<AppCacheManager>(cacheManager);
+
+  // --- Shared Preferences ---
+  final sharedPreferences = await SharedPreferences.getInstance();
+  getIt.registerSingleton<SharedPreferences>(sharedPreferences);
+
+  // Track lazily materialized video singletons so session teardown resets only
+  // initialized instances without instantiating native FFI prematurely on non-Android.
+  ContextPlayerVideoCoordinator? createdVideoCoordinator;
+  CanvasPlaybackController? createdCanvasController;
+  BetamaxPlayerPool? createdBetamaxPlayerPool;
+  http.Client? createdBetamaxHttpClient;
 
   // --- Token Store, Platform Cookie Service & Multi-Account Vault ---
   final tokenStore = SpotifyTokenStore();
@@ -441,6 +459,15 @@ Future<void> setupInjection() async {
         if (getIt.isRegistered<ContextPlayerControlClient>()) {
           await getIt<ContextPlayerControlClient>().stop(StopCommand.create());
         }
+        if (createdVideoCoordinator case final videoCoordinator?) {
+          await videoCoordinator.resetForSessionTeardown();
+        }
+        if (createdCanvasController case final canvasController?) {
+          await canvasController.stop();
+        }
+        if (createdBetamaxPlayerPool case final playerPool?) {
+          await playerPool.clear();
+        }
         if (getIt.isRegistered<PlayerQueueBloc>()) {
           final queueBloc = getIt<PlayerQueueBloc>();
           queueBloc.dispatch(const QueueUpdatedEvent(PlayerQueue.empty));
@@ -583,6 +610,153 @@ Future<void> setupInjection() async {
     dispose: (bloc) => bloc.close(),
   );
 
+  // --- Spotify Betamax Video Engine, Canvas & Music Videos Subsystems ---
+  getIt.registerLazySingleton<BetamaxConfig>(
+    () => const BetamaxConfig(),
+  );
+  getIt.registerLazySingleton<BetamaxPlatformBridge>(
+    MethodChannelBetamaxPlatformBridge.new,
+  );
+  getIt.registerLazySingleton<BetamaxPipBridge>(
+    MethodChannelBetamaxPipBridge.new,
+  );
+  getIt.registerLazySingleton<BetamaxPipStateController>(
+    () => BetamaxPipStateController(bridge: getIt<BetamaxPipBridge>()),
+    dispose: (controller) => controller.dispose(),
+  );
+  getIt.registerLazySingleton<BetamaxOrientationBridge>(
+    MethodChannelBetamaxOrientationBridge.new,
+  );
+  getIt.registerLazySingleton<VideoSurfaceManager>(
+    VideoSurfaceManager.new,
+    dispose: (manager) => manager.dispose(),
+  );
+  getIt.registerLazySingleton<SpotifyManifestParser>(
+    () => SpotifyManifestParser(config: getIt<BetamaxConfig>()),
+  );
+  getIt.registerLazySingleton<SpotifyManifestClient>(
+    () {
+      final client = http.Client();
+      createdBetamaxHttpClient = client;
+      return SpotifyManifestClient(
+        httpClient: client,
+        authHeaderProvider: () async {
+          final credentials = await getIt<NativePlaybackSessionBridge>()
+              .getLiveAuthCredentials();
+          return BetamaxAuthCredentials(
+            accessToken: credentials.accessToken,
+            clientToken: credentials.clientToken,
+          );
+        },
+        config: getIt<BetamaxConfig>(),
+      );
+    },
+    dispose: (_) {
+      createdBetamaxHttpClient?.close();
+      createdBetamaxHttpClient = null;
+    },
+  );
+  getIt.registerLazySingleton<BetamaxPlayerFactory>(
+    () => BetamaxPlayerFactory(
+      bridge: getIt<BetamaxPlatformBridge>(),
+      surfaceManager: getIt<VideoSurfaceManager>(),
+      config: getIt<BetamaxConfig>(),
+      manifestClient: getIt<SpotifyManifestClient>(),
+      manifestParser: getIt<SpotifyManifestParser>(),
+    ),
+  );
+  getIt.registerLazySingleton<BetamaxPlayerPool>(
+    () {
+      final pool = BetamaxPlayerPool(factory: getIt<BetamaxPlayerFactory>());
+      createdBetamaxPlayerPool = pool;
+      return pool;
+    },
+    dispose: (pool) {
+      if (identical(createdBetamaxPlayerPool, pool)) {
+        createdBetamaxPlayerPool = null;
+      }
+      return pool.dispose();
+    },
+  );
+  getIt.registerLazySingleton<VideoDisablingController>(
+    () => VideoDisablingController(
+      surfaceManager: getIt<VideoSurfaceManager>(),
+    ),
+    dispose: (controller) => controller.dispose(),
+  );
+  getIt.registerLazySingleton<VideoPlayerCosmosGateway>(
+    () {
+      final transport = getIt<NativeEsperantoTransport>();
+      return FfiVideoPlayerCosmosGateway(
+        bindings: transport.ffiBindings,
+        cpiHandle: transport.cpiHandle,
+      );
+    },
+    dispose: (gateway) => gateway.dispose(),
+  );
+  getIt.registerLazySingleton<ContextPlayerVideoCoordinator>(
+    () {
+      final coordinator = ContextPlayerVideoCoordinator(
+        gateway: getIt<VideoPlayerCosmosGateway>(),
+        playerFactory: getIt<BetamaxPlayerFactory>(),
+        disablingController: getIt<VideoDisablingController>(),
+        manifestParser: getIt<SpotifyManifestParser>(),
+      );
+      createdVideoCoordinator = coordinator;
+      return coordinator;
+    },
+    dispose: (coordinator) {
+      if (identical(createdVideoCoordinator, coordinator)) {
+        createdVideoCoordinator = null;
+      }
+      return coordinator.dispose();
+    },
+  );
+
+  // Canvas subsystem (dedicated muted looping Betamax slot)
+  getIt.registerLazySingleton<CanvasPreferenceRepository>(
+    () => SharedPrefsCanvasPreferenceRepository(getIt<SharedPreferences>()),
+    dispose: (repo) => repo.dispose(),
+  );
+  getIt.registerLazySingleton<CanvasPlaybackEngineAdapter>(
+    () => BetamaxCanvasEngineAdapter.isolated(
+      bridge: getIt<BetamaxPlatformBridge>(),
+      config: getIt<BetamaxConfig>(),
+      manifestClient: getIt<SpotifyManifestClient>(),
+      manifestParser: getIt<SpotifyManifestParser>(),
+    ),
+    dispose: (adapter) => adapter.dispose(),
+  );
+  getIt.registerLazySingleton<CanvasPlaybackController>(
+    () {
+      final controller = CanvasPlaybackController(
+        engineAdapter: getIt<CanvasPlaybackEngineAdapter>(),
+        preferenceRepository: getIt<CanvasPreferenceRepository>(),
+      );
+      createdCanvasController = controller;
+      return controller;
+    },
+    dispose: (controller) {
+      if (identical(createdCanvasController, controller)) {
+        createdCanvasController = null;
+      }
+      controller.dispose();
+    },
+  );
+
+  // Music Videos audio <-> video switch subsystem
+  getIt.registerLazySingleton<VideoFirstStateRepository>(
+    () => SharedPrefsVideoFirstStateRepository(getIt<SharedPreferences>()),
+    dispose: (repo) => repo.dispose(),
+  );
+  getIt.registerLazySingleton<VideoSwitchController>(
+    () => VideoSwitchController(
+      controlClient: getIt<ContextPlayerControlClient>(),
+      stateRepository: getIt<VideoFirstStateRepository>(),
+    ),
+    dispose: (controller) => controller.dispose(),
+  );
+
   // --- Spotify Connect Subsystem (1:1 ConnectSubsystem / Mobius Loop) ---
   setupConnectInjection(getIt);
 
@@ -659,4 +833,12 @@ Future<void> setupInjection() async {
 
   // --- Secure Vault Subsystem (Phase 4 / Milestone 5) ---
   setupVaultInjection(getIt);
+
+  // Subscribe native C++ CosmosTrackPlayer video command bridge on Android so
+  // `sp://videoplayer/v1/commands` receives the initial SUBSCRIBED handshake
+  // before the first video track starts. Guarded to Android so host widget tests
+  // without `libmusify_audio.so` never fail during startup.
+  if (Platform.isAndroid) {
+    await getIt<ContextPlayerVideoCoordinator>().start();
+  }
 }

@@ -16,6 +16,7 @@
 // ============================================================================
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart' hide RepeatMode;
 import 'package:flutter/scheduler.dart';
@@ -27,9 +28,13 @@ import 'package:musify_mu/core/protocol/generated/spotify/lyrics/color_lyrics.pb
 import 'package:musify_mu/core/ubi/data/lifecycle/page_instance_id_holder.dart';
 import 'package:musify_mu/core/ubi/domain/logging/ubi_logger.dart';
 import 'package:musify_mu/core/ubi/domain/models/page_instance_id.dart';
+import 'package:musify_mu/features/betamax/betamax.dart';
+import 'package:musify_mu/features/canvas/canvas.dart';
 import 'package:musify_mu/features/connect/application/mobius/connect_mobius_controller.dart';
 import 'package:musify_mu/features/connect/domain/services/connect_output_status_policy.dart';
 import 'package:musify_mu/features/home_feed/domain/models/traits/track_v4/track_v4.dart';
+import 'package:musify_mu/features/musicvideos/musicvideos.dart';
+import 'package:musify_mu/features/player/data/queue/context_track_extensions.dart';
 import 'package:musify_mu/features/player/domain/policies/spotify_track_eligibility_policy.dart';
 import 'package:musify_mu/features/player/domain/repositories/lyrics_repository.dart';
 import 'package:musify_mu/features/player/domain/repositories/scrollsita_repository.dart';
@@ -78,6 +83,12 @@ class PlayerScreen extends StatefulWidget {
   final UbiLogger? ubiLogger;
   final PlayerLoggingParamsFactory? loggingParamsFactory;
   final PageInstanceIdHolder? pageInstanceIdHolder;
+  final ContextPlayerVideoCoordinator? videoCoordinator;
+  final VideoSurfaceManager? videoSurfaceManager;
+  final VideoDisablingController? videoDisablingController;
+  final BetamaxOrientationBridge? orientationBridge;
+  final CanvasPlaybackController? canvasPlaybackController;
+  final VideoSwitchController? videoSwitchController;
   final int Function() nowEpochMsProvider;
 
   static int defaultNowEpochMs() => DateTime.now().millisecondsSinceEpoch;
@@ -100,6 +111,12 @@ class PlayerScreen extends StatefulWidget {
     this.ubiLogger,
     this.loggingParamsFactory,
     this.pageInstanceIdHolder,
+    this.videoCoordinator,
+    this.videoSurfaceManager,
+    this.videoDisablingController,
+    this.orientationBridge,
+    this.canvasPlaybackController,
+    this.videoSwitchController,
     this.nowEpochMsProvider = defaultNowEpochMs,
   });
 
@@ -125,6 +142,12 @@ class PlayerScreen extends StatefulWidget {
     UbiLogger? ubiLogger,
     PlayerLoggingParamsFactory? loggingParamsFactory,
     PageInstanceIdHolder? pageInstanceIdHolder,
+    ContextPlayerVideoCoordinator? videoCoordinator,
+    VideoSurfaceManager? videoSurfaceManager,
+    VideoDisablingController? videoDisablingController,
+    BetamaxOrientationBridge? orientationBridge,
+    CanvasPlaybackController? canvasPlaybackController,
+    VideoSwitchController? videoSwitchController,
   }) async {
     if (_isOpen) return;
     _isOpen = true;
@@ -169,6 +192,31 @@ class PlayerScreen extends StatefulWidget {
       final h? => h,
       null => context.read<PageInstanceIdHolder?>(),
     };
+    final effectiveVideoCoordinator = switch (videoCoordinator) {
+      final v? => v,
+      null => context.read<ContextPlayerVideoCoordinator?>(),
+    };
+    final effectiveVideoSurfaceManager = switch (videoSurfaceManager) {
+      final m? => m,
+      null => context.read<VideoSurfaceManager?>(),
+    };
+    final effectiveVideoDisablingController =
+        switch (videoDisablingController) {
+      final d? => d,
+      null => context.read<VideoDisablingController?>(),
+    };
+    final effectiveOrientationBridge = switch (orientationBridge) {
+      final o? => o,
+      null => context.read<BetamaxOrientationBridge?>(),
+    };
+    final effectiveCanvasController = switch (canvasPlaybackController) {
+      final c? => c,
+      null => context.read<CanvasPlaybackController?>(),
+    };
+    final effectiveVideoSwitchController = switch (videoSwitchController) {
+      final s? => s,
+      null => context.read<VideoSwitchController?>(),
+    };
 
     try {
       await Navigator.of(context, rootNavigator: true).push(
@@ -196,6 +244,12 @@ class PlayerScreen extends StatefulWidget {
               ubiLogger: effectiveUbiLogger,
               loggingParamsFactory: effectiveLoggingFactory,
               pageInstanceIdHolder: effectivePageHolder,
+              videoCoordinator: effectiveVideoCoordinator,
+              videoSurfaceManager: effectiveVideoSurfaceManager,
+              videoDisablingController: effectiveVideoDisablingController,
+              orientationBridge: effectiveOrientationBridge,
+              canvasPlaybackController: effectiveCanvasController,
+              videoSwitchController: effectiveVideoSwitchController,
             );
           },
           transitionsBuilder: (context, animation, secondaryAnimation, child) {
@@ -234,17 +288,23 @@ class _PlayerScreenState extends State<PlayerScreen>
   final ValueNotifier<Duration?> _dragNotifier = ValueNotifier<Duration?>(null);
   final ValueNotifier<Duration> _positionNotifier =
       ValueNotifier<Duration>(Duration.zero);
+  final ValueNotifier<bool> _showStickyVideoHeaderNotifier =
+      ValueNotifier<bool>(false);
   Ticker? _positionTicker;
   Duration? _lastTick;
 
   PlayerQueueMobiusController? _boundQueueBloc;
   NowPlayingScrollController? _scrollBloc;
   NowPlayingScrollController? _ownedScrollBloc;
+  CanvasPlaybackController? _boundCanvasController;
+  String? _lastCanvasTrackSignature;
   ScrollCardRegistry _cardRegistry = ScrollCardRegistry();
   DataPool? _dataPool;
   String _currentTrackId = '';
   String _currentArtistUri = '';
   int _lastRegisteredActiveLineIndex = 0;
+
+  static const double _stickyVideoHeaderScrollThreshold = 200.0;
 
   NowPlayingTransportPhase _transportPhase = NowPlayingTransportPhase.paused;
   bool _isFavorite = false;
@@ -328,6 +388,99 @@ class _PlayerScreenState extends State<PlayerScreen>
       return explicit;
     }
     return context.read<LyricsRepository?>();
+  }
+
+  ContextPlayerVideoCoordinator? _resolveVideoCoordinator() {
+    if (widget.videoCoordinator case final explicit?) {
+      return explicit;
+    }
+    return context.read<ContextPlayerVideoCoordinator?>();
+  }
+
+  VideoSurfaceManager? _resolveVideoSurfaceManager() {
+    if (widget.videoSurfaceManager case final explicit?) {
+      return explicit;
+    }
+    return context.read<VideoSurfaceManager?>();
+  }
+
+  VideoDisablingController? _resolveVideoDisablingController() {
+    if (widget.videoDisablingController case final explicit?) {
+      return explicit;
+    }
+    return context.read<VideoDisablingController?>();
+  }
+
+  BetamaxOrientationBridge? _resolveOrientationBridge() {
+    if (widget.orientationBridge case final explicit?) {
+      return explicit;
+    }
+    return context.read<BetamaxOrientationBridge?>();
+  }
+
+  CanvasPlaybackController? _resolveCanvasPlaybackController() {
+    if (widget.canvasPlaybackController case final explicit?) {
+      return explicit;
+    }
+    return context.read<CanvasPlaybackController?>();
+  }
+
+  VideoSwitchController? _resolveVideoSwitchController() {
+    if (widget.videoSwitchController case final explicit?) {
+      return explicit;
+    }
+    return context.read<VideoSwitchController?>();
+  }
+
+  ContextTrack? _resolveActiveTrack(PlayerQueueState? queueState) {
+    if (queueState?.nowPlaying case final track?) {
+      return track;
+    }
+    if (queueState?.currentTrack case final track?) {
+      return track;
+    }
+    return widget.currentTrack;
+  }
+
+  void _syncCanvasForViewModel(
+    NowPlayingViewModel vm,
+    ContextTrack? activeTrack,
+  ) {
+    final canvasCtrl = _resolveCanvasPlaybackController();
+    if (!identical(_boundCanvasController, canvasCtrl)) {
+      if (_lastCanvasTrackSignature != null) {
+        if (_boundCanvasController case final previous?) {
+          unawaited(previous.stop());
+        }
+      }
+      _boundCanvasController = canvasCtrl;
+      _lastCanvasTrackSignature = null;
+    }
+    if (canvasCtrl == null) {
+      return;
+    }
+
+    final CanvasMetadata? eligibleCanvas = switch (vm.canvasMetadata) {
+      final meta?
+          when !vm.isVaultMasked && !vm.isVideoFirstMode && meta.isVideo =>
+        meta,
+      _ => null,
+    };
+
+    if (eligibleCanvas == null || activeTrack == null) {
+      if (_lastCanvasTrackSignature != null) {
+        _lastCanvasTrackSignature = null;
+        unawaited(canvasCtrl.updateTrack(null));
+      }
+      return;
+    }
+
+    final signature =
+        '${activeTrack.uri}|${eligibleCanvas.id}|${eligibleCanvas.url}';
+    if (_lastCanvasTrackSignature != signature) {
+      _lastCanvasTrackSignature = signature;
+      unawaited(canvasCtrl.updateTrack(activeTrack));
+    }
   }
 
   NowPlayingScrollController _resolveOrAllocateScrollController() {
@@ -512,6 +665,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       forceRetry: initialVm.isSpotifySong && initialVm.trackId.isNotEmpty,
     );
 
+    _syncCanvasForViewModel(
+      initialVm,
+      _resolveActiveTrack(effectiveQueueBloc?.state),
+    );
+
     effectiveQueueBloc?.addListener(_onQueueStateChanged);
   }
 
@@ -565,11 +723,27 @@ class _PlayerScreenState extends State<PlayerScreen>
       _dispatchScrollIntentForViewModel(vm, scrollCtrl: _requireScrollBloc);
     }
 
+    final latestVm = _computeViewModel(_boundQueueBloc?.state);
+    _syncCanvasForViewModel(
+      latestVm,
+      _resolveActiveTrack(_boundQueueBloc?.state),
+    );
+    if (!latestVm.isVideoFirstMode && _showStickyVideoHeaderNotifier.value) {
+      _showStickyVideoHeaderNotifier.value = false;
+    }
+
     _syncCardRegistry();
   }
 
   @override
   void dispose() {
+    if (_lastCanvasTrackSignature != null) {
+      _lastCanvasTrackSignature = null;
+      if (_boundCanvasController case final canvasCtrl?) {
+        unawaited(canvasCtrl.stop());
+      }
+    }
+    _boundCanvasController = null;
     _boundQueueBloc?.removeListener(_onQueueStateChanged);
     _boundQueueBloc = null;
     _scrollBloc?.removeListener(_onScrollStateChanged);
@@ -581,6 +755,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _positionNotifier.removeListener(_onPositionChanged);
     _positionTicker?.dispose();
     _positionTicker = null;
+    _showStickyVideoHeaderNotifier.dispose();
     _positionNotifier.dispose();
     _dragNotifier.dispose();
     super.dispose();
@@ -677,6 +852,10 @@ class _PlayerScreenState extends State<PlayerScreen>
           scrollCtrl: scrollCtrl,
           forceRetry: bufferingJustFinished,
         );
+      }
+      _syncCanvasForViewModel(vm, _resolveActiveTrack(bloc.state));
+      if (!vm.isVideoFirstMode && _showStickyVideoHeaderNotifier.value) {
+        _showStickyVideoHeaderNotifier.value = false;
       }
       _syncCardRegistry();
     }
@@ -870,133 +1049,723 @@ class _PlayerScreenState extends State<PlayerScreen>
             },
         };
 
-        return AnnotatedRegion<SystemUiOverlayStyle>(
-          value: const SystemUiOverlayStyle(
-            statusBarColor: Colors.transparent,
-            statusBarIconBrightness: Brightness.light,
-            statusBarBrightness: Brightness.dark,
-            systemNavigationBarColor: Colors.transparent,
-            systemNavigationBarDividerColor: Colors.transparent,
-            systemNavigationBarIconBrightness: Brightness.light,
-          ),
-          child: PullToDismissScaffold(
-            barrierBaseAlpha: 0.70,
-            builder: (context, dismissController) {
-              return PeekScrollView(
-                key: _peekScrollKey,
-                dismissController: dismissController,
-                peekHeight: 64.0,
-                tier1Decoration: _tier1Decoration,
-                header: PlayerHeader(
-                  onClose: dismissController.dismiss,
-                  onMore: () => _showMoreOptions(
-                    context,
-                    title: displayTitle,
-                    artist: displayArtist,
-                    album: displayAlbum,
-                    duration: displayDuration,
-                    activeTrack: track,
-                    isPlayingVal: isPlaying,
-                    shuffleVal: shuffleMode,
-                    repeatVal: repeatMode,
-                  ),
-                  contextTitle: 'PLAYING FROM ALBUM',
-                  contextSubtitle: displayAlbum,
-                ),
-                mainContent: Column(
-                  children: [
-                    const Spacer(flex: 1),
-                    Flexible(
-                      flex: 16,
-                      child: RepaintBoundary(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(
-                            maxWidth: 380,
-                            maxHeight: 380,
+        final videoCoordinator = _resolveVideoCoordinator();
+        final surfaceManager = _resolveVideoSurfaceManager();
+        final disablingController = _resolveVideoDisablingController();
+        final orientationBridge = _resolveOrientationBridge();
+        final canvasController = _resolveCanvasPlaybackController();
+        final switchController = _resolveVideoSwitchController();
+
+        Widget buildScaffoldForVideoAndConnect({
+          required BetamaxPlayer? activePlayer,
+          required ConnectState? connectState,
+        }) {
+          final isRemoteOutputActive = connectState != null &&
+              policy.isRemoteOutputActive(connectState);
+          final isVaultMasked = vm.isVaultMasked;
+          final isVideoFirstActive = vm.isVideoFirstMode &&
+              !isRemoteOutputActive &&
+              !isVaultMasked &&
+              activePlayer != null &&
+              surfaceManager != null;
+
+          return AnnotatedRegion<SystemUiOverlayStyle>(
+            value: const SystemUiOverlayStyle(
+              statusBarColor: Colors.transparent,
+              statusBarIconBrightness: Brightness.light,
+              statusBarBrightness: Brightness.dark,
+              systemNavigationBarColor: Colors.transparent,
+              systemNavigationBarDividerColor: Colors.transparent,
+              systemNavigationBarIconBrightness: Brightness.light,
+            ),
+            child: PullToDismissScaffold(
+              barrierBaseAlpha: 0.70,
+              builder: (context, dismissController) {
+                final topInset = MediaQuery.paddingOf(context).top;
+                return NotificationListener<ScrollNotification>(
+                  onNotification: _handlePeekScrollNotification,
+                  child: Stack(
+                    children: [
+                      PeekScrollView(
+                        key: _peekScrollKey,
+                        dismissController: dismissController,
+                        peekHeight: 64.0,
+                        tier1Decoration: _tier1Decoration,
+                        header: PlayerHeader(
+                          onClose: dismissController.dismiss,
+                          onMore: () => _showMoreOptions(
+                            context,
+                            title: displayTitle,
+                            artist: displayArtist,
+                            album: displayAlbum,
+                            duration: displayDuration,
+                            activeTrack: track,
+                            isPlayingVal: isPlaying,
+                            shuffleVal: shuffleMode,
+                            repeatVal: repeatMode,
                           ),
-                          child: PlayerAlbumArtwork(
-                            key: ValueKey('artwork_$artworkKeyString'),
-                            imageUrl: displayImageUrl,
-                          ),
+                          contextTitle: 'PLAYING FROM ALBUM',
+                          contextSubtitle: displayAlbum,
                         ),
-                      ),
-                    ),
-                    const Spacer(flex: 1),
-                    RepaintBoundary(
-                      child: PlayerMetadata(
-                        title: displayTitle,
-                        artist: displayArtist,
-                        isFavorite: _isFavorite,
-                        onFavoriteChanged: _toggleFavorite,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    RepaintBoundary(
-                      child: ValueListenableBuilder<Duration?>(
-                        valueListenable: _dragNotifier,
-                        builder: (context, dragPos, _) {
-                          return ValueListenableBuilder<Duration>(
-                            valueListenable: _positionNotifier,
-                            builder: (context, pos, _) {
-                              final currentPos = switch (dragPos) {
-                                final d? => d,
-                                null => pos,
-                              };
-                              return PlayerSeekBar(
-                                duration: displayDuration,
-                                position: currentPos,
-                                dragPosition: dragPos,
+                        mainContent: Column(
+                          children: [
+                            const Spacer(flex: 1),
+                            Flexible(
+                              flex: 16,
+                              child: AnimatedSwitcher(
+                                key: const ValueKey<String>(
+                                  'now_playing_mode_router',
+                                ),
+                                duration: const Duration(milliseconds: 200),
+                                child: isVideoFirstActive
+                                    ? _buildVideoFirstHero(
+                                        context,
+                                        vm: vm,
+                                        activeTrack: track,
+                                        queueState: queueState,
+                                        activePlayer: activePlayer,
+                                        surfaceManager: surfaceManager,
+                                        disablingController:
+                                            disablingController,
+                                        videoCoordinator: videoCoordinator,
+                                        orientationBridge: orientationBridge,
+                                        switchController: switchController,
+                                        displayImageUrl: displayImageUrl,
+                                        isVaultMasked: isVaultMasked,
+                                      )
+                                    : _buildStandardAudioCanvasHero(
+                                        context,
+                                        vm: vm,
+                                        queueState: queueState,
+                                        artworkKeyString: artworkKeyString,
+                                        displayImageUrl: displayImageUrl,
+                                        isVaultMasked: isVaultMasked,
+                                        canvasController: canvasController,
+                                        switchController: switchController,
+                                      ),
+                              ),
+                            ),
+                            const Spacer(flex: 1),
+                            RepaintBoundary(
+                              child: PlayerMetadata(
+                                title: displayTitle,
+                                artist: displayArtist,
+                                isFavorite: _isFavorite,
+                                onFavoriteChanged: _toggleFavorite,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            RepaintBoundary(
+                              child: _buildSeekBarSlot(
+                                displayDuration: displayDuration,
                                 transportPhase: transportPhase,
-                                onDragPositionChanged: (newDragPos) {
-                                  _dragNotifier.value = newDragPos;
-                                  if (newDragPos != null) {
-                                    _positionNotifier.value = newDragPos;
-                                  }
-                                },
-                                onSeek: _handleSeek,
+                                activeVideoPlayer:
+                                    isVideoFirstActive ? activePlayer : null,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            RepaintBoundary(
+                              child: PlayerPlaybackControls(
+                                transportPhase: transportPhase,
+                                canSkipNext: vm.canSkipNext,
+                                canSkipPrevious: vm.canSkipPrev,
+                                shuffleMode: shuffleMode,
+                                repeatMode: repeatMode,
+                                onPlayPause: _handlePlayPause,
+                                onShuffle: _handleShuffle,
+                                onRepeat: _handleRepeat,
+                                onNext: _handleNext,
+                                onPrevious: _handlePrevious,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            PlayerUtilityRow(
+                              connectController: effectiveConnectController,
+                              outputStatusPolicy: policy,
+                              onQueue: () => _showQueue(
+                                context,
+                                activeTrack: track,
+                                isPlayingVal: isPlaying,
+                                shuffleVal: shuffleMode,
+                                repeatVal: repeatMode,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                          ],
+                        ),
+                        peekingCard: peekingWidget,
+                        expandedCards: expandedWidgets,
+                      ),
+                      if (isVideoFirstActive)
+                        Positioned(
+                          top: topInset,
+                          left: 0.0,
+                          right: 0.0,
+                          child: ValueListenableBuilder<bool>(
+                            valueListenable: _showStickyVideoHeaderNotifier,
+                            builder: (context, showSticky, _) {
+                              if (!showSticky) {
+                                return const SizedBox.shrink();
+                              }
+                              return MinimizedVideoStickyHeader(
+                                player: activePlayer,
+                                surfaceManager: surfaceManager,
+                                title: displayTitle,
+                                subtitle: displayArtist,
+                                isPlaying: isPlaying,
+                                isVaultMasked: isVaultMasked,
+                                placeholder: PlayerArtworkImage(
+                                  imageUrl: displayImageUrl,
+                                ),
+                                onPlayPause: _handlePlayPause,
+                                onTap: () =>
+                                    _peekScrollKey.currentState?.scrollToTop(),
                               );
                             },
-                          );
-                        },
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    RepaintBoundary(
-                      child: PlayerPlaybackControls(
-                        transportPhase: transportPhase,
-                        canSkipNext: vm.canSkipNext,
-                        canSkipPrevious: vm.canSkipPrev,
-                        shuffleMode: shuffleMode,
-                        repeatMode: repeatMode,
-                        onPlayPause: _handlePlayPause,
-                        onShuffle: _handleShuffle,
-                        onRepeat: _handleRepeat,
-                        onNext: _handleNext,
-                        onPrevious: _handlePrevious,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    PlayerUtilityRow(
-                      connectController: effectiveConnectController,
-                      outputStatusPolicy: policy,
-                      onQueue: () => _showQueue(
-                        context,
-                        activeTrack: track,
-                        isPlayingVal: isPlaying,
-                        shuffleVal: shuffleMode,
-                        repeatVal: repeatMode,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                ),
-                peekingCard: peekingWidget,
-                expandedCards: expandedWidgets,
+                          ),
+                        ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          );
+        }
+
+        Widget buildWithConnect(BetamaxPlayer? activePlayer) {
+          if (effectiveConnectController case final connectCtrl?) {
+            return ValueListenableBuilder<ConnectState>(
+              valueListenable: connectCtrl,
+              builder: (context, connectState, _) {
+                return buildScaffoldForVideoAndConnect(
+                  activePlayer: activePlayer,
+                  connectState: connectState,
+                );
+              },
+            );
+          }
+          return buildScaffoldForVideoAndConnect(
+            activePlayer: activePlayer,
+            connectState: null,
+          );
+        }
+
+        if (videoCoordinator case final coordinator?) {
+          return ValueListenableBuilder<BetamaxPlayer?>(
+            valueListenable: coordinator.activePlayerListenable,
+            builder: (context, activePlayer, _) {
+              return buildWithConnect(activePlayer);
+            },
+          );
+        }
+        return buildWithConnect(null);
+      },
+    );
+  }
+
+  bool _handlePeekScrollNotification(ScrollNotification notification) {
+    if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
+      return false;
+    }
+    final shouldShow =
+        notification.metrics.pixels >= _stickyVideoHeaderScrollThreshold;
+    if (_showStickyVideoHeaderNotifier.value != shouldShow) {
+      _showStickyVideoHeaderNotifier.value = shouldShow;
+    }
+    return false;
+  }
+
+  Widget _buildSeekBarSlot({
+    required Duration displayDuration,
+    required NowPlayingTransportPhase transportPhase,
+    required BetamaxPlayer? activeVideoPlayer,
+  }) {
+    Widget buildSeekBar(SeekFrameResolver? resolver) {
+      return ValueListenableBuilder<Duration?>(
+        valueListenable: _dragNotifier,
+        builder: (context, dragPos, _) {
+          return ValueListenableBuilder<Duration>(
+            valueListenable: _positionNotifier,
+            builder: (context, pos, _) {
+              final currentPos = switch (dragPos) {
+                final d? => d,
+                null => pos,
+              };
+              return PlayerSeekBar(
+                duration: displayDuration,
+                position: currentPos,
+                dragPosition: dragPos,
+                transportPhase: transportPhase,
+                seekFrameResolver: resolver,
+                onDragPositionChanged: (newDragPos) {
+                  _dragNotifier.value = newDragPos;
+                  if (newDragPos != null) {
+                    _positionNotifier.value = newDragPos;
+                  }
+                },
+                onSeek: _handleSeek,
               );
             },
+          );
+        },
+      );
+    }
+
+    if (activeVideoPlayer case final player?) {
+      return ValueListenableBuilder<SeekFrameResolver?>(
+        valueListenable: player.seekFrameResolverListenable,
+        builder: (context, resolver, _) => buildSeekBar(resolver),
+      );
+    }
+    return buildSeekBar(null);
+  }
+
+  Widget _buildStandardAudioCanvasHero(
+    BuildContext context, {
+    required NowPlayingViewModel vm,
+    required PlayerQueueState? queueState,
+    required String artworkKeyString,
+    required String? displayImageUrl,
+    required bool isVaultMasked,
+    required CanvasPlaybackController? canvasController,
+    required VideoSwitchController? switchController,
+  }) {
+    final Widget artwork = PlayerAlbumArtwork(
+      key: ValueKey('artwork_$artworkKeyString'),
+      imageUrl: displayImageUrl,
+    );
+
+    final bool hasEligibleVideoCanvas = switch (vm.canvasMetadata) {
+      final meta? when !isVaultMasked && meta.isVideo => true,
+      _ => false,
+    };
+
+    final Widget visualSurface =
+        (hasEligibleVideoCanvas && canvasController != null)
+            ? ClipRRect(
+                borderRadius: BorderRadius.circular(8.0),
+                child: CanvasVideoBackground(
+                  key: const ValueKey<String>('now_playing_canvas_background'),
+                  controller: canvasController,
+                  coverArt: artwork,
+                  isVaultMasked: isVaultMasked,
+                ),
+              )
+            : artwork;
+
+    final bool showSwitchToVideo = switch (vm.videoSwitchAvailability) {
+      CanSwitchToVideo() => true,
+      VideoSwitchRestricted(:final targetDirection, :final shouldHideButton) =>
+        targetDirection == VideoSwitchDirection.toVideo && !shouldHideButton,
+      CanSwitchToAudio() || VideoSwitchUnavailable() => false,
+    };
+
+    return RepaintBoundary(
+      key: const ValueKey<String>('now_playing_mode_audio_canvas'),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(
+          maxWidth: 380,
+          maxHeight: 380,
+        ),
+        child: showSwitchToVideo
+            ? Stack(
+                alignment: Alignment.center,
+                children: [
+                  visualSurface,
+                  Positioned(
+                    bottom: 12.0,
+                    child: _buildVideoAudioSwitchPill(
+                      availability: vm.videoSwitchAvailability,
+                      switchController: switchController,
+                      contextUri: queueState?.playerState?.contextUri,
+                    ),
+                  ),
+                ],
+              )
+            : visualSurface,
+      ),
+    );
+  }
+
+  Widget _buildVideoFirstHero(
+    BuildContext context, {
+    required NowPlayingViewModel vm,
+    required ContextTrack? activeTrack,
+    required PlayerQueueState? queueState,
+    required BetamaxPlayer activePlayer,
+    required VideoSurfaceManager surfaceManager,
+    required VideoDisablingController? disablingController,
+    required ContextPlayerVideoCoordinator? videoCoordinator,
+    required BetamaxOrientationBridge? orientationBridge,
+    required VideoSwitchController? switchController,
+    required String? displayImageUrl,
+    required bool isVaultMasked,
+  }) {
+    final bool isPodcast = activeTrack?.isEpisodeOrPodcast == true;
+    final String? contextUri = queueState?.playerState?.contextUri;
+    final bool showSwitchToAudioPill = switch (vm.videoSwitchAvailability) {
+      CanSwitchToAudio() => true,
+      VideoSwitchRestricted(:final targetDirection, :final shouldHideButton) =>
+        targetDirection == VideoSwitchDirection.toAudio && !shouldHideButton,
+      CanSwitchToVideo() || VideoSwitchUnavailable() => false,
+    };
+
+    final VoidCallback? onSwitchToAudio = switch (vm.videoSwitchAvailability) {
+      CanSwitchToAudio() when switchController != null => () {
+          unawaited(switchController.switchToAudio(contextUri: contextUri));
+        },
+      _ => null,
+    };
+
+    return RepaintBoundary(
+      key: const ValueKey<String>('now_playing_mode_video_first'),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Flexible(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(8.0),
+              child: ValueListenableBuilder<Duration?>(
+                valueListenable: _dragNotifier,
+                builder: (context, dragPos, _) {
+                  return ValueListenableBuilder<Subtitle?>(
+                    valueListenable: activePlayer.selectedSubtitleListenable,
+                    builder: (context, activeSub, _) {
+                      return VideoFirstNowPlayingView(
+                        player: activePlayer,
+                        surfaceManager: surfaceManager,
+                        isPlaying: vm.isPlaying,
+                        isScrubbing: dragPos != null,
+                        isVaultMasked: isVaultMasked,
+                        hasActiveSubtitle: activeSub != null,
+                        useSkip15SecondsControls: isPodcast,
+                        placeholder: PlayerArtworkImage(
+                          imageUrl: displayImageUrl,
+                        ),
+                        onPlayPause: _handlePlayPause,
+                        onSecondaryLeftPressed: isPodcast
+                            ? () => _handleSeekRelativeSeconds(-15, vm.duration)
+                            : _handlePrevious,
+                        onSecondaryRightPressed: isPodcast
+                            ? () => _handleSeekRelativeSeconds(15, vm.duration)
+                            : _handleNext,
+                        onSeekBySeconds: (delta) =>
+                            _handleSeekRelativeSeconds(delta, vm.duration),
+                        onCaptionsPressed: () => _openSubtitleSelectorSheet(
+                          context,
+                          player: activePlayer,
+                          videoCoordinator: videoCoordinator,
+                        ),
+                        onSettingsPressed: () => _openVideoSettingsSheet(
+                          context,
+                          player: activePlayer,
+                          videoCoordinator: videoCoordinator,
+                          disablingController: disablingController,
+                        ),
+                        onCollapseVideoPressed: onSwitchToAudio,
+                        onFullscreenPressed: () => _openFullscreenVideo(
+                          context,
+                          activePlayer: activePlayer,
+                          surfaceManager: surfaceManager,
+                          orientationBridge: orientationBridge,
+                          videoCoordinator: videoCoordinator,
+                          disablingController: disablingController,
+                          switchController: switchController,
+                          displayImageUrl: displayImageUrl,
+                          isVaultMasked: isVaultMasked,
+                        ),
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
           ),
+          if (showSwitchToAudioPill) ...[
+            const SizedBox(height: 10.0),
+            _buildVideoAudioSwitchPill(
+              availability: vm.videoSwitchAvailability,
+              switchController: switchController,
+              contextUri: contextUri,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVideoAudioSwitchPill({
+    required VideoSwitchAvailability availability,
+    required VideoSwitchController? switchController,
+    required String? contextUri,
+  }) {
+    final VoidCallback? onSwitchToVideo = switchController == null
+        ? null
+        : () => unawaited(
+              switchController.switchToVideo(contextUri: contextUri),
+            );
+    final VoidCallback? onSwitchToAudio = switchController == null
+        ? null
+        : () => unawaited(
+              switchController.switchToAudio(contextUri: contextUri),
+            );
+
+    if (switchController == null) {
+      return VideoAudioSwitchButton(
+        availability: availability,
+        onSwitchToVideo: onSwitchToVideo,
+        onSwitchToAudio: onSwitchToAudio,
+      );
+    }
+
+    return ValueListenableBuilder<VideoSwitchPhase>(
+      valueListenable: switchController.phaseListenable,
+      builder: (context, phase, _) {
+        return VideoAudioSwitchButton(
+          availability: availability,
+          isSwitching: phase is VideoSwitchInFlight,
+          onSwitchToVideo: onSwitchToVideo,
+          onSwitchToAudio: onSwitchToAudio,
         );
       },
+    );
+  }
+
+  void _handleSeekRelativeSeconds(int deltaSeconds, Duration duration) {
+    final currentMs = _positionNotifier.value.inMilliseconds;
+    final rawTargetMs = math.max(0, currentMs + (deltaSeconds * 1000));
+    final durationMs = duration.inMilliseconds;
+    final targetMs = durationMs > 0 && rawTargetMs > durationMs
+        ? durationMs
+        : rawTargetMs;
+    _handleSeek(Duration(milliseconds: targetMs));
+  }
+
+  void _openSubtitleSelectorSheet(
+    BuildContext context, {
+    required BetamaxPlayer player,
+    required ContextPlayerVideoCoordinator? videoCoordinator,
+  }) {
+    unawaited(
+      SubtitleSelectorSheet.show(
+        context,
+        availableSubtitles: player.availableSubtitles,
+        selectedSubtitle: player.selectedSubtitle,
+        onSubtitleSelected: (Subtitle? subtitle) {
+          unawaited(player.selectSubtitle(subtitle));
+          if (videoCoordinator case final coordinator?) {
+            unawaited(
+              coordinator.updateVideoConfig(
+                playbackSpeed: player.playbackSpeed,
+                subtitle: subtitle,
+              ),
+            );
+          }
+        },
+      ),
+    );
+  }
+
+  void _openVideoSettingsSheet(
+    BuildContext context, {
+    required BetamaxPlayer player,
+    required ContextPlayerVideoCoordinator? videoCoordinator,
+    required VideoDisablingController? disablingController,
+  }) {
+    unawaited(
+      showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: BetamaxVideoTokens.backgroundBase,
+        isScrollControlled: true,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(16.0)),
+        ),
+        builder: (BuildContext sheetContext) {
+          return ValueListenableBuilder<double>(
+            valueListenable: player.playbackSpeedListenable,
+            builder: (context, speed, _) {
+              return ValueListenableBuilder<Subtitle?>(
+                valueListenable: player.selectedSubtitleListenable,
+                builder: (context, selectedSubtitle, _) {
+                  Widget buildSheet(bool audioOnlyForPodcasts) {
+                    return VideoSettingsSheet(
+                      currentPlaybackSpeed: speed,
+                      selectedSubtitle: selectedSubtitle,
+                      streamAudioOnlyForPodcasts: audioOnlyForPodcasts,
+                      onPlaybackSpeedSelected: (double nextSpeed) {
+                        unawaited(player.setPlaybackSpeed(nextSpeed));
+                        if (videoCoordinator case final coordinator?) {
+                          unawaited(
+                            coordinator.updateVideoConfig(
+                              playbackSpeed: nextSpeed,
+                              subtitle: player.selectedSubtitle,
+                            ),
+                          );
+                        }
+                      },
+                      onSubtitlesPressed: () {
+                        Navigator.of(sheetContext).maybePop();
+                        _openSubtitleSelectorSheet(
+                          context,
+                          player: player,
+                          videoCoordinator: videoCoordinator,
+                        );
+                      },
+                      onStreamAudioOnlyChanged: (bool audioOnly) {
+                        disablingController?.setVideoPodcastLocalSwitch(
+                          audioOnly,
+                        );
+                        if (videoCoordinator case final coordinator?) {
+                          unawaited(
+                            coordinator.updateVideoPolicy(
+                              mixedVideoEnabled: !audioOnly,
+                              videoNetworkAvailable: true,
+                            ),
+                          );
+                        }
+                      },
+                    );
+                  }
+
+                  if (disablingController case final ctrl?) {
+                    return ValueListenableBuilder<VideoAvailabilityState>(
+                      valueListenable: ctrl.availabilityListenable,
+                      builder: (context, _, _) {
+                        return buildSheet(ctrl.isVideoPodcastLocalSwitchEnabled);
+                      },
+                    );
+                  }
+                  return buildSheet(false);
+                },
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+
+  void _openFullscreenVideo(
+    BuildContext context, {
+    required BetamaxPlayer activePlayer,
+    required VideoSurfaceManager surfaceManager,
+    required BetamaxOrientationBridge? orientationBridge,
+    required ContextPlayerVideoCoordinator? videoCoordinator,
+    required VideoDisablingController? disablingController,
+    required VideoSwitchController? switchController,
+    required String? displayImageUrl,
+    required bool isVaultMasked,
+  }) {
+    final effectiveOrientationBridge = switch (orientationBridge) {
+      final bridge? => bridge,
+      null => MethodChannelBetamaxOrientationBridge(),
+    };
+
+    FullscreenVideoPlaybackState buildFullscreenState() {
+      final vm = _computeViewModel(_boundQueueBloc?.state);
+      return FullscreenVideoPlaybackState(
+        trackTitle: vm.title,
+        contextTitle: vm.album,
+        isPlaying: vm.isPlaying,
+        positionMs: _positionNotifier.value.inMilliseconds,
+        durationMs: vm.duration.inMilliseconds,
+        playbackSpeed: activePlayer.playbackSpeed,
+        hasActiveSubtitle: activePlayer.selectedSubtitle != null,
+        canSwitchToAudio: vm.videoSwitchAvailability is CanSwitchToAudio,
+      );
+    }
+
+    final stateNotifier = ValueNotifier<FullscreenVideoPlaybackState>(
+      buildFullscreenState(),
+    );
+
+    void syncFullscreenState() {
+      if (!mounted) {
+        return;
+      }
+      final next = buildFullscreenState();
+      if (stateNotifier.value != next) {
+        stateNotifier.value = next;
+      }
+    }
+
+    final boundQueueBloc = _boundQueueBloc;
+    boundQueueBloc?.addListener(syncFullscreenState);
+    _positionNotifier.addListener(syncFullscreenState);
+    activePlayer.selectedSubtitleListenable.addListener(syncFullscreenState);
+    activePlayer.playbackSpeedListenable.addListener(syncFullscreenState);
+
+    unawaited(
+      Navigator.of(context)
+          .push<void>(
+            MaterialPageRoute<void>(
+              builder: (BuildContext routeContext) {
+                return FullscreenVideoScreen(
+                  player: activePlayer,
+                  surfaceManager: surfaceManager,
+                  orientationBridge: effectiveOrientationBridge,
+                  playbackStateListenable: stateNotifier,
+                  isVaultMasked: isVaultMasked,
+                  placeholder: PlayerArtworkImage(imageUrl: displayImageUrl),
+                  onPlayPause: _handlePlayPause,
+                  onPreviousTrack: _handlePrevious,
+                  onNextTrack: _handleNext,
+                  onSeekTo: (int posMs) =>
+                      _handleSeek(Duration(milliseconds: posMs)),
+                  onSeekBySeconds: (int delta) {
+                    final currentDuration = _computeViewModel(
+                      _boundQueueBloc?.state,
+                    ).duration;
+                    _handleSeekRelativeSeconds(delta, currentDuration);
+                  },
+                  onSpeedPressed: () => _openVideoSettingsSheet(
+                    routeContext,
+                    player: activePlayer,
+                    videoCoordinator: videoCoordinator,
+                    disablingController: disablingController,
+                  ),
+                  onCaptionsPressed: () => _openSubtitleSelectorSheet(
+                    routeContext,
+                    player: activePlayer,
+                    videoCoordinator: videoCoordinator,
+                  ),
+                  onSettingsPressed: () => _openVideoSettingsSheet(
+                    routeContext,
+                    player: activePlayer,
+                    videoCoordinator: videoCoordinator,
+                    disablingController: disablingController,
+                  ),
+                  onSwitchToAudio: switchController == null
+                      ? null
+                      : () {
+                          unawaited(
+                            switchController.switchToAudio(
+                              contextUri: _boundQueueBloc
+                                  ?.state.playerState?.contextUri,
+                            ),
+                          );
+                          Navigator.of(routeContext).maybePop();
+                        },
+                  onExitFullscreen: () {
+                    if (routeContext.mounted) {
+                      Navigator.of(routeContext).pop();
+                    }
+                  },
+                );
+              },
+            ),
+          )
+          .whenComplete(() {
+            boundQueueBloc?.removeListener(syncFullscreenState);
+            _positionNotifier.removeListener(syncFullscreenState);
+            activePlayer.selectedSubtitleListenable.removeListener(
+              syncFullscreenState,
+            );
+            activePlayer.playbackSpeedListenable.removeListener(
+              syncFullscreenState,
+            );
+            stateNotifier.dispose();
+          }),
     );
   }
 

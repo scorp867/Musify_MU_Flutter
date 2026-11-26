@@ -114,8 +114,8 @@ final class _NativeSessionSnapshot {
 }
 
 /// Bridges Dart authentication, active client header profile, market context,
-/// cache directory, and Kodiak binary metadata extensions (`10`, `12`, `212`)
-/// into `libmusify_audio.so`.
+/// cache directory, and Kodiak binary metadata extensions (`10`, `12`, `16`,
+/// `85`, `99`, `212`) into `libmusify_audio.so`.
 ///
 /// Responsibilities:
 /// 1. Pushes active [AuthClientProfileConfig] via `musify_set_client_profile`
@@ -127,10 +127,16 @@ final class _NativeSessionSnapshot {
 ///    `2 = client_token_error`, `3 = dealer_ws_401`) through a coalesced
 ///    sequential queue.
 /// 3. Attaches a `RawPayloadObserver` on `DataPoolImpl` so playback-relevant
-///    Kodiak protobuf payloads (`TrackV4` = 10, `EpisodeV4` = 12, `PlaybackTrait` = 212)
-///    are seeded directly into C++ `TrackInfoProvider` for instant `< 30ms` head
-///    chunk hits without polluting `ContextTrack.metadata`.
+///    Kodiak protobuf payloads (`TrackV4` = 10, `EpisodeV4` = 12,
+///    `CanvasV1` = 16, `OriginalVideo` = 85, `VideoAssociations` = 99,
+///    `PlaybackTrait` = 212) are seeded directly into C++ `TrackInfoProvider`
+///    for instant `< 30ms` head chunk and video metadata resolution without
+///    polluting `ContextTrack.metadata`.
 class NativePlaybackSessionBridge {
+  /// Kodiak extension kinds forwarded to native C++ `musify_metadata_seed_extension`:
+  /// `10` (`TRACK_V4`), `12` (`EPISODE_V4`), `16` (`CANVAS_V1`),
+  /// `85` (`ORIGINAL_VIDEO`), `99` (`VIDEO_ASSOCIATIONS`), `212` (`PLAYBACK_TRAIT`).
+  static const Set<int> seededExtensionKinds = <int>{10, 12, 16, 85, 99, 212};
   final AuthSessionProvider _authSessionProvider;
   final SpotifyTokenStore _tokenStore;
   final RuntimeContext _runtimeContext;
@@ -713,12 +719,44 @@ class NativePlaybackSessionBridge {
     }
   }
 
+  /// Returns live Spotify OAuth bearer token and optional client token from
+  /// the active [AuthSessionProvider] so Betamax manifest & DRM clients share
+  /// the single auth pipeline without duplicating refresh logic.
+  Future<({String accessToken, String? clientToken})>
+      getLiveAuthCredentials() async {
+    final rawAccessToken = await _authSessionProvider.getAccessToken();
+    final rawClientToken = await _authSessionProvider.getClientToken();
+    return (
+      accessToken: switch (rawAccessToken) {
+        final token? => token,
+        null => '',
+      },
+      clientToken: switch (rawClientToken) {
+        final token? when token.isNotEmpty => token,
+        _ => null,
+      },
+    );
+  }
+
+  /// Builds live HTTP auth headers (`Authorization`, optional `client-token`)
+  /// from the active [AuthSessionProvider].
+  Future<Map<String, String>> getLiveAuthHeaders() async {
+    final credentials = await getLiveAuthCredentials();
+    return <String, String>{
+      if (credentials.accessToken.isNotEmpty)
+        'Authorization': 'Bearer ${credentials.accessToken}',
+      if (credentials.clientToken case final token? when token.isNotEmpty)
+        'client-token': token,
+    };
+  }
+
   void _seedExtensionToNative(
     int extensionKind,
     String entityUri,
     Uint8List payload,
   ) {
     if (_lifecycle != _BridgeLifecycle.active ||
+        !seededExtensionKinds.contains(extensionKind) ||
         entityUri.isEmpty ||
         payload.isEmpty) {
       return;

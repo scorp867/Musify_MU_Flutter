@@ -1,6 +1,10 @@
 import 'dart:async';
+import 'dart:developer' as dev;
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'
+    show MissingPluginException, PlatformException;
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:musify_mu/app/di/injection.dart';
 import 'package:musify_mu/app/di/mode_persistence.dart';
@@ -13,7 +17,9 @@ import 'package:musify_mu/core/ubi/data/lifecycle/page_instance_id_holder.dart';
 import 'package:musify_mu/core/ubi/domain/logging/ubi_logger.dart';
 import 'package:musify_mu/core/ui/scroll/app_scroll_behavior.dart';
 import 'package:musify_mu/features/auth/application/auth_bloc.dart';
+import 'package:musify_mu/features/betamax/betamax.dart';
 import 'package:musify_mu/features/browse/application/browse_bloc.dart';
+import 'package:musify_mu/features/canvas/canvas.dart';
 import 'package:musify_mu/features/connect/application/lifecycle/connect_session_coordinator.dart';
 import 'package:musify_mu/features/connect/application/mobius/connect_mobius_controller.dart';
 import 'package:musify_mu/features/connect/domain/interfaces/audio_route_port.dart';
@@ -22,8 +28,13 @@ import 'package:musify_mu/features/connect/domain/services/connect_output_status
 import 'package:musify_mu/features/home_feed/application/home_feed_bloc.dart';
 import 'package:musify_mu/features/library/application/library_bloc.dart';
 import 'package:musify_mu/features/local_music/presentation/bloc/local_music_bloc.dart';
+import 'package:musify_mu/features/musicvideos/musicvideos.dart';
 import 'package:musify_mu/features/player/application/queue/player_queue_bloc.dart';
+import 'package:musify_mu/features/player/data/esperanto/context_player_control_client.dart';
 import 'package:musify_mu/features/player/data/logging/player_logging_params_factory.dart';
+import 'package:musify_mu/features/player/domain/commands/pause_command.dart';
+import 'package:musify_mu/features/player/domain/commands/resume_command.dart';
+import 'package:musify_mu/features/player/domain/models/now_playing_view_model.dart';
 import 'package:musify_mu/features/player/domain/repositories/lyrics_repository.dart';
 import 'package:musify_mu/features/player/domain/repositories/scrollsita_repository.dart';
 import 'package:musify_mu/features/shell/presentation/hidden_drawer_scaffold.dart';
@@ -42,7 +53,8 @@ import 'package:musify_mu/features/vault/domain/usecases/purge_vault_data_use_ca
 import 'package:musify_mu/features/vault/domain/usecases/rotate_pin_use_case.dart';
 import 'package:musify_mu/features/vault/domain/usecases/unlock_vault_use_case.dart';
 
-/// Root application composition root wiring Vault, Player Queue, Now Playing
+/// Root application composition root wiring Vault, Player Queue, Betamax video
+/// coordinator, Canvas, Music Videos switching, PiP overlay, Now Playing
 /// repositories (`ScrollSitaRepository`, `LyricsRepository`), and auth-gated
 /// Spotify Connect (`ConnectSessionCoordinator` / `p199p/yrq.java` / `p199p/C2406w.java`).
 class MusifyApp extends StatefulWidget {
@@ -55,6 +67,14 @@ class MusifyApp extends StatefulWidget {
   final AudioRoutePort? audioRoutePort;
   final ScrollSitaRepository? scrollSitaRepository;
   final LyricsRepository? lyricsRepository;
+  final ContextPlayerVideoCoordinator? videoCoordinator;
+  final VideoSurfaceManager? videoSurfaceManager;
+  final VideoDisablingController? videoDisablingController;
+  final BetamaxPipBridge? pipBridge;
+  final BetamaxPipStateController? pipStateController;
+  final BetamaxOrientationBridge? orientationBridge;
+  final CanvasPlaybackController? canvasPlaybackController;
+  final VideoSwitchController? videoSwitchController;
 
   const MusifyApp({
     super.key,
@@ -67,6 +87,14 @@ class MusifyApp extends StatefulWidget {
     this.audioRoutePort,
     this.scrollSitaRepository,
     this.lyricsRepository,
+    this.videoCoordinator,
+    this.videoSurfaceManager,
+    this.videoDisablingController,
+    this.pipBridge,
+    this.pipStateController,
+    this.orientationBridge,
+    this.canvasPlaybackController,
+    this.videoSwitchController,
   });
 
   @override
@@ -77,6 +105,21 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
   AuthBloc? _authBloc;
   ConnectSessionCoordinator? _connectSessionCoordinator;
   VaultCoordinator? _vaultCoordinator;
+  PlayerQueueBloc? _boundQueueBloc;
+  ConnectMobiusController? _boundConnectController;
+  ContextPlayerVideoCoordinator? _videoCoordinator;
+  VideoSurfaceManager? _videoSurfaceManager;
+  VideoDisablingController? _videoDisablingController;
+  BetamaxPipBridge? _pipBridge;
+  BetamaxPipStateController? _pipStateController;
+  BetamaxOrientationBridge? _orientationBridge;
+  CanvasPlaybackController? _canvasPlaybackController;
+  VideoSwitchController? _videoSwitchController;
+  BetamaxPlayer? _boundActiveVideoPlayer;
+  StreamSubscription<PipRemoteAction>? _pipRemoteActionSub;
+  BetamaxPipParams? _lastPipParams;
+  AppLifecycleState _lastLifecycleState = AppLifecycleState.resumed;
+
   final GlobalKey _materialAppKey = GlobalKey();
   final ValueNotifier<ConnectMobiusController?> _connectControllerNotifier =
       ValueNotifier<ConnectMobiusController?>(null);
@@ -155,6 +198,86 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
     return null;
   }
 
+  ContextPlayerVideoCoordinator? _resolveVideoCoordinator() {
+    if (widget.videoCoordinator case final external?) {
+      return external;
+    }
+    if (getIt.isRegistered<ContextPlayerVideoCoordinator>()) {
+      return getIt<ContextPlayerVideoCoordinator>();
+    }
+    return null;
+  }
+
+  VideoSurfaceManager? _resolveVideoSurfaceManager() {
+    if (widget.videoSurfaceManager case final external?) {
+      return external;
+    }
+    if (getIt.isRegistered<VideoSurfaceManager>()) {
+      return getIt<VideoSurfaceManager>();
+    }
+    return null;
+  }
+
+  VideoDisablingController? _resolveVideoDisablingController() {
+    if (widget.videoDisablingController case final external?) {
+      return external;
+    }
+    if (getIt.isRegistered<VideoDisablingController>()) {
+      return getIt<VideoDisablingController>();
+    }
+    return null;
+  }
+
+  BetamaxPipBridge? _resolvePipBridge() {
+    if (widget.pipBridge case final external?) {
+      return external;
+    }
+    if (getIt.isRegistered<BetamaxPipBridge>()) {
+      return getIt<BetamaxPipBridge>();
+    }
+    return null;
+  }
+
+  BetamaxPipStateController? _resolvePipStateController() {
+    if (widget.pipStateController case final external?) {
+      return external;
+    }
+    if (getIt.isRegistered<BetamaxPipStateController>()) {
+      return getIt<BetamaxPipStateController>();
+    }
+    return null;
+  }
+
+  BetamaxOrientationBridge? _resolveOrientationBridge() {
+    if (widget.orientationBridge case final external?) {
+      return external;
+    }
+    if (getIt.isRegistered<BetamaxOrientationBridge>()) {
+      return getIt<BetamaxOrientationBridge>();
+    }
+    return null;
+  }
+
+  CanvasPlaybackController? _resolveCanvasPlaybackController() {
+    if (widget.canvasPlaybackController case final external?) {
+      return external;
+    }
+    if (getIt.isRegistered<CanvasPlaybackController>()) {
+      return getIt<CanvasPlaybackController>();
+    }
+    return null;
+  }
+
+  VideoSwitchController? _resolveVideoSwitchController() {
+    if (widget.videoSwitchController case final external?) {
+      return external;
+    }
+    if (getIt.isRegistered<VideoSwitchController>()) {
+      return getIt<VideoSwitchController>();
+    }
+    return null;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -167,6 +290,7 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
     if (!identical(_connectControllerNotifier.value, initialConnectController)) {
       _connectControllerNotifier.value = initialConnectController;
     }
+    _bindConnectControllerListener(initialConnectController);
 
     // Bind auth-gated Connect lifecycle coordinator instead of starting
     // native Connect prematurely before authentication succeeds.
@@ -201,6 +325,265 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
     }
     if (getIt.isRegistered<VaultSessionBloc>()) {
       getIt<VaultSessionBloc>().add(const VaultInitializeRequested());
+    }
+
+    _bindVideoSubsystems();
+  }
+
+  void _bindVideoSubsystems() {
+    _videoSurfaceManager = _resolveVideoSurfaceManager();
+    _videoDisablingController = _resolveVideoDisablingController();
+    _pipBridge = _resolvePipBridge();
+    _orientationBridge = _resolveOrientationBridge();
+    _canvasPlaybackController = _resolveCanvasPlaybackController();
+    _videoSwitchController = _resolveVideoSwitchController();
+
+    final nextCoordinator = _resolveVideoCoordinator();
+    if (!identical(_videoCoordinator, nextCoordinator)) {
+      _videoCoordinator?.activePlayerListenable.removeListener(
+        _onActiveVideoPlayerChanged,
+      );
+      _videoCoordinator = nextCoordinator;
+      if (nextCoordinator != null) {
+        nextCoordinator.activePlayerListenable.addListener(
+          _onActiveVideoPlayerChanged,
+        );
+        if (!nextCoordinator.isStarted) {
+          unawaited(nextCoordinator.start());
+        }
+      }
+      _rebindActiveVideoPlayer(nextCoordinator?.activePlayer);
+    }
+
+    final nextPipController = _resolvePipStateController();
+    if (!identical(_pipStateController, nextPipController)) {
+      _pipStateController?.isInPipListenable.removeListener(_onPipModeChanged);
+      final existingSub = _pipRemoteActionSub;
+      _pipRemoteActionSub = null;
+      if (existingSub != null) {
+        unawaited(existingSub.cancel());
+      }
+      _pipStateController = nextPipController;
+      if (nextPipController != null) {
+        nextPipController.isInPipListenable.addListener(_onPipModeChanged);
+        _pipRemoteActionSub = nextPipController.remoteActionStream.listen(
+          _handlePipRemoteAction,
+        );
+      }
+    }
+
+    final nextQueueBloc = getIt.isRegistered<PlayerQueueBloc>()
+        ? getIt<PlayerQueueBloc>()
+        : null;
+    if (!identical(_boundQueueBloc, nextQueueBloc)) {
+      _boundQueueBloc?.removeListener(_onQueueStateChanged);
+      _boundQueueBloc = nextQueueBloc;
+      nextQueueBloc?.addListener(_onQueueStateChanged);
+    }
+
+    _syncActiveTrackAndPipState();
+  }
+
+  void _bindConnectControllerListener(ConnectMobiusController? controller) {
+    if (identical(_boundConnectController, controller)) {
+      return;
+    }
+    _boundConnectController?.removeListener(_onConnectStateChanged);
+    _boundConnectController = controller;
+    controller?.addListener(_onConnectStateChanged);
+  }
+
+  void _rebindActiveVideoPlayer(BetamaxPlayer? player) {
+    if (identical(_boundActiveVideoPlayer, player)) {
+      return;
+    }
+    _boundActiveVideoPlayer?.videoSizeListenable.removeListener(
+      _onActiveVideoSizeChanged,
+    );
+    _boundActiveVideoPlayer = player;
+    player?.videoSizeListenable.addListener(_onActiveVideoSizeChanged);
+  }
+
+  void _onQueueStateChanged() {
+    _syncActiveTrackAndPipState();
+  }
+
+  void _onConnectStateChanged() {
+    _syncPipParams();
+  }
+
+  void _onActiveVideoPlayerChanged() {
+    _rebindActiveVideoPlayer(_videoCoordinator?.activePlayer);
+    _syncPipParams();
+  }
+
+  void _onActiveVideoSizeChanged() {
+    _syncPipParams();
+  }
+
+  void _onPipModeChanged() {
+    final isInPip = _pipStateController?.isInPip == true;
+    final isBackgrounded = !isInPip &&
+        (_lastLifecycleState == AppLifecycleState.paused ||
+            _lastLifecycleState == AppLifecycleState.hidden ||
+            _lastLifecycleState == AppLifecycleState.detached);
+    _videoDisablingController?.setAppBackgrounded(isBackgrounded);
+  }
+
+  void _syncActiveTrackAndPipState() {
+    final queueState = _boundQueueBloc?.state;
+    _videoDisablingController?.setCurrentTrack(queueState?.nowPlaying);
+    _syncPipParams();
+  }
+
+  void _syncPipParams() {
+    final bridge = _pipBridge;
+    if (bridge == null) {
+      return;
+    }
+
+    final queueState = _boundQueueBloc?.state;
+    final vm = NowPlayingViewModel.fromPlayerQueueState(queueState);
+    final connectCtrl = _connectControllerNotifier.value;
+    final isRemoteOutputActive = connectCtrl != null &&
+        _resolveConnectOutputStatusPolicy().isRemoteOutputActive(
+          connectCtrl.currentState,
+        );
+    final activePlayer = _videoCoordinator?.activePlayer;
+
+    final pipEnabled = vm.isVideoFirstMode &&
+        !vm.isVaultMasked &&
+        !vm.pipDisallowed &&
+        !isRemoteOutputActive &&
+        activePlayer != null;
+    final autoEnterEnabled = pipEnabled && vm.isPlaying;
+    final allowSeeking = !vm.isAdvertisement && vm.canSeek;
+    final (int ratioNum, int ratioDen) = _resolvePipAspectRatio(
+      activePlayer?.videoSizeListenable.value,
+    );
+
+    final nextParams = BetamaxPipParams(
+      enabled: pipEnabled,
+      autoEnterEnabled: autoEnterEnabled,
+      isPlaying: vm.isPlaying,
+      allowSeeking: allowSeeking,
+      aspectRatioNumerator: ratioNum,
+      aspectRatioDenominator: ratioDen,
+    );
+    if (_lastPipParams == nextParams) {
+      return;
+    }
+    _lastPipParams = nextParams;
+    unawaited(_dispatchPipParamsUpdate(bridge, nextParams));
+  }
+
+  Future<void> _dispatchPipParamsUpdate(
+    BetamaxPipBridge bridge,
+    BetamaxPipParams params,
+  ) async {
+    try {
+      await bridge.updateParams(params);
+    } on MissingPluginException catch (error) {
+      dev.log(
+        'MusifyApp: PiP channel unavailable on this platform: $error',
+        name: 'BetamaxPiP',
+      );
+    } on PlatformException catch (error, stackTrace) {
+      dev.log(
+        'MusifyApp: PiP updateParams failed: $error',
+        name: 'BetamaxPiP',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  static (int, int) _resolvePipAspectRatio(Size? videoSize) {
+    if (videoSize == null ||
+        !videoSize.width.isFinite ||
+        !videoSize.height.isFinite ||
+        videoSize.width <= 0.0 ||
+        videoSize.height <= 0.0) {
+      return (16, 9);
+    }
+    final ratio = videoSize.width / videoSize.height;
+    // Android PictureInPictureParams restricts aspect ratio to [1/2.39, 2.39].
+    if (ratio < 0.42 || ratio > 2.39) {
+      return (16, 9);
+    }
+    final num = videoSize.width.round();
+    final den = videoSize.height.round();
+    if (num <= 0 || den <= 0) {
+      return (16, 9);
+    }
+    return (num, den);
+  }
+
+  void _handlePipRemoteAction(PipRemoteAction action) {
+    final queueBloc = _boundQueueBloc;
+    final controlClient = getIt.isRegistered<ContextPlayerControlClient>()
+        ? getIt<ContextPlayerControlClient>()
+        : null;
+
+    switch (action) {
+      case PipRemoteAction.play:
+        if (controlClient != null) {
+          unawaited(controlClient.resume(ResumeCommand.create()));
+        } else if (queueBloc != null && !queueBloc.state.isPlaying) {
+          queueBloc.dispatch(const TogglePlayPauseEvent());
+        }
+      case PipRemoteAction.pause:
+        if (controlClient != null) {
+          unawaited(controlClient.pause(PauseCommand.create()));
+        } else if (queueBloc != null && queueBloc.state.isPlaying) {
+          queueBloc.dispatch(const TogglePlayPauseEvent());
+        }
+      case PipRemoteAction.seekBack15:
+        _dispatchPipRelativeSeek(
+          deltaMs: -15000,
+          queueBloc: queueBloc,
+          controlClient: controlClient,
+        );
+      case PipRemoteAction.seekForward15:
+        _dispatchPipRelativeSeek(
+          deltaMs: 15000,
+          queueBloc: queueBloc,
+          controlClient: controlClient,
+        );
+    }
+  }
+
+  void _dispatchPipRelativeSeek({
+    required int deltaMs,
+    required PlayerQueueBloc? queueBloc,
+    required ContextPlayerControlClient? controlClient,
+  }) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final int currentMs = switch (queueBloc) {
+      final bloc? => bloc.state.positionAt(nowMs),
+      null => switch (_boundActiveVideoPlayer?.activeSession?.positionMs) {
+          final pos? => pos,
+          null => 0,
+        },
+    };
+    final int durationMs = switch (queueBloc) {
+      final bloc? => bloc.state.durationMs,
+      null => switch (_boundActiveVideoPlayer?.activeSession?.durationMs) {
+          final dur? => dur,
+          null => 0,
+        },
+    };
+    final int rawTarget = math.max(0, currentMs + deltaMs);
+    final int targetMs = durationMs > 0 && rawTarget > durationMs
+        ? durationMs
+        : rawTarget;
+
+    if (queueBloc != null) {
+      queueBloc.dispatch(
+        SeekToPositionEvent(Duration(milliseconds: targetMs)),
+      );
+    } else if (controlClient != null) {
+      unawaited(controlClient.seekToPosition(targetMs));
     }
   }
 
@@ -237,6 +620,7 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
       if (!identical(_connectControllerNotifier.value, resolved)) {
         _connectControllerNotifier.value = resolved;
       }
+      _bindConnectControllerListener(resolved);
     }
     if (widget.connectSessionCoordinator !=
         oldWidget.connectSessionCoordinator) {
@@ -251,10 +635,38 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
         }
       }
     }
+    if (widget.videoCoordinator != oldWidget.videoCoordinator ||
+        widget.videoSurfaceManager != oldWidget.videoSurfaceManager ||
+        widget.videoDisablingController != oldWidget.videoDisablingController ||
+        widget.pipBridge != oldWidget.pipBridge ||
+        widget.pipStateController != oldWidget.pipStateController ||
+        widget.orientationBridge != oldWidget.orientationBridge ||
+        widget.canvasPlaybackController != oldWidget.canvasPlaybackController ||
+        widget.videoSwitchController != oldWidget.videoSwitchController) {
+      _bindVideoSubsystems();
+    }
   }
 
   @override
   void dispose() {
+    _boundConnectController?.removeListener(_onConnectStateChanged);
+    _boundConnectController = null;
+    _boundQueueBloc?.removeListener(_onQueueStateChanged);
+    _boundQueueBloc = null;
+    _boundActiveVideoPlayer?.videoSizeListenable.removeListener(
+      _onActiveVideoSizeChanged,
+    );
+    _boundActiveVideoPlayer = null;
+    _videoCoordinator?.activePlayerListenable.removeListener(
+      _onActiveVideoPlayerChanged,
+    );
+    _videoCoordinator = null;
+    _pipStateController?.isInPipListenable.removeListener(_onPipModeChanged);
+    _pipStateController = null;
+    if (_pipRemoteActionSub case final sub?) {
+      _pipRemoteActionSub = null;
+      unawaited(sub.cancel());
+    }
     _connectSessionCoordinator?.detachAuthBloc();
     _connectSessionCoordinator = null;
     if (_authBloc case final authBloc?) {
@@ -269,7 +681,21 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _lastLifecycleState = state;
     _vaultCoordinator?.onAppLifecycleStateChanged(state);
+
+    final isInPip = _pipStateController?.isInPip == true;
+    final isBackgrounded = !isInPip &&
+        (state == AppLifecycleState.paused ||
+            state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.detached);
+    _videoDisablingController?.setAppBackgrounded(isBackgrounded);
+
+    if (_canvasPlaybackController case final canvasController?) {
+      unawaited(
+        canvasController.setAppForeground(state == AppLifecycleState.resumed),
+      );
+    }
   }
 
   @override
@@ -278,6 +704,33 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
     if (authBloc == null) {
       throw StateError('MusifyApp AuthBloc was not initialized in initState');
     }
+
+    final videoCoordinator = _videoCoordinator;
+    final videoSurfaceManager = _videoSurfaceManager;
+    final videoDisablingController = _videoDisablingController;
+    final pipBridge = _pipBridge;
+    final pipStateController = _pipStateController;
+    final orientationBridge = _orientationBridge;
+    final canvasPlaybackController = _canvasPlaybackController;
+    final videoSwitchController = _videoSwitchController;
+
+    final TransitionBuilder? pipBuilder =
+        (pipStateController != null &&
+                videoCoordinator != null &&
+                videoSurfaceManager != null)
+            ? (BuildContext context, Widget? child) {
+                return _AppPipOverlayHost(
+                  videoCoordinator: videoCoordinator,
+                  surfaceManager: videoSurfaceManager,
+                  pipStateController: pipStateController,
+                  queueBloc: _boundQueueBloc,
+                  child: switch (child) {
+                    final content? => content,
+                    null => const SizedBox.shrink(),
+                  },
+                );
+              }
+            : null;
 
     final Widget themedApp = MaterialApp(
       key: _materialAppKey,
@@ -288,6 +741,7 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
       scrollBehavior: const AppScrollBehavior(),
       navigatorObservers: _navigatorObservers,
       onGenerateRoute: VaultRoutes.onGenerateRoute,
+      builder: pipBuilder,
       home: ValueListenableBuilder<ConnectMobiusController?>(
         valueListenable: _connectControllerNotifier,
         builder: (
@@ -334,6 +788,38 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
         RepositoryProvider<ConnectOutputStatusPolicy>.value(
           value: outputStatusPolicy,
         ),
+        if (videoCoordinator != null)
+          RepositoryProvider<ContextPlayerVideoCoordinator>.value(
+            value: videoCoordinator,
+          ),
+        if (videoSurfaceManager != null)
+          RepositoryProvider<VideoSurfaceManager>.value(
+            value: videoSurfaceManager,
+          ),
+        if (videoDisablingController != null)
+          RepositoryProvider<VideoDisablingController>.value(
+            value: videoDisablingController,
+          ),
+        if (pipBridge != null)
+          RepositoryProvider<BetamaxPipBridge>.value(
+            value: pipBridge,
+          ),
+        if (pipStateController != null)
+          RepositoryProvider<BetamaxPipStateController>.value(
+            value: pipStateController,
+          ),
+        if (orientationBridge != null)
+          RepositoryProvider<BetamaxOrientationBridge>.value(
+            value: orientationBridge,
+          ),
+        if (canvasPlaybackController != null)
+          RepositoryProvider<CanvasPlaybackController>.value(
+            value: canvasPlaybackController,
+          ),
+        if (videoSwitchController != null)
+          RepositoryProvider<VideoSwitchController>.value(
+            value: videoSwitchController,
+          ),
         if (scrollSitaRepository case final repo?)
           RepositoryProvider<ScrollSitaRepository>.value(
             value: repo,
@@ -441,6 +927,73 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
         ],
         child: app,
       ),
+    );
+  }
+}
+
+/// Root Picture-in-Picture overlay wrapper that tracks the active [BetamaxPlayer]
+/// and [PlayerQueueBloc] state without rebuilding the underlying [Navigator] tree.
+class _AppPipOverlayHost extends StatelessWidget {
+  const _AppPipOverlayHost({
+    required this.videoCoordinator,
+    required this.surfaceManager,
+    required this.pipStateController,
+    required this.queueBloc,
+    required this.child,
+  });
+
+  final ContextPlayerVideoCoordinator videoCoordinator;
+  final VideoSurfaceManager surfaceManager;
+  final BetamaxPipStateController pipStateController;
+  final PlayerQueueBloc? queueBloc;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<BetamaxPlayer?>(
+      valueListenable: videoCoordinator.activePlayerListenable,
+      child: child,
+      builder: (
+        BuildContext context,
+        BetamaxPlayer? activePlayer,
+        Widget? stableChild,
+      ) {
+        final content = switch (stableChild) {
+          final w? => w,
+          null => const SizedBox.shrink(),
+        };
+        if (activePlayer == null) {
+          return content;
+        }
+        final bloc = queueBloc;
+        if (bloc == null) {
+          return PipVideoOverlay(
+            player: activePlayer,
+            surfaceManager: surfaceManager,
+            isInPipListenable: pipStateController.isInPipListenable,
+            child: content,
+          );
+        }
+        return ValueListenableBuilder<PlayerQueueState>(
+          valueListenable: bloc,
+          child: content,
+          builder: (
+            BuildContext context,
+            PlayerQueueState queueState,
+            Widget? innerChild,
+          ) {
+            final vm = NowPlayingViewModel.fromPlayerQueueState(queueState);
+            return PipVideoOverlay(
+              player: activePlayer,
+              surfaceManager: surfaceManager,
+              isInPipListenable: pipStateController.isInPipListenable,
+              isAdvertisement: vm.isAdvertisement,
+              isVaultMasked: vm.isVaultMasked,
+              child: innerChild,
+            );
+          },
+        );
+      },
     );
   }
 }

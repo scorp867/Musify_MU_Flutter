@@ -64,6 +64,10 @@ final class VideoDisablingController implements VideoSurfaceManagerListener {
 
   bool get isBackgrounded => _isBackgroundedNotifier.value;
 
+  bool get isVideoPodcastLocalSwitchEnabled => _videoPodcastLocalSwitch;
+
+  bool get isVideoPodcastDataSaverEnabled => _videoPodcastDataSaver;
+
   /// Updates the currently playing [ContextTrack] to evaluate mixed-track podcast rules
   /// (`media.type == 'mixed'`) and `video_rendering_enabled`.
   void setCurrentTrack(ContextTrack? track) {
@@ -153,6 +157,10 @@ final class VideoDisablingController implements VideoSurfaceManagerListener {
     _isBackgroundedNotifier.value = isBackgrounded;
     _backgroundedStreamController.add(isBackgrounded);
   }
+
+  /// Alias for [setBackgrounded] invoked by app lifecycle observers.
+  void setAppBackgrounded(bool isBackgrounded) =>
+      setBackgrounded(isBackgrounded);
 
   @override
   void onSurfaceRegistered(VideoSurfaceEntry entry) {
