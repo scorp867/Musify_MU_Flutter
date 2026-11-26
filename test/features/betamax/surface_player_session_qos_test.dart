@@ -1,5 +1,9 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:musify_mu/features/betamax/betamax.dart';
 
 import 'betamax_fakes.dart';
@@ -347,6 +351,120 @@ void main() {
       await player.dispose();
       surfaceManager.dispose();
       await bridge.close();
+    });
+
+    test('forwards live auth and client-profile headers into Widevine DRM license plan', () async {
+      final bridge = FakeBetamaxPlatformBridge();
+      final surfaceManager = VideoSurfaceManager();
+      final keyId = base64Encode(List<int>.generate(16, (i) => i + 1));
+      final mockHttp = MockClient((request) async {
+        final manifestJson = <String, Object?>{
+          'contents': <Object?>[
+            <String, Object?>{
+              'segment_length': 4,
+              'start_time_millis': 0,
+              'end_time_millis': 60000,
+              'video_profiles': <Object?>[
+                <String, Object?>{
+                  'id': 101,
+                  'bitrate': 1200000,
+                  'codec': 'avc1.64001f',
+                  'resolution': 720,
+                  'width': 1280,
+                  'height': 720,
+                  'mime_type': 'video/mp4',
+                  'key_id': keyId,
+                  'file_type': 'mp4',
+                  'max_bitrate': 1500000,
+                  'encryption_indices': <int>[0],
+                },
+              ],
+              'audio_profiles': <Object?>[
+                <String, Object?>{
+                  'id': 201,
+                  'bitrate': 128000,
+                  'codec': 'mp4a.40.2',
+                  'mime_type': 'audio/mp4',
+                  'key_id': keyId,
+                  'file_type': 'm4a',
+                  'max_bitrate': 160000,
+                  'encryption_indices': <int>[0],
+                },
+              ],
+              'encryption_infos': <Object?>[
+                <String, Object?>{
+                  'key_system': 'widevine',
+                  'encryption_scheme': 'cenc/cbcs',
+                  'license_server_endpoint': '/widevine-license/v1/video/license',
+                },
+              ],
+            },
+          ],
+          'start_time_millis': 0,
+          'end_time_millis': 60000,
+          'base_urls': <String>['https://video-fa.scdn.co/v1/'],
+          'initialization_template': 'init-{{profile_id}}.{{file_type}}',
+          'segment_template': 'seg-{{profile_id}}-{{segment_timestamp}}.{{file_type}}',
+        };
+        return http.Response(jsonEncode(manifestJson), 200);
+      });
+
+      final manifestClient = SpotifyManifestClient(
+        httpClient: mockHttp,
+        authHeaderProvider: () async => const BetamaxAuthCredentials(
+          accessToken: 'live-oauth-token',
+          clientToken: 'live-client-token',
+          additionalHeaders: <String, String>{
+            'User-Agent': 'Spotify/9.0.0 Android/34',
+            'app-platform': 'Android',
+            'spotify-app-version': '9.0.0',
+          },
+        ),
+      );
+
+      final player = BetamaxPlayer(
+        slotId: 'drm-slot',
+        bridge: bridge,
+        surfaceManager: surfaceManager,
+        manifestClient: manifestClient,
+      );
+
+      final playable = Playable.create(
+        media: PlayableMedia(uri: 'spotify-video://abc123manifest'),
+        featureOrigin: 'context-player',
+      );
+      await player.play(playable, PlayOptions());
+
+      final loadCall = bridge.callsFor('loadMedia', slotId: 'drm-slot').single;
+      final mediaPlan = loadCall.args['mediaPlan'] as SpotifyAdaptiveMediaPlan;
+      final drm = mediaPlan.drm;
+      expect(drm, isNotNull);
+      expect(drm?.forceL3, isTrue);
+      expect(
+        drm?.videoLicenseUrl,
+        'https://spclient.wg.spotify.com/widevine-license/v1/video/license',
+      );
+      expect(
+        drm?.audioLicenseUrl,
+        'https://spclient.wg.spotify.com/widevine-license/v1/audio/license',
+      );
+      expect(drm?.headers['Authorization'], 'Bearer live-oauth-token');
+      expect(drm?.headers['client-token'], 'live-client-token');
+      expect(drm?.headers['User-Agent'], 'Spotify/9.0.0 Android/34');
+      expect(drm?.headers['app-platform'], 'Android');
+      expect(drm?.headers['spotify-app-version'], '9.0.0');
+
+      final channelMap = mediaPlan.toMethodChannelMap();
+      expect(channelMap['sourceType'], 'spotify_adaptive');
+      final channelDrm = channelMap['drm'] as Map<String, Object?>;
+      final channelHeaders = channelDrm['headers'] as Map<String, Object?>;
+      expect(channelHeaders['Authorization'], 'Bearer live-oauth-token');
+      expect(channelHeaders['client-token'], 'live-client-token');
+
+      await player.dispose();
+      surfaceManager.dispose();
+      await bridge.close();
+      mockHttp.close();
     });
   });
 

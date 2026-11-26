@@ -332,6 +332,75 @@ void main() {
       expect(req.headers['X-rid'], '123456781234123412341234567890ab');
     });
 
+    test('forwards client profile headers, retries once on 401, and supplies live DRM headers', () async {
+      var attempt = 0;
+      final httpClient = FakeHttpClient((req) async {
+        attempt += 1;
+        if (attempt == 1) {
+          return http.Response('{"error":"expired"}', 401);
+        }
+        return http.Response(jsonEncode(_sampleManifestJson()), 200);
+      });
+      var refreshCalls = 0;
+      final client = SpotifyManifestClient(
+        httpClient: httpClient,
+        authHeaderProvider: () async => const BetamaxAuthCredentials(
+          accessToken: 'stale-token',
+          clientToken: 'ctok-1',
+          additionalHeaders: <String, String>{
+            'User-Agent': 'Spotify/9.0.0 Android/34',
+            'app-platform': 'Android',
+            'spotify-app-version': '9.0.0',
+          },
+        ),
+        refreshAuthHeaderProvider: () async {
+          refreshCalls += 1;
+          return const BetamaxAuthCredentials(
+            accessToken: 'fresh-token',
+            clientToken: 'ctok-2',
+            additionalHeaders: <String, String>{
+              'User-Agent': 'Spotify/9.0.0 Android/34',
+              'app-platform': 'Android',
+              'spotify-app-version': '9.0.0',
+            },
+          );
+        },
+        requestIdGenerator: () => 'req-$attempt',
+      );
+
+      final manifest = await client.fetchManifest('spotify-video://src401');
+      expect(manifest.durationMillis, 120000);
+      expect(refreshCalls, 1);
+      expect(httpClient.recordedRequests, hasLength(2));
+      expect(
+        httpClient.recordedRequests[0].headers['Authorization'],
+        'Bearer stale-token',
+      );
+      expect(
+        httpClient.recordedRequests[0].headers['User-Agent'],
+        'Spotify/9.0.0 Android/34',
+      );
+      expect(
+        httpClient.recordedRequests[0].headers['app-platform'],
+        'Android',
+      );
+      expect(
+        httpClient.recordedRequests[1].headers['Authorization'],
+        'Bearer fresh-token',
+      );
+      expect(
+        httpClient.recordedRequests[1].headers['client-token'],
+        'ctok-2',
+      );
+
+      final drmHeaders = await client.resolveAuthHeaders();
+      expect(drmHeaders['Authorization'], 'Bearer stale-token');
+      expect(drmHeaders['client-token'], 'ctok-1');
+      expect(drmHeaders['User-Agent'], 'Spotify/9.0.0 Android/34');
+      expect(drmHeaders['app-platform'], 'Android');
+      expect(drmHeaders['spotify-app-version'], '9.0.0');
+    });
+
     test('maps t5f0 reason codes, HTTP statuses, timeouts, socket errors, and cancel', () async {
       expect(
         SpotifyManifestClient.mapHttpFailure(

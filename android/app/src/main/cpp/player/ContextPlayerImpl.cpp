@@ -3742,6 +3742,8 @@ bool ContextPlayerImpl::handle_video_switch_signal(bool switch_to_video) {
     std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
     std::optional<rendering::VideoStartContext> video_start_ctx;
     context_view::Entry track_to_play;
+    std::string pending_assoc_video_uri;
+    bool defer_start_until_manifest = false;
     int64_t handover_pos_ms = 0;
     bool handover_paused = false;
     uint64_t sync_token = 0;
@@ -3822,13 +3824,28 @@ bool ContextPlayerImpl::handle_video_switch_signal(bool switch_to_video) {
                     current_track_->metadata["music_video_original_track_uid"] =
                         music_video_node_.original_track_uid;
 
-                    const std::string assoc_video =
+                    std::string assoc_video =
                         meta_value_or_empty(*current_track_, "associated_video_id");
+                    const std::string assoc_video_uri =
+                        meta_value_or_empty(*current_track_, "video_association");
+                    if (assoc_video.empty() &&
+                        !assoc_video_uri.empty() &&
+                        track_info_provider_ != nullptr) {
+                        if (const auto cached_vid = track_info_provider_->getCached(assoc_video_uri);
+                            cached_vid.has_value() && !cached_vid->video_manifest_id.empty()) {
+                            assoc_video = cached_vid->video_manifest_id;
+                            current_track_->metadata["associated_video_id"] = assoc_video;
+                        }
+                    }
                     if (!assoc_video.empty()) {
                         current_track_->metadata["media.manifest_id"] = assoc_video;
                         music_video_node_.video_gid = assoc_video;
-                        music_video_node_.associated_video =
-                            meta_value_or_empty(*current_track_, "video_association");
+                        music_video_node_.associated_video = assoc_video_uri;
+                    } else if (!assoc_video_uri.empty() &&
+                               meta_value_or_empty(*current_track_, "media.manifest_id").empty()) {
+                        pending_assoc_video_uri = assoc_video_uri;
+                        defer_start_until_manifest = true;
+                        music_video_node_.associated_video = assoc_video_uri;
                     }
 
                     modes_["media"] = "video";
@@ -3868,12 +3885,14 @@ bool ContextPlayerImpl::handle_video_switch_signal(bool switch_to_video) {
                 bump_queue_revision_locked();
 
                 track_to_play = *current_track_;
-                video_start_ctx = build_video_start_context_locked(
-                    track_to_play,
-                    switch_to_video ? "switched_to_video" : "switched_to_audio");
-                if (tp) {
-                    sync_token = ++next_player_sync_token_;
-                    pending_player_sync_token_ = sync_token;
+                if (!defer_start_until_manifest) {
+                    video_start_ctx = build_video_start_context_locked(
+                        track_to_play,
+                        switch_to_video ? "switched_to_video" : "switched_to_audio");
+                    if (tp) {
+                        sync_token = ++next_player_sync_token_;
+                        pending_player_sync_token_ = sync_token;
+                    }
                 }
 
                 emit_state_locked(false);
@@ -3898,6 +3917,14 @@ bool ContextPlayerImpl::handle_video_switch_signal(bool switch_to_video) {
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
+    if (defer_start_until_manifest) {
+        if (track_info_provider_ != nullptr && !pending_assoc_video_uri.empty()) {
+            track_info_provider_->requestResolution(
+                pending_assoc_video_uri,
+                network::AcquisitionIntent::InteractivePlayback);
+        }
+        return true;
+    }
     if (tp) {
         if (cosmos && video_start_ctx.has_value()) {
             cosmos->setNextStartContext(std::move(*video_start_ctx));
@@ -4274,8 +4301,18 @@ bool ContextPlayerImpl::apply_track_info_locked(
     }
 
     // Video & Canvas metadata propagation (`PlaybackTrait.video`, `TrackV4.original_video`,
-    // `EpisodeV4.video`, `CanvasV1`, `VideoAssociations`).
-    set_if_missing("media.type", info.media_type);
+    // `EpisodeV4.video`, `CanvasV1`, `VideoAssociations`, `AudioAssociations`).
+    if (!info.media_type.empty()) {
+        auto mt_it = track.metadata.find("media.type");
+        const bool should_upgrade_media_type =
+            (mt_it == track.metadata.end() || mt_it->second.empty()) ||
+            (mt_it->second == "audio" &&
+             (info.media_type == "mixed" || info.media_type == "video"));
+        if (should_upgrade_media_type) {
+            track.metadata["media.type"] = info.media_type;
+            changed = true;
+        }
+    }
     set_if_missing("media.manifest_id", info.video_manifest_id);
     set_if_missing("associated_video_id", info.associated_video_id);
     set_if_missing("video_association", info.video_association_uri);
@@ -4287,6 +4324,8 @@ bool ContextPlayerImpl::apply_track_info_locked(
     }
     if (info.has_allow_background_playback) {
         set_if_missing("is_backgroundable", info.allow_background_playback ? "true" : "false");
+    } else if (info.media_type == "mixed") {
+        set_if_missing("is_backgroundable", "true");
     }
     set_if_missing("canvas.url", info.canvas_url);
     set_if_missing("canvas.type", info.canvas_type);
@@ -4627,6 +4666,45 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
                         if (dur_it == current_track_->metadata.end() || dur_it->second.empty()) {
                             current_track_->metadata["duration"] = std::to_string(info.duration_ms);
                             current_changed = true;
+                        }
+                    }
+                } else if (const std::string assoc_uri =
+                               meta_value_or_empty(*current_track_, "video_association");
+                           !assoc_uri.empty()) {
+                    if (const auto ait = by_uri.find(assoc_uri);
+                        ait != by_uri.end() && !ait->second->video_manifest_id.empty()) {
+                        const std::string& resolved_vid_manifest = ait->second->video_manifest_id;
+                        if (meta_value_or_empty(*current_track_, "associated_video_id").empty()) {
+                            current_track_->metadata["associated_video_id"] = resolved_vid_manifest;
+                            current_changed = true;
+                        }
+                        const bool waiting_for_video_manifest =
+                            meta_value_or_empty(*current_track_, "track_player") == "video" &&
+                            meta_value_or_empty(*current_track_, "media.manifest_id").empty() &&
+                            playback_phase_ != SessionPlaybackPhase::Idle &&
+                            playback_phase_ != SessionPlaybackPhase::Halted;
+                        if (waiting_for_video_manifest) {
+                            current_track_->metadata["media.manifest_id"] = resolved_vid_manifest;
+                            music_video_node_.video_gid = resolved_vid_manifest;
+                            tp = track_player_;
+                            cosmos = cosmos_track_player_;
+                            if (tp && pending_player_sync_token_ == 0) {
+                                const int64_t live_pos = tp->getPosition();
+                                if (live_pos >= 0) position_ms_ = live_pos;
+                            }
+                            handover_pos_ms = position_ms_ > 0 ? position_ms_ : 0;
+                            handover_paused = is_phase_paused(playback_phase_);
+                            playback_id_ = generate_playback_id_32hex();
+                            handover_track = *current_track_;
+                            video_start_ctx = build_video_start_context_locked(
+                                handover_track,
+                                "switched_to_video");
+                            should_handover = true;
+                            current_changed = true;
+                            if (tp) {
+                                sync_token = ++next_player_sync_token_;
+                                pending_player_sync_token_ = sync_token;
+                            }
                         }
                     }
                 }

@@ -200,6 +200,7 @@ final class ContextPlayerVideoCoordinator {
     _deferredAppLoadCommand = null;
     _disablingController.setPlaybackDeferred(false);
     _disablingController.setCurrentTrack(null);
+    _disablingController.resetSurfaceTracking();
     _stopPositionTracker.reset();
     _markerTracker.clearAll();
     _currentSessionId = '';
@@ -354,7 +355,7 @@ final class ContextPlayerVideoCoordinator {
         await _pauseSibling(siblingPlayer);
         _setActivePlayer(targetPlayer);
         await targetPlayer.setVideoDisabled(
-          _disablingController.isVideoDisabled,
+          _disablingController.isHardVideoDisabled,
         );
         if (!command.initiallyPaused) {
           await targetPlayer.resume();
@@ -516,7 +517,9 @@ final class ContextPlayerVideoCoordinator {
 
     _markerTracker.setMarkersFromCommand(command);
 
-    await targetPlayer.setVideoDisabled(_disablingController.isVideoDisabled);
+    await targetPlayer.setVideoDisabled(
+      _disablingController.isHardVideoDisabled,
+    );
     await targetPlayer.setBackgrounded(_disablingController.isBackgrounded);
     await targetPlayer.setPlaybackSpeed(_configuredPlaybackSpeed);
     await targetPlayer.selectSubtitle(_configuredSubtitle);

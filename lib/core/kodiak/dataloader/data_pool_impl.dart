@@ -85,13 +85,14 @@ class DataPoolImpl implements DataPool {
 
   /// Kodiak extension kinds forwarded to native C++ `TrackInfoProvider`
   /// (`10` = `TRACK_V4`, `12` = `EPISODE_V4`, `16` = `CANVAS_V1`,
-  /// `85` = `ORIGINAL_VIDEO`, `99` = `VIDEO_ASSOCIATIONS`,
-  /// `212` = `PLAYBACK_TRAIT`).
+  /// `85` = `ORIGINAL_VIDEO`, `98` = `AUDIO_ASSOCIATIONS`,
+  /// `99` = `VIDEO_ASSOCIATIONS`, `212` = `PLAYBACK_TRAIT`).
   static const Set<int> _nativeSeededExtensionKinds = <int>{
     10,
     12,
     16,
     85,
+    98,
     99,
     212,
   };

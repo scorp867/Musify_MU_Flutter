@@ -482,7 +482,11 @@ final class PlaybackSession {
           : null;
       onSeekFrameResolverChanged?.call(_seekFrameResolver);
 
-      final adaptivePlan = _manifestParser.buildAdaptiveMediaPlan(manifest);
+      final drmHeaders = await client.resolveAuthHeaders();
+      final adaptivePlan = _manifestParser.buildAdaptiveMediaPlan(
+        manifest,
+        drmHeaders: drmHeaders,
+      );
       _availableSubtitles = List<Subtitle>.unmodifiable(
         adaptivePlan.subtitles.map(
           (track) => Subtitle(
@@ -498,9 +502,11 @@ final class PlaybackSession {
       return adaptivePlan;
     }
 
+    final spClientHeaders = await _resolveSpClientHeadersIfApplicable(uri);
+
     if (uri.contains('.m3u8')) {
       _playbackSource = isLive ? PlaybackSource.live : PlaybackSource.onDemand;
-      return HlsMediaPlan(url: uri);
+      return HlsMediaPlan(url: uri, headers: spClientHeaders);
     }
 
     if (uri.startsWith('file:') || uri.startsWith('content:')) {
@@ -509,7 +515,25 @@ final class PlaybackSession {
     }
 
     _playbackSource = isLive ? PlaybackSource.live : PlaybackSource.onDemand;
-    return ProgressiveMediaPlan(url: uri);
+    return ProgressiveMediaPlan(url: uri, headers: spClientHeaders);
+  }
+
+  Future<Map<String, String>> _resolveSpClientHeadersIfApplicable(
+    String uri,
+  ) async {
+    final client = _manifestClient;
+    if (client == null) {
+      return const <String, String>{};
+    }
+    final parsed = Uri.tryParse(uri);
+    final spClientHost = Uri.tryParse(_config.spClientBaseUrl)?.host;
+    if (parsed == null ||
+        spClientHost == null ||
+        spClientHost.isEmpty ||
+        parsed.host.toLowerCase() != spClientHost.toLowerCase()) {
+      return const <String, String>{};
+    }
+    return client.resolveAuthHeaders();
   }
 
   Future<void> _reconcileVideoDisabledState() async {

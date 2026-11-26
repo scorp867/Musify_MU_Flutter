@@ -641,11 +641,23 @@ Future<void> setupInjection() async {
       return SpotifyManifestClient(
         httpClient: client,
         authHeaderProvider: () async {
-          final credentials = await getIt<NativePlaybackSessionBridge>()
-              .getLiveAuthCredentials();
+          final bridge = getIt<NativePlaybackSessionBridge>();
+          final credentials = await bridge.getLiveAuthCredentials();
+          final profileHeaders = await bridge.getLiveClientProfileHeaders();
           return BetamaxAuthCredentials(
             accessToken: credentials.accessToken,
             clientToken: credentials.clientToken,
+            additionalHeaders: profileHeaders,
+          );
+        },
+        refreshAuthHeaderProvider: () async {
+          final bridge = getIt<NativePlaybackSessionBridge>();
+          final credentials = await bridge.refreshLiveAuthCredentials();
+          final profileHeaders = await bridge.getLiveClientProfileHeaders();
+          return BetamaxAuthCredentials(
+            accessToken: credentials.accessToken,
+            clientToken: credentials.clientToken,
+            additionalHeaders: profileHeaders,
           );
         },
         config: getIt<BetamaxConfig>(),

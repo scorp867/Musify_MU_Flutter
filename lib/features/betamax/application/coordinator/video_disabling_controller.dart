@@ -11,21 +11,23 @@ import '../surface/video_surface_manager.dart';
 ///
 /// Combines all 6 [VideoDisablingReason] signals and app foreground/background state
 /// into reactive [ValueListenable] and [Stream] outputs.
+///
+/// Mirrors `kmg1.java:38` (`f128373i = BehaviorSubject.createDefault(Boolean.TRUE)`):
+/// surface attachment defaults to expected/enabled before the first [VideoSurfaceView]
+/// mounts so initial foreground `START` commands never fail with
+/// `ERROR_AUDIO_ONLY_NOT_ALLOWED` prior to Flutter's first layout frame.
 final class VideoDisablingController implements VideoSurfaceManagerListener {
   VideoDisablingController({
     VideoSurfaceManager? surfaceManager,
     bool initialBackgrounded = false,
   }) : _surfaceManager = surfaceManager,
+       _hasObservedSurface =
+           surfaceManager != null && surfaceManager.hasRegisteredSurfaces,
        _isBackgroundedNotifier = ValueNotifier<bool>(initialBackgrounded),
        _availabilityNotifier = ValueNotifier<VideoAvailabilityState>(
-         surfaceManager != null && !surfaceManager.hasRegisteredSurfaces
-             ? VideoDisabled(const <VideoDisablingReason>{
-                 VideoDisablingReason.noSurfaceAttached,
-               })
-             : const VideoEnabled(),
+         const VideoEnabled(),
        ) {
     if (surfaceManager != null) {
-      _noSurfaceAttached = !surfaceManager.hasRegisteredSurfaces;
       surfaceManager.addListener(this);
     }
   }
@@ -39,6 +41,7 @@ final class VideoDisablingController implements VideoSurfaceManagerListener {
       StreamController<bool>.broadcast();
 
   ContextTrack? _currentTrack;
+  bool _hasObservedSurface;
   bool _playbackDeferred = false;
   bool _noSurfaceAttached = false;
   bool _driverDistractionMode = false;
@@ -57,6 +60,17 @@ final class VideoDisablingController implements VideoSurfaceManagerListener {
   VideoAvailabilityState get currentAvailability => _availabilityNotifier.value;
 
   bool get isVideoDisabled => _availabilityNotifier.value.isVideoDisabled;
+
+  /// Whether video is disabled by an explicit policy/context reason other than
+  /// transient [VideoDisablingReason.noSurfaceAttached] during foreground start.
+  bool get isHardVideoDisabled {
+    return switch (_availabilityNotifier.value) {
+      VideoEnabled() => false,
+      VideoDisabled(:final reasons) => reasons.any(
+        (reason) => reason != VideoDisablingReason.noSurfaceAttached,
+      ),
+    };
+  }
 
   ValueListenable<bool> get isBackgroundedListenable => _isBackgroundedNotifier;
 
@@ -189,12 +203,32 @@ final class VideoDisablingController implements VideoSurfaceManagerListener {
     unawaited(_backgroundedStreamController.close());
   }
 
+  /// Resets surface observation tracking during session teardown so the next
+  /// session starts cleanly per `kmg1.java:38` (`Boolean.TRUE`).
+  void resetSurfaceTracking() {
+    if (_isDisposed) {
+      return;
+    }
+    final manager = _surfaceManager;
+    final hasSurface = manager != null && manager.hasRegisteredSurfaces;
+    _hasObservedSurface = hasSurface;
+    if (_noSurfaceAttached) {
+      _noSurfaceAttached = false;
+      _recompute();
+    }
+  }
+
   void _syncSurfaceAttachment() {
     final manager = _surfaceManager;
     if (manager == null || _isDisposed) {
       return;
     }
-    setNoSurfaceAttached(!manager.hasRegisteredSurfaces);
+    if (manager.hasRegisteredSurfaces) {
+      _hasObservedSurface = true;
+      setNoSurfaceAttached(false);
+    } else if (_hasObservedSurface) {
+      setNoSurfaceAttached(true);
+    }
   }
 
   void _recompute() {

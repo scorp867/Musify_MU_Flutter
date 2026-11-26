@@ -300,13 +300,30 @@ void main() {
         surfaceManager: surfaceManager,
       );
 
-      // Starts disabled because no surface is attached
+      // Mirrors Spotify kmg1.java:38 (BehaviorSubject.createDefault(TRUE)):
+      // starts enabled before the first VideoSurfaceView mounts so initial
+      // foreground START never aborts with ERROR_AUDIO_ONLY_NOT_ALLOWED.
+      expect(controller.isVideoDisabled, isFalse);
+      expect(controller.currentAvailability, const VideoEnabled());
+
+      surfaceManager.registerSurface(
+        const VideoSurfaceEntry(
+          surfaceId: 'npv',
+          configuration: VideoSurfaceConfiguration.nowPlayingView,
+        ),
+      );
+      expect(controller.currentAvailability, const VideoEnabled());
+
+      // Once a surface has mounted and all surfaces later detach, noSurfaceAttached fires.
+      surfaceManager.unregisterSurface('npv');
       expect(controller.isVideoDisabled, isTrue);
+      expect(controller.isHardVideoDisabled, isFalse);
       expect(
         (controller.currentAvailability as VideoDisabled).reasons,
         contains(VideoDisablingReason.noSurfaceAttached),
       );
 
+      // Re-attaching a surface restores VideoEnabled cleanly.
       surfaceManager.registerSurface(
         const VideoSurfaceEntry(
           surfaceId: 'npv',
@@ -653,6 +670,62 @@ void main() {
       gateway.emitCommandMap(<String, Object?>{'type': 'PREFETCH_TRACKS'});
       gateway.emitCommandMap(<String, Object?>{'type': 'FUTURE_UNKNOWN_CMD'});
       await coordinator.idle;
+
+      await coordinator.dispose();
+      disablingController.dispose();
+      surfaceManager.dispose();
+      gateway.dispose();
+      await bridge.close();
+    });
+
+    test('starts non-backgroundable foreground video before any VideoSurfaceView mounts (kmg1.java:38)', () async {
+      final bridge = FakeBetamaxPlatformBridge();
+      final surfaceManager = VideoSurfaceManager();
+      // Intentionally register 0 surfaces to mirror first foreground START
+      // prior to Flutter mounting MiniPlayerVideoSlot / PlayerScreen.
+      final disablingController = VideoDisablingController(
+        surfaceManager: surfaceManager,
+      );
+      final gateway = FakeVideoPlayerCosmosGateway();
+      final factory = BetamaxPlayerFactory(
+        bridge: bridge,
+        surfaceManager: surfaceManager,
+      );
+      final coordinator = ContextPlayerVideoCoordinator(
+        gateway: gateway,
+        playerFactory: factory,
+        disablingController: disablingController,
+      );
+
+      await coordinator.start();
+      gateway.emitCommandMap(
+        _makeStartCommand(
+          playbackId: 'pb-mv-no-surface-yet',
+          trackUri: 'spotify:track:mv1',
+          isBackgroundable: false,
+        ),
+      );
+      await coordinator.idle;
+
+      expect(bridge.callsFor('loadMedia'), hasLength(1));
+      expect(gateway.postedAdvances, isEmpty);
+      expect(gateway.postedErrors, isEmpty);
+
+      // Once a VideoSurfaceView mounts later, it attaches seamlessly without reloading.
+      surfaceManager.registerSurface(
+        const VideoSurfaceEntry(
+          surfaceId: 'npv',
+          configuration: VideoSurfaceConfiguration.nowPlayingView,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      await coordinator.idle;
+
+      expect(bridge.callsFor('loadMedia'), hasLength(1));
+      expect(
+        coordinator.activePlayer?.attachedSurfaceListenable.value?.surfaceId,
+        'npv',
+      );
 
       await coordinator.dispose();
       disablingController.dispose();

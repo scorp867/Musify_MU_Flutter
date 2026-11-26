@@ -187,6 +187,7 @@ private:
     static bool parsePlaybackTraitWire(const uint8_t* data, size_t len, TrackInfo& target);
     static bool parseCanvasV1Wire(const uint8_t* data, size_t len, TrackInfo& target);
     static bool parseOriginalVideoWire(const uint8_t* data, size_t len, TrackInfo& target);
+    static bool parseAudioAssociationsWire(const uint8_t* data, size_t len, TrackInfo& target);
     static bool parseVideoAssociationsWire(const uint8_t* data, size_t len, TrackInfo& target);
 
     network::AuthSessionStore& auth_store_;

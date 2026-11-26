@@ -36,10 +36,12 @@ final class BetamaxAuthCredentials {
   const BetamaxAuthCredentials({
     required this.accessToken,
     this.clientToken,
+    this.additionalHeaders = const <String, String>{},
   });
 
   final String accessToken;
   final String? clientToken;
+  final Map<String, String> additionalHeaders;
 }
 
 /// HTTP manifest client mirroring `p199p.fs81` + `p199p.k4g` + `p199p.t5f0`.
@@ -47,17 +49,50 @@ final class SpotifyManifestClient {
   SpotifyManifestClient({
     required http.Client httpClient,
     required BetamaxAuthHeaderProvider authHeaderProvider,
+    BetamaxAuthHeaderProvider? refreshAuthHeaderProvider,
     BetamaxConfig config = const BetamaxConfig(),
     String Function()? requestIdGenerator,
   }) : _httpClient = httpClient,
        _authHeaderProvider = authHeaderProvider,
+       _refreshAuthHeaderProvider = refreshAuthHeaderProvider,
        _config = config,
        _requestIdGenerator = requestIdGenerator ?? _defaultRequestIdGenerator;
 
   final http.Client _httpClient;
   final BetamaxAuthHeaderProvider _authHeaderProvider;
+  final BetamaxAuthHeaderProvider? _refreshAuthHeaderProvider;
   final BetamaxConfig _config;
   final String Function() _requestIdGenerator;
+
+  /// Resolves live Spotify auth and client-profile headers for both manifest
+  /// and Widevine DRM license POST requests (`Authorization`, `client-token`,
+  /// `User-Agent`, `app-platform`, `spotify-app-version`).
+  Future<Map<String, String>> resolveAuthHeaders({
+    bool forceRefresh = false,
+  }) async {
+    final provider = forceRefresh && _refreshAuthHeaderProvider != null
+        ? _refreshAuthHeaderProvider
+        : _authHeaderProvider;
+    final credentials = await provider();
+    return _buildAuthHeaderMap(credentials);
+  }
+
+  Map<String, String> _buildAuthHeaderMap(BetamaxAuthCredentials credentials) {
+    final headers = <String, String>{};
+    for (final entry in credentials.additionalHeaders.entries) {
+      if (entry.key.isNotEmpty && entry.value.isNotEmpty) {
+        headers[entry.key] = entry.value;
+      }
+    }
+    if (credentials.accessToken.isNotEmpty) {
+      headers['Authorization'] = 'Bearer ${credentials.accessToken}';
+    }
+    final clientToken = credentials.clientToken;
+    if (clientToken != null && clientToken.isNotEmpty) {
+      headers['client-token'] = clientToken;
+    }
+    return headers;
+  }
 
   /// Exact `p199p.t5f0.f226024a` reason-string to [BetamaxErrorCode] map.
   static const Map<String, BetamaxErrorCode> reasonToErrorCode =
@@ -100,58 +135,76 @@ final class SpotifyManifestClient {
       );
     }
 
-    final requestId = _requestIdGenerator().replaceAll('-', '');
-    final clientToken = credentials.clientToken;
-    final headers = <String, String>{
-      'Authorization': 'Bearer ${credentials.accessToken}',
-      'Accept': 'application/json;charset=UTF-8',
-      'X-rid': requestId,
-      if (clientToken != null && clientToken.isNotEmpty)
-        'client-token': clientToken,
-    };
-
     final effectiveTimeout =
         timeout ?? Duration(milliseconds: _config.manifestRequestTimeoutMs);
 
-    final http.Response response;
-    try {
-      final requestFuture = _httpClient
-          .get(uri, headers: headers)
-          .timeout(effectiveTimeout);
+    Future<http.Response> executeRequest(
+      BetamaxAuthCredentials requestCredentials,
+    ) async {
+      final requestId = _requestIdGenerator().replaceAll('-', '');
+      final headers = <String, String>{
+        ..._buildAuthHeaderMap(requestCredentials),
+        'Accept': 'application/json;charset=UTF-8',
+        'X-rid': requestId,
+      };
+      try {
+        final requestFuture = _httpClient
+            .get(uri, headers: headers)
+            .timeout(effectiveTimeout);
 
-      if (cancelToken != null) {
-        response = await Future.any<http.Response>(<Future<http.Response>>[
-          requestFuture,
-          cancelToken.onCancel.then<http.Response>(
-            (_) => throw const ManifestLoadException(
-              errorCode: BetamaxErrorCode.errorPlaybackKilled,
-              message: 'Manifest request was cancelled while in flight',
+        if (cancelToken != null) {
+          return await Future.any<http.Response>(<Future<http.Response>>[
+            requestFuture,
+            cancelToken.onCancel.then<http.Response>(
+              (_) => throw const ManifestLoadException(
+                errorCode: BetamaxErrorCode.errorPlaybackKilled,
+                message: 'Manifest request was cancelled while in flight',
+              ),
             ),
-          ),
-        ]);
-      } else {
-        response = await requestFuture;
+          ]);
+        }
+        return await requestFuture;
+      } on ManifestLoadException {
+        rethrow;
+      } on TimeoutException catch (error) {
+        throw ManifestLoadException(
+          errorCode: BetamaxErrorCode.errorNetworkConnectionTimeout,
+          message:
+              'Manifest request timed out after ${effectiveTimeout.inMilliseconds}ms',
+          cause: error,
+        );
+      } on SocketException catch (error) {
+        throw ManifestLoadException(
+          errorCode: BetamaxErrorCode.errorNetworkConnectionFailed,
+          message: 'Manifest network connection failed: ${error.message}',
+          cause: error,
+        );
+      } on http.ClientException catch (error) {
+        throw ManifestLoadException(
+          errorCode: BetamaxErrorCode.errorNetworkConnectionFailed,
+          message: 'Manifest HTTP client failure: ${error.message}',
+          cause: error,
+        );
       }
-    } on ManifestLoadException {
-      rethrow;
-    } on TimeoutException catch (error) {
-      throw ManifestLoadException(
-        errorCode: BetamaxErrorCode.errorNetworkConnectionTimeout,
-        message: 'Manifest request timed out after ${effectiveTimeout.inMilliseconds}ms',
-        cause: error,
-      );
-    } on SocketException catch (error) {
-      throw ManifestLoadException(
-        errorCode: BetamaxErrorCode.errorNetworkConnectionFailed,
-        message: 'Manifest network connection failed: ${error.message}',
-        cause: error,
-      );
-    } on http.ClientException catch (error) {
-      throw ManifestLoadException(
-        errorCode: BetamaxErrorCode.errorNetworkConnectionFailed,
-        message: 'Manifest HTTP client failure: ${error.message}',
-        cause: error,
-      );
+    }
+
+    var response = await executeRequest(credentials);
+
+    if (response.statusCode == 401 && _refreshAuthHeaderProvider != null) {
+      if (cancelToken != null && cancelToken.isCancelled) {
+        throw const ManifestLoadException(
+          errorCode: BetamaxErrorCode.errorPlaybackKilled,
+          message: 'Manifest request was cancelled before 401 retry',
+        );
+      }
+      final refreshedCredentials = await _refreshAuthHeaderProvider();
+      if (cancelToken != null && cancelToken.isCancelled) {
+        throw const ManifestLoadException(
+          errorCode: BetamaxErrorCode.errorPlaybackKilled,
+          message: 'Manifest request was cancelled after 401 refresh',
+        );
+      }
+      response = await executeRequest(refreshedCredentials);
     }
 
     if (response.statusCode < 200 || response.statusCode >= 300) {

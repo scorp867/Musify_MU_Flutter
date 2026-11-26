@@ -135,8 +135,17 @@ final class _NativeSessionSnapshot {
 class NativePlaybackSessionBridge {
   /// Kodiak extension kinds forwarded to native C++ `musify_metadata_seed_extension`:
   /// `10` (`TRACK_V4`), `12` (`EPISODE_V4`), `16` (`CANVAS_V1`),
-  /// `85` (`ORIGINAL_VIDEO`), `99` (`VIDEO_ASSOCIATIONS`), `212` (`PLAYBACK_TRAIT`).
-  static const Set<int> seededExtensionKinds = <int>{10, 12, 16, 85, 99, 212};
+  /// `85` (`ORIGINAL_VIDEO`), `98` (`AUDIO_ASSOCIATIONS`),
+  /// `99` (`VIDEO_ASSOCIATIONS`), `212` (`PLAYBACK_TRAIT`).
+  static const Set<int> seededExtensionKinds = <int>{
+    10,
+    12,
+    16,
+    85,
+    98,
+    99,
+    212,
+  };
   final AuthSessionProvider _authSessionProvider;
   final SpotifyTokenStore _tokenStore;
   final RuntimeContext _runtimeContext;
@@ -748,6 +757,30 @@ class NativePlaybackSessionBridge {
       if (credentials.clientToken case final token? when token.isNotEmpty)
         'client-token': token,
     };
+  }
+
+  /// Returns live Spotify client profile headers (`User-Agent`, `app-platform`,
+  /// `spotify-app-version`) for Betamax spclient manifest and Widevine requests.
+  Future<Map<String, String>> getLiveClientProfileHeaders() async {
+    final profile = await _authSessionProvider.getActiveClientProfileConfig();
+    return <String, String>{
+      if (profile.userAgent.isNotEmpty) 'User-Agent': profile.userAgent,
+      if (profile.appPlatform.isNotEmpty) 'app-platform': profile.appPlatform,
+      if (profile.appVersion.isNotEmpty)
+        'spotify-app-version': profile.appVersion,
+    };
+  }
+
+  /// Forces an access-token refresh through the serialized auth mutex, syncs
+  /// native state, and returns the updated live credentials for Betamax 401 retry.
+  Future<({String accessToken, String? clientToken})>
+      refreshLiveAuthCredentials() async {
+    await _refreshMutex.lock(_authSessionProvider.refreshAccessToken);
+    await _authSessionProvider.getClientToken();
+    if (_lifecycle == _BridgeLifecycle.active) {
+      await _enqueueSync(() => _executeSyncSessionToNative(force: true));
+    }
+    return getLiveAuthCredentials();
   }
 
   void _seedExtensionToNative(
