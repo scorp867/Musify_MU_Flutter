@@ -18,6 +18,7 @@ enum class StorageResolveStatus : uint8_t {
     Unresolved = 0,
     Resolved = 1,
     Restricted = 2,
+    RateLimited = 3,
 };
 
 struct StorageResolveResult {
@@ -30,6 +31,10 @@ struct StorageResolveResult {
 
     [[nodiscard]] bool isRestricted() const noexcept {
         return status == StorageResolveStatus::Restricted;
+    }
+
+    [[nodiscard]] bool isRateLimited() const noexcept {
+        return status == StorageResolveStatus::RateLimited;
     }
 };
 

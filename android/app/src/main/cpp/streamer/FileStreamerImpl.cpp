@@ -250,6 +250,15 @@ std::optional<ResolvedFullStream> FileStreamerImpl::resolveFullTrackStream(
             candidate.file_id_hex,
             intent,
             cancel_pred);
+        if (sr.isRateLimited()) {
+            FS_LOGW("Aborting remaining storage-resolve candidates for %s after HTTP 429",
+                    info.uri.c_str());
+            return std::nullopt;
+        }
+        if (sr.isRestricted()) {
+            FS_LOGW("Track %s reported storage-resolve RESTRICTED", info.uri.c_str());
+            return std::nullopt;
+        }
         if (!sr.isResolved()) {
             continue;
         }

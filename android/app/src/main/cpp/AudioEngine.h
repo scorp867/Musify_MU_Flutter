@@ -284,7 +284,8 @@ private:
         const std::vector<uint8_t>& psshData,
         const std::string& licenseServerUrl,
         const std::string& authHeader,
-        const spotify::network::CancelPredicate& cancelPred = nullptr);
+        const spotify::network::CancelPredicate& cancelPred = nullptr,
+        int32_t* outHttpStatus = nullptr);
     void closeActiveDrmSession();
     void failSecondary(const std::shared_ptr<LoadSessionToken>& sessionToken,
                        const std::string& reason);

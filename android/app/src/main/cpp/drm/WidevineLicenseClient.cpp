@@ -3,6 +3,7 @@
 #include <android/log.h>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 
 #define WV_LOG_TAG "MusifyWidevineClient"
@@ -233,7 +234,21 @@ bool WidevineLicenseClient::ensureMediaDrmLocked() {
         WV_LOGE("AMediaDrm_createByUUID failed for Widevine");
         return false;
     }
-    WV_LOGI("Instantiated native NDK AMediaDrm for Widevine");
+    // Mirror Spotify gbu.java:57-58 and BetamaxDrmBridge.kt: force securityLevel="L3" so audio
+    // (C++ AMediaDrm) and video (Media3 FrameworkMediaDrm) present the same Widevine L3 client
+    // identity instead of alternating between L1 hardware TEE and L3 software certificates.
+    const char* current_level = nullptr;
+    const media_status_t lvl_st =
+        AMediaDrm_getPropertyString(media_drm_, "securityLevel", &current_level);
+    if (lvl_st != AMEDIA_OK || !current_level || std::strcmp(current_level, "L3") != 0) {
+        const media_status_t set_st =
+            AMediaDrm_setPropertyString(media_drm_, "securityLevel", "L3");
+        WV_LOGI("Instantiated native NDK AMediaDrm for Widevine (securityLevel %s -> L3, status=%d)",
+                (lvl_st == AMEDIA_OK && current_level) ? current_level : "unknown",
+                static_cast<int>(set_st));
+    } else {
+        WV_LOGI("Instantiated native NDK AMediaDrm for Widevine (securityLevel=L3)");
+    }
     return true;
 }
 
@@ -362,7 +377,11 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
     const std::string& auth_header,
     int max_retries,
     const network::CancelPredicate& cancel_pred,
-    MediaType media_type) {
+    MediaType media_type,
+    int32_t* out_http_status) {
+    if (out_http_status) {
+        *out_http_status = 0;
+    }
     if (pssh_bytes.empty()) {
         WV_LOGE("acquireStreamingSession called with empty PSSH bytes");
         return {};
@@ -499,6 +518,9 @@ std::vector<uint8_t> WidevineLicenseClient::acquireStreamingSession(
         }
 
         license_resp = executeLicensePost(license_url, auth_header, challenge, media_type);
+        if (out_http_status && license_resp.status_code > 0) {
+            *out_http_status = license_resp.status_code;
+        }
         permit.complete(license_resp.transport_ok
                             ? network::TransferOutcome::Success
                             : network::TransferOutcome::TransportFailure);
@@ -648,18 +670,21 @@ network::HttpResponse WidevineLicenseClient::executeLicensePost(
         license_url.empty() ? std::string(directFallbackUrlFor(media_type)) : license_url;
 
     const auto creds = auth_store_.snapshot();
+    const auto profile = auth_store_.client_profile();
     const bool has_store_token = !creds.access_token.empty();
 
     std::vector<std::pair<std::string, std::string>> headers = {
         {"Accept", "*/*"},
-        {"Origin", "https://open.spotify.com"},
-        {"Referer", "https://open.spotify.com/"},
-        {"Sec-Fetch-Dest", "empty"},
-        {"Sec-Fetch-Mode", "cors"},
-        {"Sec-Fetch-Site", "same-site"},
-        {"Priority", "u=4"},
-        {"TE", "trailers"},
     };
+    if (profile.send_origin_headers) {
+        headers.emplace_back("Origin", "https://open.spotify.com");
+        headers.emplace_back("Referer", "https://open.spotify.com/");
+        headers.emplace_back("Sec-Fetch-Dest", "empty");
+        headers.emplace_back("Sec-Fetch-Mode", "cors");
+        headers.emplace_back("Sec-Fetch-Site", "same-site");
+        headers.emplace_back("Priority", "u=4");
+        headers.emplace_back("TE", "trailers");
+    }
     appendExtraAuthHeaders(auth_header, has_store_token, headers);
 
     WV_LOGI("Executing native C++ Widevine license POST: url=%s challenge=%zu bytes",
@@ -675,8 +700,12 @@ network::HttpResponse WidevineLicenseClient::executeLicensePost(
         has_store_token);
 
     if (!resp.isSuccess()) {
-        WV_LOGE("Widevine license POST failed: status=%d transport_ok=%d body_len=%zu",
-                resp.status_code, resp.transport_ok ? 1 : 0, resp.body.size());
+        const std::string retry_after = resp.getHeader("retry-after");
+        WV_LOGE("Widevine license POST failed: status=%d retry_after=%s transport_ok=%d body_len=%zu",
+                resp.status_code,
+                retry_after.empty() ? "-" : retry_after.c_str(),
+                resp.transport_ok ? 1 : 0,
+                resp.body.size());
     } else {
         WV_LOGI("Widevine license POST succeeded: status=%d response=%zu bytes",
                 resp.status_code, resp.body.size());
@@ -766,7 +795,14 @@ std::string WidevineLicenseClient::resolveLicenseUrl(MediaType media_type) {
         }
 
         if (!resp.isSuccess() || resp.body.empty()) {
-            WV_LOGW("melody license_url HTTP %d from %s", resp.status_code, host);
+            const std::string retry_after = resp.getHeader("retry-after");
+            WV_LOGW("melody license_url HTTP %d (retry_after=%s) from %s",
+                    resp.status_code,
+                    retry_after.empty() ? "-" : retry_after.c_str(),
+                    host);
+            if (resp.status_code == 429) {
+                break;
+            }
             continue;
         }
 

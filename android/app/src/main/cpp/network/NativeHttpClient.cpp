@@ -1030,10 +1030,12 @@ HttpResponse NativeHttpClient::executeOnce(
     } else {
         const std::string ct_err = out.getHeader("client-token-error");
         const std::string grpc_st = out.getHeader("grpc-status");
-        NET_LOGW("%s %s -> status=%d latency=%lldms req_bytes=%zu resp_bytes=%zu grpc=%s ct_err=%s",
+        const std::string retry_after = out.getHeader("retry-after");
+        NET_LOGW("%s %s -> status=%d retry_after=%s latency=%lldms req_bytes=%zu resp_bytes=%zu grpc=%s ct_err=%s",
                  method.c_str(),
                  safe_url.c_str(),
                  static_cast<int>(out.status_code),
+                 retry_after.empty() ? "-" : retry_after.c_str(),
                  static_cast<long long>(elapsed_ms),
                  req_bytes,
                  out.body.size(),

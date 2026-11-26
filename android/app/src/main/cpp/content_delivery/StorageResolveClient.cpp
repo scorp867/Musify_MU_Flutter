@@ -96,6 +96,9 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
                    (cancel_pred && cancel_pred());
         };
 
+    constexpr int kMaxInteractiveAttempts = 3;
+    int interactive_attempts = 0;
+
     while (!effective_cancel_pred()) {
         auto permit = network::NativeTrafficController::instance().acquirePermit(
             priority,
@@ -116,6 +119,7 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
 
         network::TransferOutcome batch_outcome = network::TransferOutcome::TransportFailure;
         bool saw_unrecoverable_http = false;
+        bool saw_rate_limited = false;
         const char* hosts[2] = {kPrimarySpclient, kFallbackSpclient};
 
         for (const char* host : hosts) {
@@ -141,10 +145,22 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
             }
 
             if (!resp.isSuccess() || resp.body.empty()) {
-                SR_LOGW("storage-resolve HTTP %d from %s for %s",
-                        resp.status_code, host, file_id_hex.c_str());
-                if (resp.status_code == 400 || resp.status_code == 403 || resp.status_code == 404) {
+                const std::string retry_after = resp.getHeader("retry-after");
+                SR_LOGW("storage-resolve HTTP %d (retry_after=%s) from %s for %s",
+                        resp.status_code,
+                        retry_after.empty() ? "-" : retry_after.c_str(),
+                        host,
+                        file_id_hex.c_str());
+                if (resp.status_code == 429) {
+                    saw_rate_limited = true;
+                    break;
+                }
+                if (resp.status_code == 400 ||
+                    resp.status_code == 401 ||
+                    resp.status_code == 403 ||
+                    resp.status_code == 404) {
                     saw_unrecoverable_http = true;
+                    break;
                 }
                 continue;
             }
@@ -193,6 +209,10 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
 
         permit.complete(batch_outcome);
 
+        if (saw_rate_limited) {
+            result.status = StorageResolveStatus::RateLimited;
+            return result;
+        }
         if (intent == network::AcquisitionIntent::BackgroundPrefetch || saw_unrecoverable_http) {
             break;
         }
@@ -200,7 +220,14 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
             break;
         }
 
-        if (!network::NativeTrafficController::instance().waitForOnline(nullptr, effective_cancel_pred)) {
+        if (!network::NativeHttpClient::hasActiveNetworkRoute()) {
+            if (!network::NativeTrafficController::instance().waitForOnline(nullptr, effective_cancel_pred)) {
+                break;
+            }
+            continue;
+        }
+
+        if (++interactive_attempts >= kMaxInteractiveAttempts) {
             break;
         }
 

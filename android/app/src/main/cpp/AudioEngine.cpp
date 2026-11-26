@@ -792,15 +792,20 @@ EngineStatus AudioEngine::loadEncryptedStream(const char* url,
     const std::string authHeaderStr = authHeader ? std::string(authHeader) : std::string();
 
     // Launch Widevine license acquisition concurrently with MP4 header fetch when URL carries a 40-hex fileId.
-    std::future<AMediaCrypto*> parallelCryptoFuture;
+    std::future<std::pair<AMediaCrypto*, int32_t>> parallelCryptoFuture;
+    std::vector<uint8_t> attemptedParallelPssh;
     {
         std::vector<uint8_t> derivedPssh;
         if (HttpMediaDataSource::deriveWidevinePsshFromUrl(primaryUrlStr.c_str(), derivedPssh, 0x63626373) &&
             !derivedPssh.empty()) {
+            attemptedParallelPssh = derivedPssh;
             parallelCryptoFuture = std::async(
                 std::launch::async,
                 [this, derivedPssh = std::move(derivedPssh), licenseUrlStr, authHeaderStr, cancelPred]() {
-                    return acquireWidevineCrypto(derivedPssh, licenseUrlStr, authHeaderStr, cancelPred);
+                    int32_t httpStatus = 0;
+                    AMediaCrypto* c = acquireWidevineCrypto(
+                        derivedPssh, licenseUrlStr, authHeaderStr, cancelPred, &httpStatus);
+                    return std::make_pair(c, httpStatus);
                 });
         }
     }
@@ -827,7 +832,7 @@ EngineStatus AudioEngine::loadEncryptedStream(const char* url,
 
     if (sessionToken->isCancelled()) {
         if (parallelCryptoFuture.valid()) {
-            if (AMediaCrypto* unusedCrypto = parallelCryptoFuture.get()) {
+            if (AMediaCrypto* unusedCrypto = parallelCryptoFuture.get().first) {
                 AMediaCrypto_delete(unusedCrypto);
             }
         }
@@ -838,7 +843,7 @@ EngineStatus AudioEngine::loadEncryptedStream(const char* url,
 
     if (status != EngineStatus::Ok) {
         if (parallelCryptoFuture.valid()) {
-            if (AMediaCrypto* unusedCrypto = parallelCryptoFuture.get()) {
+            if (AMediaCrypto* unusedCrypto = parallelCryptoFuture.get().first) {
                 AMediaCrypto_delete(unusedCrypto);
             }
         }
@@ -857,7 +862,7 @@ EngineStatus AudioEngine::loadEncryptedStream(const char* url,
 
     if (mSampleRate <= 0 || mSourceChannelCount <= 0) {
         if (parallelCryptoFuture.valid()) {
-            if (AMediaCrypto* unusedCrypto = parallelCryptoFuture.get()) {
+            if (AMediaCrypto* unusedCrypto = parallelCryptoFuture.get().first) {
                 AMediaCrypto_delete(unusedCrypto);
             }
         }
@@ -872,8 +877,11 @@ EngineStatus AudioEngine::loadEncryptedStream(const char* url,
     notifyStateChanged(mState.load(std::memory_order_acquire));
 
     AMediaCrypto* crypto = nullptr;
+    int32_t parallelHttpStatus = 0;
     if (parallelCryptoFuture.valid()) {
-        crypto = parallelCryptoFuture.get();
+        const auto res = parallelCryptoFuture.get();
+        crypto = res.first;
+        parallelHttpStatus = res.second;
     }
 
     if (sessionToken->isCancelled()) {
@@ -885,7 +893,11 @@ EngineStatus AudioEngine::loadEncryptedStream(const char* url,
         return EngineStatus::ErrorIO;
     }
 
-    if (!crypto && (source->hasWidevinePssh() || !licenseUrlStr.empty())) {
+    const bool parallelNonRetryableHttp =
+        parallelHttpStatus == 429 ||
+        (parallelHttpStatus >= 400 && parallelHttpStatus < 500 && parallelHttpStatus != 408);
+
+    if (!crypto && !parallelNonRetryableHttp && (source->hasWidevinePssh() || !licenseUrlStr.empty())) {
         LOGI("Encrypted stream requires Widevine DRM key exchange (licenseUrl=%s)",
              licenseServerUrl ? licenseServerUrl : "null");
         std::vector<uint8_t> psshData = source->getPsshBytes();
@@ -900,7 +912,9 @@ EngineStatus AudioEngine::loadEncryptedStream(const char* url,
             (void)HttpMediaDataSource::deriveWidevinePsshFromUrl(primaryUrlStr.c_str(), psshData, protectionScheme);
         }
 
-        crypto = acquireWidevineCrypto(psshData, licenseUrlStr, authHeaderStr, cancelPred);
+        if (attemptedParallelPssh.empty() || psshData != attemptedParallelPssh) {
+            crypto = acquireWidevineCrypto(psshData, licenseUrlStr, authHeaderStr, cancelPred);
+        }
     }
 
     if (sessionToken->isCancelled()) {
@@ -1109,15 +1123,20 @@ void AudioEngine::secondaryWorkerFunc(std::shared_ptr<LoadSessionToken> sessionT
     const auto cancelPred = sessionToken->asCancelPredicate();
 
     // Launch Widevine license exchange in parallel with MP4 header download when PSSH is derivable from URL.
-    std::future<AMediaCrypto*> parallelCryptoFuture;
+    std::future<std::pair<AMediaCrypto*, int32_t>> parallelCryptoFuture;
+    std::vector<uint8_t> attemptedParallelPssh;
     if (!licenseServerUrl.empty() || !authHeader.empty()) {
         std::vector<uint8_t> derivedPssh;
         if (HttpMediaDataSource::deriveWidevinePsshFromUrl(secondaryUrl.c_str(), derivedPssh, 0x63626373) &&
             !derivedPssh.empty()) {
+            attemptedParallelPssh = derivedPssh;
             parallelCryptoFuture = std::async(
                 std::launch::async,
                 [this, derivedPssh = std::move(derivedPssh), licenseServerUrl, authHeader, cancelPred]() {
-                    return acquireWidevineCrypto(derivedPssh, licenseServerUrl, authHeader, cancelPred);
+                    int32_t httpStatus = 0;
+                    AMediaCrypto* c = acquireWidevineCrypto(
+                        derivedPssh, licenseServerUrl, authHeader, cancelPred, &httpStatus);
+                    return std::make_pair(c, httpStatus);
                 });
         }
     }
@@ -1130,8 +1149,11 @@ void AudioEngine::secondaryWorkerFunc(std::shared_ptr<LoadSessionToken> sessionT
     sessionToken->bindOpeningSource(nullptr);
 
     AMediaCrypto* crypto = nullptr;
+    int32_t parallelHttpStatus = 0;
     if (parallelCryptoFuture.valid()) {
-        crypto = parallelCryptoFuture.get();
+        const auto res = parallelCryptoFuture.get();
+        crypto = res.first;
+        parallelHttpStatus = res.second;
     }
 
     if (sessionToken->isCancelled()) {
@@ -1162,7 +1184,11 @@ void AudioEngine::secondaryWorkerFunc(std::shared_ptr<LoadSessionToken> sessionT
         notifyStateChanged(mState.load(std::memory_order_acquire));
     }
 
-    if (!crypto && (secSource->hasWidevinePssh() || !licenseServerUrl.empty())) {
+    const bool parallelNonRetryableHttp =
+        parallelHttpStatus == 429 ||
+        (parallelHttpStatus >= 400 && parallelHttpStatus < 500 && parallelHttpStatus != 408);
+
+    if (!crypto && !parallelNonRetryableHttp && (secSource->hasWidevinePssh() || !licenseServerUrl.empty())) {
         LOGI("Secondary source requires Widevine DRM key exchange (licenseUrl=%s)", licenseServerUrl.c_str());
         std::vector<uint8_t> psshData = secSource->getPsshBytes();
         if (psshData.empty()) {
@@ -1179,7 +1205,9 @@ void AudioEngine::secondaryWorkerFunc(std::shared_ptr<LoadSessionToken> sessionT
             (void)HttpMediaDataSource::deriveWidevinePsshFromUrl(secondaryUrl.c_str(), psshData, protectionScheme);
         }
 
-        crypto = acquireWidevineCrypto(psshData, licenseServerUrl, authHeader, cancelPred);
+        if (attemptedParallelPssh.empty() || psshData != attemptedParallelPssh) {
+            crypto = acquireWidevineCrypto(psshData, licenseServerUrl, authHeader, cancelPred);
+        }
     }
 
     if (secSource->hasWidevinePssh() || !licenseServerUrl.empty()) {
@@ -1306,7 +1334,11 @@ AMediaCrypto* AudioEngine::acquireWidevineCrypto(
     const std::vector<uint8_t>& psshData,
     const std::string& licenseServerUrl,
     const std::string& authHeader,
-    const spotify::network::CancelPredicate& cancelPred) {
+    const spotify::network::CancelPredicate& cancelPred,
+    int32_t* outHttpStatus) {
+    if (outHttpStatus) {
+        *outHttpStatus = 0;
+    }
     if (psshData.empty()) {
         LOGE("Cannot acquire Widevine crypto: empty PSSH data");
         return nullptr;
@@ -1318,7 +1350,9 @@ AMediaCrypto* AudioEngine::acquireWidevineCrypto(
             licenseServerUrl,
             authHeader,
             3,
-            cancelPred);
+            cancelPred,
+            spotify::drm::MediaType::Audio,
+            outHttpStatus);
     if (sessionId.empty()) {
         LOGE("WidevineLicenseClient::acquireStreamingSession returned empty sessionId");
         return nullptr;

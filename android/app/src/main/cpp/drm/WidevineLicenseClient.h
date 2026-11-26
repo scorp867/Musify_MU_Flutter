@@ -63,7 +63,8 @@ public:
         const std::string& auth_header,
         int max_retries = 3,
         const network::CancelPredicate& cancel_pred = nullptr,
-        MediaType media_type = MediaType::Audio);
+        MediaType media_type = MediaType::Audio,
+        int32_t* out_http_status = nullptr);
 
     /// Explicitly closes a specific `AMediaDrm` session and removes it from the LRU cache.
     void closeSession(const std::vector<uint8_t>& session_id);
