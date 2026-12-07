@@ -48,3 +48,37 @@ app.*.map.json
 /android/app/release
 
 /.agents
+
+# Local research, reverse-engineering, and planning artifacts
+/.taste-skill/
+/vault/
+/frida_hooks/
+/cache/
+/android/build/
+Frida_Output.txt
+frida_output_classes
+dealer_payload_officialspotify
+dealer_payload_ourapp
+/design-system/
+design_system.md
+PROJECT.md
+STRICT_PROMPT.md
+REPLICATION_STATE.md
+ConnectState_Replication_Prompt.md
+skills-lock.json
+rootAVD
+run_vivo.sh
+test.dart
+test_casita.dart
+cpp-audio-seek-ttfa-refactor.md
+cpp-full-audio-pipeline-migration.md
+cpp-network-queue-and-offline-ux-plan.md
+dual-decoder-drm-engine.md
+native-http-timeline-fix.md
+network-redesign.md
+settings-mutation-audit.md
+vault-artwork-perf.md
+vault-core-screens-figma-redesign.md
+vault-remaining-areas-figma-redesign.md
+vault-settings-figma-redesign.md
+vault-state-investigation.md
