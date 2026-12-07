@@ -89,6 +89,15 @@ add_library(musify_audio SHARED
     content_delivery/HeadFileManager.cpp
     content_delivery/StorageResolveClient.cpp
     drm/WidevineLicenseClient.cpp
+    crypto/Aes128Ctr.cpp
+    crypto/TrackDecryptor.cpp
+    crypto/keymachine/DispatchOperators.cpp
+    crypto/keymachine/KeyMachine.cpp
+    crypto/keymachine/LeafOperators.cpp
+    crypto/keymachine/Mixer.cpp
+    crypto/keymachine/NamedOperators.cpp
+    crypto/keymachine/Operator.cpp
+    crypto/keymachine/StageOperators.cpp
     streamer/FileStreamerImpl.cpp
     rendering/CoreAudioTrackPlayer.cpp
     rendering/AudioTrackPlayer.cpp
@@ -121,6 +130,8 @@ add_library(musify_audio SHARED
 
 target_include_directories(musify_audio PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/crypto
+    ${CMAKE_CURRENT_SOURCE_DIR}/crypto/keymachine
     ${DART_SDK_INCLUDE}
 )
 
