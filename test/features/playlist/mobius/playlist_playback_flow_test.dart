@@ -1,5 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:musify_mu/features/home_feed/domain/models/traits/cover_image.dart';
 import 'package:musify_mu/features/player/data/queue/context_track_extensions.dart';
+import 'package:musify_mu/features/playlist/presentation/extensions/track_item_metadata_presentation.dart';
 import 'package:musify_mu/features/player/domain/models/context_track.dart';
 import 'package:musify_mu/features/playlist/application/mobius/playlist_mobius_types.dart';
 import 'package:musify_mu/features/playlist/domain/models/playlist_entity.dart';
@@ -84,7 +86,7 @@ void main() {
           uri: 'spotify:track:espresso',
           artists: ['Sabrina Carpenter'],
           albumName: 'Short n\' Sweet',
-          albumCovers: ['https://example.com/cover.jpg'],
+          albumCoverImage: CoverImage(defaultUrl: 'https://example.com/cover.jpg'),
           durationMs: 175000,
           isExplicit: true,
         ),

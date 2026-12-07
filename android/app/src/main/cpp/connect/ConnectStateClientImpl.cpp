@@ -379,6 +379,36 @@ std::string ConnectStateClientImpl::local_device_id() const {
     return local_device_id_;
 }
 
+void ConnectStateClientImpl::set_outbound_updates_blocked(bool blocked) {
+    const bool previous =
+        outbound_updates_blocked_.exchange(blocked, std::memory_order_acq_rel);
+    if (blocked) {
+        cancel_pending_put_states();
+        if (!previous) {
+            CONNECT_LOGI("ConnectStateClientImpl: outbound connect-state PUT/POST updates blocked");
+        }
+    } else if (previous) {
+        CONNECT_LOGI("ConnectStateClientImpl: outbound connect-state PUT/POST updates unblocked");
+    }
+}
+
+bool ConnectStateClientImpl::outbound_updates_blocked() const noexcept {
+    return outbound_updates_blocked_.load(std::memory_order_acquire);
+}
+
+void ConnectStateClientImpl::cancel_pending_put_states() {
+    {
+        std::lock_guard<std::mutex> lock(pending_ctx_mutex_);
+        pending_backoff_put_state_ = {};
+        pending_volume_put_state_ = {};
+        pending_player_put_state_ = {};
+        pending_volume_meta_by_key_.clear();
+    }
+    backoff_.reset();
+    volume_throttler_.reset();
+    schedule_timer_wake();
+}
+
 void ConnectStateClientImpl::set_cluster_callback(ClusterCallback callback) {
     std::lock_guard<std::mutex> lock(callback_mutex_);
     cluster_callback_ = std::move(callback);
@@ -422,6 +452,17 @@ bool ConnectStateClientImpl::acquire_connect_headers(
 
 network::HttpResponse ConnectStateClientImpl::dispatch_http(
     const HttpRequestSpec& spec) const {
+    if (outbound_updates_blocked() && spec.method != "DELETE") {
+        CONNECT_LOGI(
+            "ConnectStateClientImpl::dispatch_http blocked %s during Vault isolation",
+            spec.method.c_str());
+        network::HttpResponse blocked_resp{};
+        blocked_resp.transport_ok = false;
+        blocked_resp.status_code = 0;
+        const std::string_view msg = "Blocked during Vault playback isolation";
+        blocked_resp.body.assign(msg.begin(), msg.end());
+        return blocked_resp;
+    }
     if (!transport_fn_) {
         return network::HttpResponse{};
     }
@@ -443,6 +484,21 @@ PutStateResult ConnectStateClientImpl::put_state(
     const std::string& device_id,
     const PutStateRequest& request,
     bool wake_devices) {
+    if (outbound_updates_blocked()) {
+        CONNECT_LOGI(
+            "put_state suppressed (reason=%u): Vault playback isolation active",
+            static_cast<unsigned int>(request.put_state_reason));
+        return PutStateResult{
+            .ok = true,
+            .deferred = false,
+            .http_status = 0,
+            .grpc_status = {},
+            .retry_after_ms = 0,
+            .error_code = BackoffErrorCode::kNone,
+            .error_message = {},
+            .cluster = std::nullopt,
+        };
+    }
     if (device_id.empty()) {
         CONNECT_LOGW("put_state rejected: device_id is empty");
         return PutStateResult{
@@ -556,6 +612,21 @@ PutStateResult ConnectStateClientImpl::execute_put_state_immediate(
     const std::string& device_id,
     const PutStateRequest& request,
     bool wake_devices) {
+    if (outbound_updates_blocked()) {
+        CONNECT_LOGI(
+            "execute_put_state_immediate suppressed (reason=%u): Vault playback isolation active",
+            static_cast<unsigned int>(request.put_state_reason));
+        return PutStateResult{
+            .ok = true,
+            .deferred = false,
+            .http_status = 0,
+            .grpc_status = {},
+            .retry_after_ms = 0,
+            .error_code = BackoffErrorCode::kNone,
+            .error_message = {},
+            .cluster = std::nullopt,
+        };
+    }
     std::vector<std::pair<std::string, std::string>> headers;
     if (!acquire_connect_headers(headers)) {
         CONNECT_LOGW("execute_put_state_immediate aborted: missing X-Spotify-Connection-Id");

@@ -20,6 +20,7 @@ import '../../../domain/models/context_track.dart';
 import '../../../domain/models/player_queue.dart';
 import '../../../domain/models/player_state.dart';
 import '../../../domain/models/restrictions.dart';
+import '../../../domain/policies/spotify_track_eligibility_policy.dart';
 
 /// 1:1 replica of Spotify Mobius Queue Model (`ehx0.java`).
 ///
@@ -242,6 +243,14 @@ class QueueModel extends Equatable {
 
   /// Current duration as Duration.
   Duration get currentDuration => Duration(milliseconds: trackDurationMs);
+
+  /// Whether Connect device manager UI and remote actions are disabled because
+  /// the active session context (or active track) belongs to the Private Vault.
+  bool get isVaultContextActive =>
+      SpotifyTrackEligibilityPolicy.isVaultConnectDisabled(
+        playerState: playerState,
+        currentTrack: nowPlaying,
+      );
 
   /// Whether skipping to next track is permitted by restrictions.
   bool get canSkipNext {

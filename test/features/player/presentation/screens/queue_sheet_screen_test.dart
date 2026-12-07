@@ -1,6 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:musify_mu/features/player/application/queue/player_queue_bloc.dart';
+import 'package:musify_mu/features/player/domain/models/context_track.dart';
+import 'package:musify_mu/features/player/domain/models/player_queue.dart';
 import 'package:musify_mu/features/player/presentation/screens/queue_sheet_screen.dart';
+import 'package:musify_mu/features/player/presentation/widgets/queue_track_row.dart';
 
 void main() {
   group('QueueSheetScreen Tap Animations & Transitions', () {
@@ -183,5 +187,70 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pump(const Duration(milliseconds: 50));
     });
+
+    testWidgets(
+      'Live PlayerQueueMobiusController mode dispatches ClearQueueEvent immediately and uses non-indexed ValueKeys',
+      (tester) async {
+        final controller = PlayerQueueMobiusController(
+          initialModel: const QueueModel(isLoading: false),
+        );
+        addTearDown(() => controller.close());
+
+        final q1 = ContextTrack.builder('spotify:track:q1')
+            .uid('uid_q1')
+            .provider('queue')
+            .metadata(const {
+              ContextTrackMetadata.keyTitle: 'Live Queued 1',
+              ContextTrackMetadata.keyArtistName: 'Artist Q',
+              ContextTrackMetadata.keyIsQueued: 'true',
+            })
+            .build();
+        final c1 = ContextTrack.builder('spotify:track:c1')
+            .uid('uid_c1')
+            .provider('context')
+            .metadata(const {
+              ContextTrackMetadata.keyTitle: 'Live Context 1',
+              ContextTrackMetadata.keyArtistName: 'Artist C',
+            })
+            .build();
+
+        controller.dispatch(
+          QueueUpdatedEvent(
+            PlayerQueue(
+              revision: '1',
+              nextTracks: [q1, c1],
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: QueueSheetScreen(bloc: controller),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Row ValueKeys must never embed positional _0 / _1 suffix.
+        final rowWidgets =
+            tester.widgetList<QueueTrackRow>(find.byType(QueueTrackRow)).toList();
+        expect(rowWidgets.length, equals(2));
+        final firstKeyStr = rowWidgets[0].key.toString();
+        expect(firstKeyStr.contains('uid_q1'), isTrue);
+        expect(RegExp(r"_\d+'\]>$").hasMatch(firstKeyStr), isFalse);
+
+        // Tapping Clear dispatches ClearQueueEvent immediately on frame 0
+        // without waiting 375ms.
+        await tester.tap(find.text('Clear'));
+        await tester.pump();
+        expect(controller.state.userQueue, isEmpty);
+        expect(controller.state.contextTracks.map((t) => t.uid), equals(['uid_c1']));
+
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('Live Queued 1'), findsNothing);
+        expect(find.text('Live Context 1'), findsOneWidget);
+      },
+    );
   });
 }

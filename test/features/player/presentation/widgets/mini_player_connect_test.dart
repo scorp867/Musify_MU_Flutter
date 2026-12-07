@@ -28,8 +28,12 @@ import 'package:musify_mu/features/connect/presentation/icons/connect_encore_ico
 import 'package:musify_mu/features/connect/presentation/screens/device_picker_sheet.dart';
 import 'package:musify_mu/features/connect/presentation/theme/connect_encore_theme.dart';
 import 'package:musify_mu/features/connect/presentation/widgets/connect_state_icon.dart';
+import 'package:musify_mu/features/player/application/queue/player_queue_bloc.dart';
 import 'package:musify_mu/features/player/application/scroll/now_playing_scroll_bloc.dart';
 import 'package:musify_mu/features/player/data/esperanto/esperanto_transport.dart';
+import 'package:musify_mu/features/player/domain/models/context_track.dart';
+import 'package:musify_mu/features/player/domain/models/play_origin.dart';
+import 'package:musify_mu/features/player/domain/models/player_state.dart';
 import 'package:musify_mu/features/player/presentation/screens/player_screen.dart';
 import 'package:musify_mu/features/player/presentation/widgets/mini_player.dart';
 
@@ -1003,6 +1007,85 @@ void main() {
           }
           expect(tester.takeException(), isNull);
         }
+      },
+    );
+
+    testWidgets(
+      'MiniPlayer greys out and disables Connect button in Vault context even when playing a normal queued Spotify track',
+      (tester) async {
+        final harness = _MiniPlayerConnectHarness();
+        addTearDown(() => tester.runAsync(harness.dispose));
+        final queueController = PlayerQueueMobiusController(
+          initialModel: const QueueModel(isLoading: false),
+        );
+        addTearDown(() => queueController.close());
+
+        final normalQueuedTrack =
+            ContextTrack.builder('spotify:track:3ySVdXje5nm31d7vL3jNV3')
+                .uid('q_pub_1')
+                .provider('queue')
+                .metadata(const {
+                  ContextTrackMetadata.keyTitle: 'Public Queued Song',
+                  ContextTrackMetadata.keyArtistName: 'Public Artist',
+                  ContextTrackMetadata.keyIsQueued: 'true',
+                })
+                .build();
+
+        queueController.dispatch(
+          PlayerStateChangedEvent(
+            PlayerState(
+              contextUri: 'spotify:internal:vault-playlist:vault_pl_1',
+              contextMetadata: const {'is_vault_context': 'true'},
+              playOrigin: const PlayOrigin(featureIdentifier: 'vault_playlist'),
+              track: normalQueuedTrack,
+              isPlaying: true,
+              isPaused: false,
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark,
+            home: Scaffold(
+              body: MiniPlayer(
+                queueBloc: queueController,
+                connectController: harness.controller,
+              ),
+            ),
+          ),
+        );
+
+        harness.emitCluster(
+          selfActive: false,
+          remoteName: 'Living Room Speaker',
+          remoteActive: true,
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final connectButtonFinder = find.byKey(
+          const ValueKey<String>('mini_player_connect_button'),
+        );
+        expect(connectButtonFinder, findsOneWidget);
+
+        final iconWidget = tester.widget<ConnectStateIcon>(
+          find.descendant(
+            of: connectButtonFinder,
+            matching: find.byType(ConnectStateIcon),
+          ),
+        );
+        expect(iconWidget.iconState, isA<ConnectIconDisabled>());
+        expect(find.text('Living Room Speaker'), findsNothing);
+        expect(
+          find.byKey(const ValueKey<String>('mini_player_two_line_local_mode')),
+          findsOneWidget,
+        );
+
+        await tester.tap(connectButtonFinder);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byType(DevicePickerSheet), findsNothing);
       },
     );
   });

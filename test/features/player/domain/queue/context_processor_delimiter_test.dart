@@ -25,7 +25,7 @@ import 'package:musify_mu/features/player/domain/models/player_queue.dart';
 
 void main() {
   group('Spotify 1:1 ContextProcessor & Delimiter Queue Pagination Tests', () {
-    test('ContextTrack.isDelimiter recognizes spotify:delimiter and spotify:meta:delimiter (1:1 liborbit.so 0x13bd38c)', () {
+    test('ContextTrack.isDelimiter recognizes spotify:delimiter and spotify:meta:delimiter (1:1 lo.so 0x13bd38c)', () {
       final delimiter1 = ContextTrack.builder('spotify:delimiter').uid('0').build();
       final delimiter2 = ContextTrack.builder('spotify:meta:delimiter').uid('0').build();
       final normalTrack = ContextTrack.builder('spotify:track:123').uid('123').build();

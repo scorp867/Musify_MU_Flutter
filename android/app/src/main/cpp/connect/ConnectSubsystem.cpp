@@ -384,6 +384,10 @@ int32_t ConnectSubsystem::start(const DeviceInfo& initial_device) {
                      devices_.local_device_id().c_str());
         return kStartOk;
     }
+    const auto initial_snap = player_.snapshot_for_connect();
+    const bool initial_vault =
+        player_.playback_origin() == player::PlaybackOrigin::kLocal &&
+        player::SpotifyPlaybackPolicy::is_vault_snapshot(initial_snap);
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (running_) {
@@ -391,6 +395,8 @@ int32_t ConnectSubsystem::start(const DeviceInfo& initial_device) {
         }
         running_ = true;
         local_active_ = false;
+        vault_isolated_ = initial_vault;
+        pending_vault_server_delete_ = initial_vault;
         last_cluster_active_device_id_.clear();
         clock_skew_ms_ = 0;
         last_needs_state_updates_ = false;
@@ -398,6 +404,7 @@ int32_t ConnectSubsystem::start(const DeviceInfo& initial_device) {
         was_playing_ = false;
         started_playing_at_ms_ = 0;
     }
+    client_.set_outbound_updates_blocked(initial_vault);
     needs_teardown_ = true;
 
     DeviceInfo normalized_device = initial_device;
@@ -525,6 +532,7 @@ void ConnectSubsystem::stop() {
         std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
         if (needs_teardown_) {
             const bool was_local_active = is_local_active();
+            const bool was_vault_isolated = is_vault_mode_active();
             const std::string local_id = devices_.local_device_id();
             const bool has_conn_id = !client_.connection_id().empty();
 
@@ -532,6 +540,8 @@ void ConnectSubsystem::stop() {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 running_ = false;
                 local_active_ = false;
+                vault_isolated_ = false;
+                pending_vault_server_delete_ = false;
                 last_cluster_active_device_id_.clear();
                 clock_skew_ms_ = 0;
                 last_needs_state_updates_ = false;
@@ -545,7 +555,7 @@ void ConnectSubsystem::stop() {
             player_.remove_player_state_listener(this);
             player_.clear_remote_mirrored_state();
 
-            if (was_local_active && !local_id.empty() && has_conn_id) {
+            if (!was_vault_isolated && was_local_active && !local_id.empty() && has_conn_id) {
                 SetDeviceInactiveRequest inactive_req;
                 inactive_req.device_id = local_id;
                 inactive_req.notify_others = true;
@@ -595,6 +605,7 @@ void ConnectSubsystem::stop() {
                 worker_stop_requested_ = false;
             }
 
+            client_.set_outbound_updates_blocked(false);
             client_.set_connection_id({});
             client_.shutdown();
             group_enricher_.reset();
@@ -767,8 +778,72 @@ void ConnectSubsystem::emit_diagnostic(
     cb(payload);
 }
 
+bool ConnectSubsystem::is_vault_mode_active() const {
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (vault_isolated_) {
+            return true;
+        }
+    }
+    if (player_.playback_origin() == player::PlaybackOrigin::kLocal) {
+        const auto snap = player_.snapshot_for_connect();
+        if (player::SpotifyPlaybackPolicy::is_vault_snapshot(snap)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ConnectSubsystem::purge_all_pending_outbound_tasks() {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    put_state_queue_.erase(
+        std::remove_if(
+            put_state_queue_.begin(),
+            put_state_queue_.end(),
+            [](const QueuedPutStateTask& item) {
+                return item.kind != WorkerTaskKind::kDeleteDevice;
+            }),
+        put_state_queue_.end());
+}
+
+void ConnectSubsystem::enter_vault_isolation(bool enqueue_server_delete) {
+    client_.set_outbound_updates_blocked(true);
+    purge_all_pending_outbound_tasks();
+    state_restore_.cancel_pending_recovery();
+
+    bool should_enqueue_delete = false;
+    bool newly_isolated = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        local_active_ = false;
+        was_playing_ = false;
+        started_playing_at_ms_ = 0;
+        last_need_full_player_state_ = true;
+        newly_isolated = !vault_isolated_;
+        vault_isolated_ = true;
+        if (enqueue_server_delete && newly_isolated) {
+            pending_vault_server_delete_ = true;
+        }
+        should_enqueue_delete =
+            running_ && enqueue_server_delete && newly_isolated;
+    }
+
+    if (should_enqueue_delete) {
+        QueuedPutStateTask del_task;
+        del_task.kind = WorkerTaskKind::kDeleteDevice;
+        enqueue_put_state(std::move(del_task));
+        CONNECT_LOGI(
+            "ConnectSubsystem: entered Vault isolation; queued DELETE connect-state/v1/devices/%s",
+            devices_.local_device_id().c_str());
+        emit_diagnostic("vault", "vault_isolation_entered", devices_.local_device_id());
+    }
+    if (newly_isolated) {
+        notify_state_listeners();
+    }
+}
+
 bool ConnectSubsystem::is_remote_active() const {
-    if (!is_running()) {
+    if (!is_running() || is_vault_mode_active()) {
         return false;
     }
     const std::string local_id = devices_.local_device_id();
@@ -777,7 +852,7 @@ bool ConnectSubsystem::is_remote_active() const {
 }
 
 std::string ConnectSubsystem::active_remote_device_id() const {
-    if (!is_running()) {
+    if (!is_running() || is_vault_mode_active()) {
         return {};
     }
     const std::string local_id = devices_.local_device_id();
@@ -843,6 +918,22 @@ void ConnectSubsystem::setup_dealer_callbacks() {
 
     cbs.on_connection_id = [this](const std::string& conn_id) {
         client_.set_connection_id(conn_id);
+        if (is_vault_mode_active()) {
+            client_.set_outbound_updates_blocked(true);
+            bool should_delete = false;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                should_delete = pending_vault_server_delete_;
+            }
+            if (should_delete && !conn_id.empty()) {
+                QueuedPutStateTask del_task;
+                del_task.kind = WorkerTaskKind::kDeleteDevice;
+                enqueue_put_state(std::move(del_task));
+            }
+            emit_diagnostic("dealer", "connection_id_received_vault_isolated", {});
+            notify_state_listeners();
+            return;
+        }
         local_device_reporter_.trigger_report_if_needed();
         QueuedPutStateTask task;
         task.kind = WorkerTaskKind::kPutState;
@@ -896,6 +987,9 @@ void ConnectSubsystem::setup_dealer_callbacks() {
     };
 
     cbs.on_proxy_transfer = [this](const ProxyTransferCommand& cmd) {
+        if (is_vault_mode_active()) {
+            return;
+        }
         if (!cmd.target_device_id.empty()) {
             QueuedPutStateTask task;
             task.kind = WorkerTaskKind::kProxyTransfer;
@@ -910,6 +1004,9 @@ void ConnectSubsystem::setup_dealer_callbacks() {
     };
 
     cbs.on_add_device_to_group = [this](const AddDeviceToGroupCommand& cmd) {
+        if (is_vault_mode_active()) {
+            return;
+        }
         if (!cmd.group_device_identifier.empty()) {
             group_enricher_.request_refresh_async();
             devices_.apply_cluster_snapshot(
@@ -939,6 +1036,9 @@ void ConnectSubsystem::setup_dealer_callbacks() {
     };
 
     cbs.on_resync_group_data = [this](const ResyncGroupDataCommand& /*cmd*/) {
+        if (is_vault_mode_active()) {
+            return;
+        }
         group_enricher_.request_refresh_async();
         QueuedPutStateTask task;
         task.kind = WorkerTaskKind::kPutState;
@@ -1364,6 +1464,25 @@ PutStateResult ConnectSubsystem::execute_put_state_task(const QueuedPutStateTask
     const auto active_snapshot = task.snapshot.has_value()
                                      ? *task.snapshot
                                      : player_.snapshot_for_connect();
+    const bool is_vault =
+        player::SpotifyPlaybackPolicy::is_vault_snapshot(active_snapshot) ||
+        is_vault_mode_active();
+    if (is_vault) {
+        CONNECT_LOGI(
+            "ConnectSubsystem::execute_put_state_task suppressed reason=%u for Vault isolation",
+            static_cast<unsigned>(task.reason));
+        return PutStateResult{
+            .ok = true,
+            .deferred = false,
+            .http_status = 0,
+            .grpc_status = {},
+            .retry_after_ms = 0,
+            .error_code = BackoffErrorCode::kNone,
+            .error_message = {},
+            .cluster = std::nullopt,
+        };
+    }
+
     const bool is_spotify_song =
         player::SpotifyPlaybackPolicy::is_connect_eligible_snapshot(active_snapshot);
     const bool is_private_or_local =
@@ -1373,7 +1492,7 @@ PutStateResult ConnectSubsystem::execute_put_state_task(const QueuedPutStateTask
         task.reason != PutStateReason::PICKER_OPENED &&
         task.reason != PutStateReason::BECAME_INACTIVE) {
         CONNECT_LOGI(
-            "ConnectSubsystem::execute_put_state_task suppressed reason=%u for local/vault playback",
+            "ConnectSubsystem::execute_put_state_task suppressed reason=%u for local playback",
             static_cast<unsigned>(task.reason));
         return PutStateResult{
             .ok = true,
@@ -1491,6 +1610,9 @@ void ConnectSubsystem::put_state_worker_loop() {
                 break;
             }
             case WorkerTaskKind::kSetDeviceInactive: {
+                if (is_vault_mode_active()) {
+                    break;
+                }
                 const std::string local_id = devices_.local_device_id();
                 if (!local_id.empty()) {
                     SetDeviceInactiveRequest inactive_req;
@@ -1509,6 +1631,9 @@ void ConnectSubsystem::put_state_worker_loop() {
                 break;
             }
             case WorkerTaskKind::kProxyTransfer: {
+                if (is_vault_mode_active()) {
+                    break;
+                }
                 if (!task.proxy_transfer_target_device_id.empty()) {
                     const TransferOutcome outcome =
                         transfer_manager_.transfer_to_connect_state_device(
@@ -1518,6 +1643,29 @@ void ConnectSubsystem::put_state_worker_loop() {
                             "ConnectSubsystem worker: proxy_transfer failed target=%s err=%s",
                             task.proxy_transfer_target_device_id.c_str(),
                             outcome.error_description.c_str());
+                    }
+                }
+                break;
+            }
+            case WorkerTaskKind::kDeleteDevice: {
+                const std::string local_id = devices_.local_device_id();
+                if (!local_id.empty() && !client_.connection_id().empty()) {
+                    const SimpleHttpResult res = client_.delete_device(local_id);
+                    if (res.ok || res.http_status == 404) {
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex_);
+                            pending_vault_server_delete_ = false;
+                        }
+                        CONNECT_LOGI(
+                            "ConnectSubsystem worker: deleted device_id=%s from connect-state for Vault isolation (http=%d)",
+                            local_id.c_str(),
+                            res.http_status);
+                        emit_diagnostic("vault", "device_deleted_from_connect", local_id);
+                    } else {
+                        CONNECT_LOGW(
+                            "ConnectSubsystem worker: delete_device for Vault isolation failed http=%d err=%s",
+                            res.http_status,
+                            res.error_message.c_str());
                     }
                 }
                 break;
@@ -1534,22 +1682,51 @@ void ConnectSubsystem::on_player_state_changed(
         return;
     }
 
-    // Never trigger Connect PutState for local files, Private Vault tracks, or
-    // any non-Spotify-song playback.
+    // Active Vault context (even with normal queued tracks) or Vault track:
+    // immediately block outbound PutState/Connect updates and deregister this device
+    // from connect-state/v1/devices/{local_id}.
+    if (player::SpotifyPlaybackPolicy::is_vault_snapshot(snapshot)) {
+        enter_vault_isolation(true);
+        return;
+    }
+
+    // Non-Vault non-Spotify-eligible playback (e.g. local device audio files):
+    // lift Vault blockade if context explicitly switched away from Vault, while still
+    // suppressing PutState for non-eligible local tracks.
     if (!player::SpotifyPlaybackPolicy::is_connect_eligible_snapshot(snapshot)) {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        local_active_ = false;
-        was_playing_ = false;
-        started_playing_at_ms_ = 0;
+        bool exited_vault = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            local_active_ = false;
+            was_playing_ = false;
+            started_playing_at_ms_ = 0;
+            if (vault_isolated_ && !snapshot.context_uri.empty()) {
+                vault_isolated_ = false;
+                pending_vault_server_delete_ = false;
+                last_need_full_player_state_ = true;
+                exited_vault = true;
+            }
+        }
+        if (exited_vault) {
+            client_.set_outbound_updates_blocked(false);
+            notify_state_listeners();
+        }
         return;
     }
 
     bool force_full_state = false;
+    bool exited_vault = false;
     const uint64_t now_ms = current_epoch_ms();
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (!running_) {
             return;
+        }
+        if (vault_isolated_) {
+            vault_isolated_ = false;
+            pending_vault_server_delete_ = false;
+            last_need_full_player_state_ = true;
+            exited_vault = true;
         }
         if (is_active_playing_phase(snapshot.playback_phase)) {
             if (!local_active_ || !was_playing_ || started_playing_at_ms_ == 0) {
@@ -1571,6 +1748,11 @@ void ConnectSubsystem::on_player_state_changed(
         force_full_state = last_need_full_player_state_;
     }
 
+    if (exited_vault) {
+        client_.set_outbound_updates_blocked(false);
+        notify_state_listeners();
+    }
+
     if (is_active_playing_phase(snapshot.playback_phase)) {
         state_restore_.cancel_pending_recovery();
     }
@@ -1588,6 +1770,20 @@ void ConnectSubsystem::on_player_state_changed(
 }
 
 void ConnectSubsystem::handle_cluster_changed(const Cluster& cluster) {
+    if (is_vault_mode_active()) {
+        const int64_t local_now_ms = static_cast<int64_t>(current_epoch_ms());
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (cluster.server_timestamp_ms > 0 && local_now_ms > 0) {
+                clock_skew_ms_ = local_now_ms - cluster.server_timestamp_ms;
+            }
+            last_need_full_player_state_ = true;
+            last_cluster_active_device_id_ = cluster.active_device_id;
+        }
+        local_device_reporter_.set_needs_local_devices(false);
+        return;
+    }
+
     const std::string local_id = devices_.local_device_id();
 
     state_restore_.on_cluster_update(cluster);
@@ -1835,6 +2031,10 @@ void ConnectSubsystem::handle_remote_backend_metadata_command(
     }
     devices_.set_local_device_info(local);
 
+    if (is_vault_mode_active()) {
+        return;
+    }
+
     QueuedPutStateTask task;
     task.kind = WorkerTaskKind::kPutState;
     task.reason = PutStateReason::BACKEND_METADATA_APPLIED;
@@ -1968,6 +2168,17 @@ TransferOutcome ConnectSubsystem::transfer(
     const TransferOptionsParams& options,
     const std::vector<std::string>& interaction_ids,
     bool dodo) {
+    if (is_vault_mode_active()) {
+        return TransferOutcome{
+            .ok = false,
+            .intention_id = {},
+            .target_device_id = target_device_id,
+            .finish_reason = FinishReason::kFailed,
+            .ack_id = {},
+            .error_description = "Connect transfer is disabled during Vault playback",
+            .reasons = {"vault_context_active"},
+        };
+    }
     TransferOutcome outcome;
     if (dodo) {
         TransferRequest req;
@@ -1987,6 +2198,17 @@ TransferOutcome ConnectSubsystem::transfer(
 
 TransferOutcome ConnectSubsystem::pull(const TransferOptionsParams& options) {
     const std::string local_id = devices_.local_device_id();
+    if (is_vault_mode_active()) {
+        return TransferOutcome{
+            .ok = false,
+            .intention_id = {},
+            .target_device_id = local_id,
+            .finish_reason = FinishReason::kFailed,
+            .ack_id = {},
+            .error_description = "Connect pull is disabled during Vault playback",
+            .reasons = {"vault_context_active"},
+        };
+    }
     TransferOutcome outcome = transfer_manager_.transfer_to_connect_state_device(
         local_id, {}, options, {});
     notify_state_listeners();
@@ -2127,6 +2349,9 @@ AckHttpResult ConnectSubsystem::delete_group(const std::string& group_device_id)
 }
 
 bool ConnectSubsystem::is_local_active() const {
+    if (is_vault_mode_active()) {
+        return false;
+    }
     if (devices_.is_local_device_active()) {
         return true;
     }
@@ -2145,11 +2370,26 @@ bool ConnectSubsystem::has_received_cluster_update_after_backend_connection() co
 }
 
 bool ConnectSubsystem::perform_discovery() {
+    if (is_vault_mode_active()) {
+        return false;
+    }
     local_device_reporter_.trigger_report_if_needed();
     return devices_.perform_discovery();
 }
 
 PutStateResult ConnectSubsystem::refresh_cluster() {
+    if (is_vault_mode_active()) {
+        return PutStateResult{
+            .ok = true,
+            .deferred = false,
+            .http_status = 0,
+            .grpc_status = {},
+            .retry_after_ms = 0,
+            .error_code = BackoffErrorCode::kNone,
+            .error_message = {},
+            .cluster = std::nullopt,
+        };
+    }
     QueuedPutStateTask task;
     task.kind = WorkerTaskKind::kPutState;
     task.reason = PutStateReason::PICKER_OPENED;
@@ -2159,6 +2399,14 @@ PutStateResult ConnectSubsystem::refresh_cluster() {
 }
 
 SimpleHttpResult ConnectSubsystem::wake_sleeping_cluster_devices() {
+    if (is_vault_mode_active()) {
+        return SimpleHttpResult{
+            .ok = true,
+            .http_status = 0,
+            .error_code = BackoffErrorCode::kNone,
+            .error_message = {},
+        };
+    }
     return client_.wake_up_sleeping_cluster();
 }
 

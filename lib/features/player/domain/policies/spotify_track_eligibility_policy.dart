@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
+import 'package:musify_mu/features/player/domain/models/context.dart';
 import 'package:musify_mu/features/player/domain/models/context_track.dart';
+import 'package:musify_mu/features/player/domain/models/play_origin.dart';
 import 'package:musify_mu/features/player/domain/models/player_state.dart';
 
 /// Single source of truth for classifying whether a track or playback context
@@ -99,6 +101,70 @@ abstract final class SpotifyTrackEligibilityPolicy {
         origin.featureIdentifier == 'vault_playlist' ||
         origin.viewUri.contains(vaultInternalContextMarker)) {
       return true;
+    }
+    return false;
+  }
+
+  /// Returns true if an outbound [Context] (and optional [playOrigin]) targets
+  /// the Private Vault and must execute exclusively on the local device.
+  static bool isVaultContextModel(
+    Context context, {
+    PlayOrigin? playOrigin,
+  }) {
+    if (context.uri.contains(vaultInternalContextMarker) ||
+        context.uri.startsWith(vaultUriPrefix) ||
+        context.uri.startsWith('musify:vault:') ||
+        context.url.contains(vaultInternalContextMarker)) {
+      return true;
+    }
+    final ctxMeta = context.metadata;
+    if (ctxMeta['is_vault_context'] == 'true' ||
+        ctxMeta.containsKey('vault_track_id') ||
+        ctxMeta.containsKey('vault_playlist_id')) {
+      return true;
+    }
+    if (playOrigin case final origin?) {
+      if (origin.featureIdentifier == 'vault_track' ||
+          origin.featureIdentifier == 'vault_playlist' ||
+          origin.viewUri.contains(vaultInternalContextMarker)) {
+        return true;
+      }
+    }
+    if (context.pages case final pages?) {
+      for (final page in pages) {
+        if (page.tracks case final tracks?) {
+          for (final track in tracks) {
+            if (isVaultTrack(track)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Returns true whenever Spotify Connect UI entrypoints and device picker
+  /// actions must be disabled and greyed out:
+  /// - Active context is a Private Vault context (even if normal Spotify
+  ///   playlist tracks have been queued into the session), OR
+  /// - Currently active track is a Private Vault track.
+  static bool isVaultConnectDisabled({
+    PlayerState? playerState,
+    ContextTrack? currentTrack,
+  }) {
+    if (isVaultContext(playerState)) {
+      return true;
+    }
+    if (currentTrack case final track?) {
+      if (isVaultTrack(track)) {
+        return true;
+      }
+    }
+    if (playerState?.track case final psTrack?) {
+      if (isVaultTrack(psTrack)) {
+        return true;
+      }
     }
     return false;
   }

@@ -7,8 +7,6 @@
 //   - `p199p/wos0.java:40-87` (visible-index drag-to-reorder)
 // ============================================================================
 
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' hide RepeatMode;
 import 'package:flutter/rendering.dart';
@@ -19,7 +17,9 @@ import '../../../../core/ubi/domain/logging/ubi_logger.dart';
 import '../../application/queue/player_queue_bloc.dart';
 import '../../data/esperanto/context_player_options_client.dart';
 import '../../data/queue/context_track_extensions.dart';
+import '../../data/queue/queue_key_resolver.dart';
 import '../../domain/models/context_track.dart';
+import '../../domain/policies/spotify_track_eligibility_policy.dart';
 import '../widgets/peek_scroll_view.dart';
 import '../widgets/player_theme.dart';
 import '../widgets/pull_to_dismiss_scaffold.dart';
@@ -29,6 +29,7 @@ import '../widgets/queue_track_row.dart';
 import '../widgets/spotify_scroll_physics.dart';
 
 /// 1:1 Lightweight track representation for Queue Sheet UI
+@immutable
 class MockQueueTrack {
   final String id;
   final String title;
@@ -52,6 +53,22 @@ class MockQueueTrack {
     this.contextTrack,
   });
 
+  /// Deterministic identity key derived from the underlying [ContextTrack] or
+  /// track fields, without list indices or object identity hashes.
+  String get identityKey {
+    if (contextTrack case final ct?) {
+      final resolved = QueueKeyResolver.resolveKey(ct);
+      if (resolved.isNotEmpty) {
+        return resolved;
+      }
+    }
+    final resolvedUri = switch (uri) {
+      final u? => u,
+      null => '',
+    };
+    return '$id|$resolvedUri|${isQueued ? 'queue' : 'context'}';
+  }
+
   MockQueueTrack copyWith({
     String? id,
     String? title,
@@ -71,28 +88,56 @@ class MockQueueTrack {
       final val? => val,
       null => this.isQueued,
     };
-    final nextTitle = switch (title) { final val? => val, null => this.title };
-    final nextArtist = switch (artist) { final val? => val, null => this.artist };
-    final nextAlbum = switch (album) { final val? => val, null => this.album };
-    final nextDuration = switch (duration) { final val? => val, null => this.duration };
-    final nextImageUrl = switch (imageUrl) { final val? => val, null => this.imageUrl };
-    final nextUri = switch (uri) { final val? => val, null => this.uri };
+    final nextTitle = switch (title) {
+      final val? => val,
+      null => this.title,
+    };
+    final nextArtist = switch (artist) {
+      final val? => val,
+      null => this.artist,
+    };
+    final nextAlbum = switch (album) {
+      final val? => val,
+      null => this.album,
+    };
+    final nextDuration = switch (duration) {
+      final val? => val,
+      null => this.duration,
+    };
+    final nextImageUrl = switch (imageUrl) {
+      final val? => val,
+      null => this.imageUrl,
+    };
+    final nextUri = switch (uri) {
+      final val? => val,
+      null => this.uri,
+    };
 
     final nextCt = switch (contextTrack) {
       final ct? => ct,
       null => switch (this.contextTrack) {
-        final existingCt? => existingCt.toBuilder()
-            .uid(nextId)
-            .provider(nextIsQueued ? 'queue' : 'context')
-            .metadata({
-              ...existingCt.metadata,
-              ContextTrackMetadata.keyIsQueued: nextIsQueued.toString(),
-              'provider': nextIsQueued ? 'queue' : 'context',
-            }).build(),
-        null => toContextTrack().toBuilder()
-            .uid(nextId)
-            .provider(nextIsQueued ? 'queue' : 'context')
-            .metadata({
+          final existingCt? => () {
+              final isVault = SpotifyTrackEligibilityPolicy.isVaultTrack(existingCt);
+              final nextProvider = nextIsQueued
+                  ? 'queue'
+                  : (isVault
+                      ? SpotifyTrackEligibilityPolicy.vaultProvider
+                      : 'context');
+              return existingCt
+                  .toBuilder()
+                  .uid(nextId)
+                  .provider(nextProvider)
+                  .metadata({
+                ...existingCt.metadata,
+                ContextTrackMetadata.keyIsQueued: nextIsQueued.toString(),
+                'provider': nextProvider,
+              }).build();
+            }(),
+          null => toContextTrack()
+              .toBuilder()
+              .uid(nextId)
+              .provider(nextIsQueued ? 'queue' : 'context')
+              .metadata({
               ContextTrackMetadata.keyTitle: nextTitle,
               ContextTrackMetadata.keyArtistName: nextArtist,
               ContextTrackMetadata.keyAlbumTitle: nextAlbum,
@@ -102,10 +147,11 @@ class MockQueueTrack {
                 ContextTrackMetadata.keyThumbnailImageUrl: img,
               },
               ContextTrackMetadata.keyIsQueued: nextIsQueued.toString(),
-              ContextTrackMetadata.keyDuration: nextDuration.inMilliseconds.toString(),
+              ContextTrackMetadata.keyDuration:
+                  nextDuration.inMilliseconds.toString(),
               'provider': nextIsQueued ? 'queue' : 'context',
             }).build(),
-      },
+        },
     };
 
     return MockQueueTrack(
@@ -173,13 +219,9 @@ extension ContextTrackToMockQueueTrack on ContextTrack {
       final t? when t.isNotEmpty => t,
       _ => imageUrl,
     };
-    final resolvedId = switch (uid) {
-      final u when u.isNotEmpty => u,
-      _ => '$uri${identityHashCode(this).toRadixString(16)}',
-    };
-    final effectiveCt = uid.isNotEmpty
-        ? this
-        : toBuilder().uid(resolvedId).build();
+    final resolvedId = uid.isNotEmpty ? uid : QueueKeyResolver.resolveKey(this);
+    final effectiveCt =
+        uid.isNotEmpty ? this : toBuilder().uid(resolvedId).build();
     return MockQueueTrack(
       id: resolvedId,
       uri: uri,
@@ -201,7 +243,6 @@ const _defaultNowPlaying = MockQueueTrack(
   album: 'Starboy',
   duration: Duration(minutes: 3, seconds: 50),
 );
-
 
 /// 1:1 Replica of Spotify Android Queue Sheet
 class QueueSheetScreen extends StatelessWidget {
@@ -286,9 +327,8 @@ class QueueSheetScreen extends StatelessWidget {
 
     final effectiveBloc = switch (bloc) {
       final b? => b,
-      null => getIt.isRegistered<PlayerQueueBloc>()
-          ? getIt<PlayerQueueBloc>()
-          : null,
+      null =>
+        getIt.isRegistered<PlayerQueueBloc>() ? getIt<PlayerQueueBloc>() : null,
     };
 
     Navigator.of(context, rootNavigator: true)
@@ -348,9 +388,8 @@ class QueueSheetScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final effectiveBloc = switch (bloc) {
       final b? => b,
-      null => getIt.isRegistered<PlayerQueueBloc>()
-          ? getIt<PlayerQueueBloc>()
-          : null,
+      null =>
+        getIt.isRegistered<PlayerQueueBloc>() ? getIt<PlayerQueueBloc>() : null,
     };
 
     if (effectiveBloc != null) {
@@ -360,14 +399,15 @@ class QueueSheetScreen extends StatelessWidget {
           final liveNowPlaying = switch (state.nowPlaying) {
             final np? => np.toMockQueueTrack(),
             null => switch (nowPlayingContextTrack) {
-              final ct? => ct.toMockQueueTrack(),
-              null => nowPlaying,
-            },
+                final ct? => ct.toMockQueueTrack(),
+                null => nowPlaying,
+              },
           };
-          final liveTracks = state.visibleTracks.map((t) => t.toMockQueueTrack()).toList();
-          final liveShuffle = state.isShuffling
-              ? QueueShuffleMode.all
-              : QueueShuffleMode.none;
+          final visibleContextTracks = state.visibleTracks;
+          final liveTracks =
+              visibleContextTracks.map((t) => t.toMockQueueTrack()).toList();
+          final liveShuffle =
+              state.isShuffling ? QueueShuffleMode.all : QueueShuffleMode.none;
           final liveRepeat = switch (state.repeatMode) {
             RepeatMode.none => QueueRepeatMode.none,
             RepeatMode.context => QueueRepeatMode.all,
@@ -376,6 +416,7 @@ class QueueSheetScreen extends StatelessWidget {
           final liveIsPlaying = state.isPlaying;
 
           return _QueueSheetScaffold(
+            isLiveControllerBound: true,
             nowPlaying: liveNowPlaying,
             tracks: liveTracks,
             isPlaying: liveIsPlaying,
@@ -383,18 +424,22 @@ class QueueSheetScreen extends StatelessWidget {
             repeatMode: liveRepeat,
             isTimerActive: isTimerActive,
             onPlayPause: () => effectiveBloc.add(const TogglePlayPauseEvent()),
-            onShuffleTapped: () => effectiveBloc.add(const ToggleShuffleEvent()),
+            onShuffleTapped: () =>
+                effectiveBloc.add(const ToggleShuffleEvent()),
             onRepeatTapped: () => effectiveBloc.add(const ToggleRepeatEvent()),
             onTimerTapped: onTimerTapped,
             onClearQueue: () => effectiveBloc.add(const ClearQueueEvent()),
             onResetQueue: () => effectiveBloc.add(const ResetQueueEvent()),
             onReorder: (oldIndex, newIndex) {
-              if (oldIndex >= 0 && oldIndex < state.visibleTracks.length) {
-                final track = state.visibleTracks[oldIndex];
-                effectiveBloc.add(ReorderTrackEvent(
-                  track: track,
-                  destinationVisibleIndex: newIndex,
-                ));
+              if (oldIndex >= 0 && oldIndex < visibleContextTracks.length) {
+                final track = visibleContextTracks[oldIndex];
+                effectiveBloc.add(
+                  ReorderTrackEvent(
+                    track: track,
+                    destinationVisibleIndex: newIndex,
+                    sourceVisibleIndex: oldIndex,
+                  ),
+                );
               }
             },
             onTrackTapped: (mockTrack) {
@@ -424,6 +469,7 @@ class QueueSheetScreen extends StatelessWidget {
     }
 
     return _QueueSheetScaffold(
+      isLiveControllerBound: false,
       nowPlaying: nowPlaying,
       tracks: tracks,
       isPlaying: isPlaying,
@@ -444,6 +490,7 @@ class QueueSheetScreen extends StatelessWidget {
 }
 
 class _QueueSheetScaffold extends StatelessWidget {
+  final bool isLiveControllerBound;
   final MockQueueTrack? nowPlaying;
   final List<MockQueueTrack> tracks;
   final bool isPlaying;
@@ -462,6 +509,7 @@ class _QueueSheetScaffold extends StatelessWidget {
   final void Function(MockQueueTrack track)? onAddToQueue;
 
   const _QueueSheetScaffold({
+    required this.isLiveControllerBound,
     this.nowPlaying,
     this.tracks = const [],
     this.isPlaying = false,
@@ -485,6 +533,7 @@ class _QueueSheetScaffold extends StatelessWidget {
     return PullToDismissScaffold(
       builder: (context, dismissController) {
         return _QueueSheetBody(
+          isLiveControllerBound: isLiveControllerBound,
           dismissController: dismissController,
           nowPlaying: nowPlaying,
           tracks: tracks,
@@ -508,7 +557,42 @@ class _QueueSheetScaffold extends StatelessWidget {
   }
 }
 
+sealed class _QueueTransitionState {
+  const _QueueTransitionState();
+}
+
+final class _QueueTransitionIdle extends _QueueTransitionState {
+  const _QueueTransitionIdle();
+}
+
+final class _QueueTransitionTapSkip extends _QueueTransitionState {
+  final List<MockQueueTrack> transitionTracks;
+  final List<MockQueueTrack> standalonePostTransitionTracks;
+  final String tappedTrackUid;
+  final Set<String> slideDownUids;
+  final Set<String> clearingUids;
+
+  const _QueueTransitionTapSkip({
+    required this.transitionTracks,
+    required this.standalonePostTransitionTracks,
+    required this.tappedTrackUid,
+    required this.slideDownUids,
+    required this.clearingUids,
+  });
+}
+
+final class _QueueTransitionClearUserQueue extends _QueueTransitionState {
+  final List<MockQueueTrack>? transitionTracks;
+  final Set<String> clearingUids;
+
+  const _QueueTransitionClearUserQueue({
+    required this.transitionTracks,
+    required this.clearingUids,
+  });
+}
+
 class _QueueSheetBody extends StatefulWidget {
+  final bool isLiveControllerBound;
   final PullToDismissController dismissController;
   final MockQueueTrack? nowPlaying;
   final List<MockQueueTrack> tracks;
@@ -528,6 +612,7 @@ class _QueueSheetBody extends StatefulWidget {
   final void Function(MockQueueTrack track)? onAddToQueue;
 
   const _QueueSheetBody({
+    required this.isLiveControllerBound,
     required this.dismissController,
     this.nowPlaying,
     this.tracks = const [],
@@ -553,6 +638,8 @@ class _QueueSheetBody extends StatefulWidget {
 
 class _QueueSheetBodyState extends State<_QueueSheetBody>
     with TickerProviderStateMixin {
+  static const Duration _kItemAnimatorDuration = Duration(milliseconds: 375);
+
   static int _boundInt(int value, int min, int max) {
     if (value < min) return min;
     if (value > max) return max;
@@ -568,6 +655,7 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
   final String _sheetSessionId = UniqueKey().toString();
   late final SpotifyStretchController _stretchController;
   late final SpotifyPeekScrollController _scrollController;
+  late final AnimationController _itemTransitionController;
 
   List<MockQueueTrack> _tracks = const [];
   MockQueueTrack _nowPlaying = _defaultNowPlaying;
@@ -575,15 +663,11 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
   QueueShuffleMode _shuffleMode = QueueShuffleMode.none;
   QueueRepeatMode _repeatMode = QueueRepeatMode.none;
 
-  int _tapAnimationGeneration = 0;
-  List<MockQueueTrack>? _tapTransitionTracks;
-  String? _tappedTrackUid;
-  bool _isClearingQueue = false;
-
+  _QueueTransitionState _transitionState = const _QueueTransitionIdle();
   final Set<String> _animatedInsertUids = {};
-  final Set<String> _slideDownUids = {};
-  final Set<String> _clearingUids = {};
   List<MockQueueTrack>? _pendingTracks;
+
+  bool get _isTransitionActive => _transitionState is! _QueueTransitionIdle;
 
   static List<MockQueueTrack> _sanitizeTracks(List<MockQueueTrack> rawTracks) {
     return rawTracks.map((t) {
@@ -596,6 +680,13 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
     }).toList();
   }
 
+  MockQueueTrack _resolveWidgetNowPlaying() {
+    return switch (widget.nowPlaying) {
+      final np? => np,
+      null => _defaultNowPlaying,
+    };
+  }
+
   @override
   void initState() {
     super.initState();
@@ -604,23 +695,86 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
       dismissController: widget.dismissController,
       stretchController: _stretchController,
     );
+    _itemTransitionController = AnimationController(
+      vsync: this,
+      duration: _kItemAnimatorDuration,
+    )..addStatusListener(_handleTransitionStatusChanged);
 
-    final rawTracks = widget.tracks;
-    _tracks = _sanitizeTracks(rawTracks);
-    _nowPlaying = switch (widget.nowPlaying) {
-      final np? => np,
-      null => _defaultNowPlaying,
-    };
+    _tracks = _sanitizeTracks(widget.tracks);
+    _nowPlaying = _resolveWidgetNowPlaying();
     _isPlaying = widget.isPlaying;
     _shuffleMode = widget.shuffleMode;
     _repeatMode = widget.repeatMode;
   }
 
+  void _handleTransitionStatusChanged(AnimationStatus status) {
+    if (status != AnimationStatus.completed || !mounted) {
+      return;
+    }
+    final completedTransition = _transitionState;
+    if (completedTransition is _QueueTransitionIdle) {
+      return;
+    }
+
+    setState(() {
+      _transitionState = const _QueueTransitionIdle();
+      if (widget.isLiveControllerBound) {
+        // Authoritative reconciliation from live QueueModel SSOT:
+        // guarantees zero drift whether the engine committed or rolled back.
+        _tracks = _sanitizeTracks(widget.tracks);
+        _pendingTracks = null;
+        _nowPlaying = _resolveWidgetNowPlaying();
+        _isPlaying = widget.isPlaying;
+        _shuffleMode = widget.shuffleMode;
+        _repeatMode = widget.repeatMode;
+        return;
+      }
+
+      if (_pendingTracks case final pending?) {
+        _tracks = _sanitizeTracks(pending);
+        _pendingTracks = null;
+      } else {
+        switch (completedTransition) {
+          case _QueueTransitionIdle():
+            break;
+          case _QueueTransitionTapSkip(:final standalonePostTransitionTracks):
+            _tracks = standalonePostTransitionTracks;
+          case _QueueTransitionClearUserQueue():
+            _tracks = _tracks.where((t) => !t.isQueued).toList();
+        }
+      }
+    });
+  }
+
   @override
   void didUpdateWidget(_QueueSheetBody oldWidget) {
     super.didUpdateWidget(oldWidget);
+
+    if (widget.isLiveControllerBound) {
+      if (_isTransitionActive) {
+        _pendingTracks = widget.tracks;
+      } else {
+        final nextTracks = _sanitizeTracks(widget.tracks);
+        final nextNowPlaying = _resolveWidgetNowPlaying();
+        if (!listEquals(nextTracks, _tracks) ||
+            nextNowPlaying != _nowPlaying ||
+            widget.isPlaying != _isPlaying ||
+            widget.shuffleMode != _shuffleMode ||
+            widget.repeatMode != _repeatMode) {
+          setState(() {
+            _tracks = nextTracks;
+            _nowPlaying = nextNowPlaying;
+            _isPlaying = widget.isPlaying;
+            _shuffleMode = widget.shuffleMode;
+            _repeatMode = widget.repeatMode;
+          });
+        }
+      }
+      return;
+    }
+
     if (!listEquals(widget.tracks, oldWidget.tracks)) {
-      if (_tapTransitionTracks != null || _clearingUids.isNotEmpty || _isClearingQueue) {
+      if (_isTransitionActive) {
         _pendingTracks = widget.tracks;
       } else {
         setState(() {
@@ -628,17 +782,12 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
         });
       }
     }
-    if (widget.nowPlaying != oldWidget.nowPlaying) {
-      if (_tapTransitionTracks == null) {
-        setState(() {
-          _nowPlaying = switch (widget.nowPlaying) {
-            final np? => np,
-            null => _defaultNowPlaying,
-          };
-        });
-      }
+    if (widget.nowPlaying != oldWidget.nowPlaying && !_isTransitionActive) {
+      setState(() {
+        _nowPlaying = _resolveWidgetNowPlaying();
+      });
     }
-    if (widget.isPlaying != _isPlaying) {
+    if (widget.isPlaying != oldWidget.isPlaying) {
       setState(() {
         _isPlaying = widget.isPlaying;
       });
@@ -657,18 +806,29 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
 
   @override
   void dispose() {
+    _itemTransitionController.removeStatusListener(
+      _handleTransitionStatusChanged,
+    );
+    _itemTransitionController.dispose();
     _scrollController.dispose();
     _stretchController.dispose();
     super.dispose();
   }
 
-  void _handleTrackTapped(MockQueueTrack track) {
-    if (_tapTransitionTracks != null || _clearingUids.isNotEmpty || _isClearingQueue) {
+  void _handleTrackTapped(MockQueueTrack track, int tappedVisibleIndex) {
+    if (_isTransitionActive) {
       return;
     }
 
     final currentTracks = List<MockQueueTrack>.from(_tracks);
-    final tapIdx = currentTracks.indexWhere((t) => t.id == track.id);
+    final int tapIdx;
+    if (tappedVisibleIndex >= 0 &&
+        tappedVisibleIndex < currentTracks.length &&
+        currentTracks[tappedVisibleIndex].id == track.id) {
+      tapIdx = tappedVisibleIndex;
+    } else {
+      tapIdx = currentTracks.indexWhere((t) => t.id == track.id);
+    }
     if (tapIdx == -1) return;
 
     final tappedTrack = currentTracks[tapIdx];
@@ -679,14 +839,6 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
         _boundInt((scrollOffset / 64.0).floor(), 0, currentTracks.length);
     final subRowOffset =
         _boundDouble(scrollOffset - firstVisibleIndex * 64.0, 0.0, 64.0);
-
-    final gen = ++_tapAnimationGeneration;
-
-    setState(() {
-      _nowPlaying = tappedTrack;
-      _isPlaying = true;
-      _tappedTrackUid = tappedTrack.id;
-    });
 
     widget.onTrackTapped?.call(tappedTrack);
 
@@ -704,17 +856,20 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
       final skippedUids = visibleSkipped.map((t) => t.id).toSet();
 
       setState(() {
-        _tapTransitionTracks = transitionTracks;
-        _slideDownUids.clear();
-        _clearingUids
-          ..clear()
-          ..addAll(skippedUids);
+        _nowPlaying = tappedTrack;
+        _isPlaying = true;
+        _transitionState = _QueueTransitionTapSkip(
+          transitionTracks: transitionTracks,
+          standalonePostTransitionTracks: remainingAfterTap,
+          tappedTrackUid: tappedTrack.id,
+          slideDownUids: const {},
+          clearingUids: skippedUids,
+        );
       });
 
       if (_scrollController.hasClients && _scrollController.offset > 0.0) {
-        final initialOffset = startVisibleIdx == firstVisibleIndex
-            ? subRowOffset
-            : 0.0;
+        final initialOffset =
+            startVisibleIdx == firstVisibleIndex ? subRowOffset : 0.0;
         _scrollController.jumpTo(initialOffset);
         if (initialOffset > 0.5) {
           _scrollController.animateTo(
@@ -725,23 +880,10 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
         }
       }
 
-      Future<void>.delayed(const Duration(milliseconds: 375), () {
-        if (!mounted || _tapAnimationGeneration != gen) return;
-        setState(() {
-          _tapTransitionTracks = null;
-          _tappedTrackUid = null;
-          _slideDownUids.clear();
-          _clearingUids.clear();
-          if (_pendingTracks case final pending?) {
-            _tracks = _sanitizeTracks(pending);
-            _pendingTracks = null;
-          } else {
-            _tracks = currentTracks.sublist(tapIdx + 1);
-          }
-        });
-      });
+      _itemTransitionController.forward(from: 0.0);
     } else {
-      final offScreenQueuedCount = _boundInt(firstVisibleIndex, 0, userQueueCount);
+      final offScreenQueuedCount =
+          _boundInt(firstVisibleIndex, 0, userQueueCount);
       final firstVisibleRemovedContextIdx = firstVisibleIndex > userQueueCount
           ? _boundInt(firstVisibleIndex, userQueueCount, tapIdx)
           : userQueueCount;
@@ -768,15 +910,21 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
 
       final slideDownUids = animatedOffScreenQueued.map((t) => t.id).toSet();
       final skippedUids = visibleRemovedContext.map((t) => t.id).toSet();
+      final preservedQueued = currentTracks.sublist(0, userQueueCount);
 
       setState(() {
-        _tapTransitionTracks = transitionTracks;
-        _slideDownUids
-          ..clear()
-          ..addAll(slideDownUids);
-        _clearingUids
-          ..clear()
-          ..addAll(skippedUids);
+        _nowPlaying = tappedTrack;
+        _isPlaying = true;
+        _transitionState = _QueueTransitionTapSkip(
+          transitionTracks: transitionTracks,
+          standalonePostTransitionTracks: [
+            ...preservedQueued,
+            ...remainingContext,
+          ],
+          tappedTrackUid: tappedTrack.id,
+          slideDownUids: slideDownUids,
+          clearingUids: skippedUids,
+        );
       });
 
       if (_scrollController.hasClients && _scrollController.offset > 0.0) {
@@ -790,29 +938,84 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
         }
       }
 
-      Future<void>.delayed(const Duration(milliseconds: 375), () {
-        if (!mounted || _tapAnimationGeneration != gen) return;
-        setState(() {
-          _tapTransitionTracks = null;
-          _tappedTrackUid = null;
-          _slideDownUids.clear();
-          _clearingUids.clear();
-          if (_pendingTracks case final pending?) {
-            _tracks = _sanitizeTracks(pending);
-            _pendingTracks = null;
-          } else {
-            final preservedQueued = currentTracks.sublist(0, userQueueCount);
-            final remainingCtx = currentTracks.sublist(tapIdx + 1);
-            _tracks = [...preservedQueued, ...remainingCtx];
-          }
-        });
-      });
+      _itemTransitionController.forward(from: 0.0);
     }
+  }
+
+  void _handleClearUserQueue() {
+    if (_isTransitionActive) return;
+    final userQueuedTracks = _tracks.where((t) => t.isQueued).toList();
+    if (userQueuedTracks.isEmpty) return;
+
+    final userQueueCount = userQueuedTracks.length;
+    final currentTracks = List<MockQueueTrack>.from(_tracks);
+    final scrollOffset =
+        _scrollController.hasClients ? _scrollController.offset : 0.0;
+    final firstVisibleIndex =
+        _boundInt((scrollOffset / 64.0).floor(), 0, currentTracks.length);
+    final offScreenClearedCount =
+        _boundInt(firstVisibleIndex, 0, userQueueCount);
+
+    // Dispatch immediately so closing the sheet during the 375ms animation
+    // never drops the ClearQueueEvent mutation.
+    if (offScreenClearedCount >= userQueueCount) {
+      if (_scrollController.hasClients) {
+        final targetOffset = _boundDouble(
+          scrollOffset - userQueueCount * 64.0,
+          0.0,
+          double.infinity,
+        );
+        _scrollController.jumpTo(targetOffset);
+      }
+      setState(() {
+        _tracks = currentTracks.where((t) => !t.isQueued).toList();
+        _transitionState = const _QueueTransitionIdle();
+      });
+      widget.onClearQueue?.call();
+      return;
+    }
+
+    final visibleQueuedUids = userQueuedTracks
+        .sublist(offScreenClearedCount)
+        .map((t) => t.id)
+        .toSet();
+    final transitionSlice = offScreenClearedCount > 0
+        ? currentTracks.sublist(offScreenClearedCount)
+        : currentTracks;
+
+    setState(() {
+      _transitionState = _QueueTransitionClearUserQueue(
+        transitionTracks: transitionSlice,
+        clearingUids: visibleQueuedUids,
+      );
+    });
+
+    if (offScreenClearedCount > 0 && _scrollController.hasClients) {
+      final targetOffset = _boundDouble(
+        scrollOffset - offScreenClearedCount * 64.0,
+        0.0,
+        double.infinity,
+      );
+      _scrollController.jumpTo(targetOffset);
+    }
+
+    widget.onClearQueue?.call();
+    _itemTransitionController.forward(from: 0.0);
   }
 
   @override
   Widget build(BuildContext context) {
     final topInset = MediaQuery.paddingOf(context).top;
+    final displayedIsPlaying =
+        widget.isLiveControllerBound && !_isTransitionActive
+            ? widget.isPlaying
+            : _isPlaying;
+    final displayedShuffle = widget.isLiveControllerBound
+        ? widget.shuffleMode
+        : _shuffleMode;
+    final displayedRepeat = widget.isLiveControllerBound
+        ? widget.repeatMode
+        : _repeatMode;
 
     return Container(
       margin: EdgeInsets.only(top: topInset),
@@ -852,96 +1055,22 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
                         _QueueHeader(
                           nowPlayingAlbum: _nowPlaying.album,
                           nowPlayingArtist: _nowPlaying.artist,
-                          hasUserQueue: _tracks.any((t) => t.isQueued),
-                          onClearTapped: () {
-                            if (_tapTransitionTracks != null || _isClearingQueue || _clearingUids.isNotEmpty) return;
-                            final userQueuedTracks =
-                                _tracks.where((t) => t.isQueued).toList();
-                            if (userQueuedTracks.isEmpty) return;
-
-                            final userQueueCount = userQueuedTracks.length;
-                            final currentTracks = List<MockQueueTrack>.from(_tracks);
-                            final scrollOffset = _scrollController.hasClients
-                                ? _scrollController.offset
-                                : 0.0;
-                            final firstVisibleIndex = _boundInt(
-                                (scrollOffset / 64.0).floor(),
-                                0,
-                                currentTracks.length);
-                            final offScreenClearedCount =
-                                _boundInt(firstVisibleIndex, 0, userQueueCount);
-
-                            final gen = ++_tapAnimationGeneration;
-                            _isClearingQueue = true;
-
-                            if (offScreenClearedCount >= userQueueCount) {
-                              if (_scrollController.hasClients) {
-                                final targetOffset = _boundDouble(
-                                    scrollOffset - userQueueCount * 64.0,
-                                    0.0,
-                                    double.infinity);
-                                _scrollController.jumpTo(targetOffset);
-                              }
-                              setState(() {
-                                _tracks.removeWhere((t) => t.isQueued);
-                                _isClearingQueue = false;
-                                _clearingUids.clear();
-                                _tapTransitionTracks = null;
-                              });
-                              widget.onClearQueue?.call();
-                              return;
-                            }
-
-                            final visibleQueuedUids = userQueuedTracks
-                                .sublist(offScreenClearedCount)
-                                .map((t) => t.id)
-                                .toList();
-
-                            setState(() {
-                              _slideDownUids.clear();
-                              _clearingUids
-                                ..clear()
-                                ..addAll(visibleQueuedUids);
-                              if (offScreenClearedCount > 0) {
-                                _tapTransitionTracks = currentTracks.sublist(offScreenClearedCount);
-                              }
-                            });
-
-                            if (offScreenClearedCount > 0 &&
-                                _scrollController.hasClients) {
-                              final targetOffset = _boundDouble(
-                                  scrollOffset - offScreenClearedCount * 64.0,
-                                  0.0,
-                                  double.infinity);
-                              _scrollController.jumpTo(targetOffset);
-                            }
-
-                            Future<void>.delayed(const Duration(milliseconds: 375), () {
-                              if (!mounted || _tapAnimationGeneration != gen) return;
-                              setState(() {
-                                _isClearingQueue = false;
-                                _tracks.removeWhere((t) => t.isQueued);
-                                _clearingUids.clear();
-                                _tapTransitionTracks = null;
-                                if (_pendingTracks case final pending?) {
-                                  _tracks = _sanitizeTracks(pending);
-                                  _pendingTracks = null;
-                                }
-                              });
-                              widget.onClearQueue?.call();
-                            });
-                          },
+                          hasUserQueue: !_isTransitionActive &&
+                              _tracks.any((t) => t.isQueued),
+                          onClearTapped: _handleClearUserQueue,
                         ),
                         QueueNowPlayingRow(
                           title: _nowPlaying.title,
                           artist: _nowPlaying.artist,
                           imageUrl: _nowPlaying.imageUrl,
-                          isPlaying: _isPlaying,
+                          isPlaying: displayedIsPlaying,
                           onTap: widget.dismissController.dismiss,
                           onPlayPause: () {
-                            setState(() {
-                              _isPlaying = !_isPlaying;
-                            });
+                            if (!widget.isLiveControllerBound) {
+                              setState(() {
+                                _isPlaying = !_isPlaying;
+                              });
+                            }
                             widget.onPlayPause?.call();
                           },
                         ),
@@ -968,27 +1097,31 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
                   child: QueueControlsLayout(
-                    shuffleMode: _shuffleMode,
-                    repeatMode: _repeatMode,
+                    shuffleMode: displayedShuffle,
+                    repeatMode: displayedRepeat,
                     isTimerActive: widget.isTimerActive,
                     onShuffleTapped: () {
-                      setState(() {
-                        _shuffleMode = _shuffleMode == QueueShuffleMode.all
-                            ? QueueShuffleMode.none
-                            : QueueShuffleMode.all;
-                      });
+                      if (!widget.isLiveControllerBound) {
+                        setState(() {
+                          _shuffleMode = _shuffleMode == QueueShuffleMode.all
+                              ? QueueShuffleMode.none
+                              : QueueShuffleMode.all;
+                        });
+                      }
                       widget.onShuffleTapped?.call();
                     },
                     onRepeatTapped: () {
-                      setState(() {
-                        if (_repeatMode == QueueRepeatMode.none) {
-                          _repeatMode = QueueRepeatMode.all;
-                        } else if (_repeatMode == QueueRepeatMode.all) {
-                          _repeatMode = QueueRepeatMode.one;
-                        } else {
-                          _repeatMode = QueueRepeatMode.none;
-                        }
-                      });
+                      if (!widget.isLiveControllerBound) {
+                        setState(() {
+                          if (_repeatMode == QueueRepeatMode.none) {
+                            _repeatMode = QueueRepeatMode.all;
+                          } else if (_repeatMode == QueueRepeatMode.all) {
+                            _repeatMode = QueueRepeatMode.one;
+                          } else {
+                            _repeatMode = QueueRepeatMode.none;
+                          }
+                        });
+                      }
                       widget.onRepeatTapped?.call();
                     },
                     onTimerTapped: () => widget.onTimerTapped?.call(),
@@ -1003,13 +1136,56 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
   }
 
   Widget _buildList(BuildContext context) {
-    final effectiveTracks = switch (_tapTransitionTracks) {
-      final transitionTracks? => transitionTracks,
-      null => _tracks,
+    final (
+      List<MockQueueTrack> effectiveTracks,
+      Set<String> slideDownUids,
+      Set<String> clearingUids,
+      String? tappedTrackUid,
+    ) = switch (_transitionState) {
+      _QueueTransitionIdle() => (_tracks, const <String>{}, const <String>{}, null),
+      _QueueTransitionTapSkip(
+        :final transitionTracks,
+        :final slideDownUids,
+        :final clearingUids,
+        :final tappedTrackUid,
+      ) =>
+        (transitionTracks, slideDownUids, clearingUids, tappedTrackUid),
+      _QueueTransitionClearUserQueue(
+        :final transitionTracks,
+        :final clearingUids,
+      ) =>
+        (
+          switch (transitionTracks) {
+            final slice? => slice,
+            null => _tracks,
+          },
+          const <String>{},
+          clearingUids,
+          null,
+        ),
     };
+
     if (effectiveTracks.isEmpty) {
       return _buildPlaceholder();
     }
+
+    // Build deterministic, occurrence-qualified row identity keys without ever
+    // embedding the positional list index.
+    final occurrenceCounts = <String, int>{};
+    final rowKeys = List<String>.generate(
+      effectiveTracks.length,
+      (i) {
+        final baseKey = effectiveTracks[i].identityKey;
+        final prevCount = switch (occurrenceCounts[baseKey]) {
+          final count? => count,
+          null => 0,
+        };
+        final nextCount = prevCount + 1;
+        occurrenceCounts[baseKey] = nextCount;
+        return nextCount == 1 ? baseKey : '${baseKey}_dup$nextCount';
+      },
+      growable: false,
+    );
 
     final bottomPad = MediaQuery.paddingOf(context).bottom + 104;
 
@@ -1025,45 +1201,40 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
         proxyDecorator: _proxyDecorator,
         itemCount: effectiveTracks.length,
         onReorderItem: (oldIndex, newIndex) {
-          if (_tapTransitionTracks != null || _clearingUids.isNotEmpty || _isClearingQueue) return;
+          if (_isTransitionActive) return;
           if (oldIndex >= 0 && oldIndex < _tracks.length && _tracks.isNotEmpty) {
             final maxIdx = _tracks.length - 1;
-            final destIndex = newIndex < 0 ? 0 : (newIndex > maxIdx ? maxIdx : newIndex);
-            setState(() {
-              final item = _tracks.removeAt(oldIndex);
-
-              int lastQueuedIdx = -1;
-              for (int i = _tracks.length - 1; i >= 0; i--) {
-                if (_tracks[i].isQueued) {
-                  lastQueuedIdx = i;
-                  break;
-                }
-              }
-
-              final bool targetIsQueued;
-              if (lastQueuedIdx == -1) {
-                targetIsQueued = destIndex == 0 && item.isQueued;
-              } else {
-                targetIsQueued = destIndex <= (lastQueuedIdx + 1);
-              }
-
-              _tracks.insert(destIndex, item.copyWith(isQueued: targetIsQueued));
-            });
+            final destIndex =
+                newIndex < 0 ? 0 : (newIndex > maxIdx ? maxIdx : newIndex);
+            if (!widget.isLiveControllerBound) {
+              setState(() {
+                final item = _tracks.removeAt(oldIndex);
+                final wasQueued = item.isQueued;
+                final otherQueuedCount =
+                    _tracks.where((t) => t.isQueued).length;
+                final targetIsQueued = wasQueued
+                    ? (destIndex <= otherQueuedCount)
+                    : (destIndex < otherQueuedCount);
+                _tracks.insert(
+                  destIndex,
+                  item.copyWith(isQueued: targetIsQueued),
+                );
+              });
+            }
             widget.onReorder?.call(oldIndex, destIndex);
           }
         },
         itemBuilder: (context, index) {
           final track = effectiveTracks[index];
-          final shouldAnimateInsert =
-              _animatedInsertUids.contains(track.id);
-          final shouldAnimateSlideDown =
-              _slideDownUids.contains(track.id);
-          final isClearingRow = _clearingUids.contains(track.id);
-          final isTappedRow = _tappedTrackUid == track.id;
+          final stableIdentity = rowKeys[index];
+          final shouldAnimateInsert = _animatedInsertUids.contains(track.id);
+          final shouldAnimateSlideDown = slideDownUids.contains(track.id);
+          final isClearingRow = clearingUids.contains(track.id);
+          final isTappedRow = tappedTrackUid == track.id;
 
           final itemKey = shouldAnimateSlideDown
-              ? ValueKey('track_${_sheetSessionId}_slidedown_${track.id}_$index')
-              : ValueKey('track_${_sheetSessionId}_${track.id}_$index');
+              ? ValueKey('track_${_sheetSessionId}_slidedown_$stableIdentity')
+              : ValueKey('track_${_sheetSessionId}_$stableIdentity');
 
           return QueueTrackRow(
             key: itemKey,
@@ -1076,23 +1247,28 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
             animateSlideDown: shouldAnimateSlideDown,
             isClearing: isClearingRow,
             isTappedPlaying: isTappedRow,
-            onTap: () => _handleTrackTapped(track),
+            onTap: () => _handleTrackTapped(track, index),
             onRemove: () {
-              if (_tapTransitionTracks != null || _clearingUids.isNotEmpty || _isClearingQueue) return;
-              setState(() {
-                if (index >= 0 && index < _tracks.length && _tracks[index].id == track.id) {
-                  _tracks.removeAt(index);
-                } else {
-                  final removeIndex = _tracks.indexWhere((t) => t.id == track.id);
-                  if (removeIndex != -1) {
-                    _tracks.removeAt(removeIndex);
+              if (_isTransitionActive) return;
+              if (!widget.isLiveControllerBound) {
+                setState(() {
+                  if (index >= 0 &&
+                      index < _tracks.length &&
+                      _tracks[index].id == track.id) {
+                    _tracks.removeAt(index);
+                  } else {
+                    final removeIndex =
+                        _tracks.indexWhere((t) => t.id == track.id);
+                    if (removeIndex != -1) {
+                      _tracks.removeAt(removeIndex);
+                    }
                   }
-                }
-              });
+                });
+              }
               widget.onTrackRemoved?.call(track);
             },
             onAddToQueue: () {
-              if (_tapTransitionTracks != null || _clearingUids.isNotEmpty || _isClearingQueue) return;
+              if (_isTransitionActive) return;
               widget.onAddToQueue?.call(track);
             },
           );
@@ -1231,9 +1407,10 @@ class _QueueHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final contextTitle = nowPlayingAlbum.isNotEmpty && nowPlayingAlbum != 'Unknown Album'
-        ? nowPlayingAlbum
-        : (nowPlayingArtist.isNotEmpty ? nowPlayingArtist : null);
+    final contextTitle =
+        nowPlayingAlbum.isNotEmpty && nowPlayingAlbum != 'Unknown Album'
+            ? nowPlayingAlbum
+            : (nowPlayingArtist.isNotEmpty ? nowPlayingArtist : null);
 
     return Padding(
       padding: const EdgeInsets.only(left: 16, right: 16, top: 2, bottom: 8),

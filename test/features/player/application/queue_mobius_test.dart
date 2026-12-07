@@ -1,14 +1,20 @@
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
-import 'package:musify_mu/features/player/application/queue/mobius/mobius_loop.dart';
-import 'package:musify_mu/features/player/application/queue/mobius/mobius_types.dart';
-import 'package:musify_mu/features/player/application/queue/mobius/queue_effect.dart';
-import 'package:musify_mu/features/player/application/queue/mobius/queue_event.dart';
-import 'package:musify_mu/features/player/application/queue/mobius/queue_mobius_update.dart';
-import 'package:musify_mu/features/player/application/queue/mobius/queue_model.dart';
+import 'package:musify_mu/features/player/application/queue/mobius/player_queue_mobius_controller.dart';
+import 'package:musify_mu/features/player/data/esperanto/context_player_play_client.dart';
+import 'package:musify_mu/features/player/data/esperanto/context_player_queue_client.dart';
+import 'package:musify_mu/features/player/data/esperanto/esperanto_transport.dart';
 import 'package:musify_mu/features/player/data/queue/queue_key_resolver.dart';
+import 'package:musify_mu/features/player/domain/commands/play_command.dart';
+import 'package:musify_mu/features/player/domain/commands/set_queue_command.dart';
+import 'package:musify_mu/features/player/domain/models/context.dart';
 import 'package:musify_mu/features/player/domain/models/context_track.dart';
+import 'package:musify_mu/features/player/domain/models/play_origin.dart';
 import 'package:musify_mu/features/player/domain/models/player_options.dart';
 import 'package:musify_mu/features/player/domain/models/player_queue.dart';
+import 'package:musify_mu/features/player/domain/models/player_response.dart';
 import 'package:musify_mu/features/player/domain/models/player_state.dart';
 
 void main() {
@@ -67,7 +73,7 @@ void main() {
       expect(next.effects.first, isA<RemoveTracksEffect>());
     });
 
-    test('ReorderTrackEvent dispatches ReorderTrackEffect without premature state mutation', () {
+    test('ReorderTrackEvent optimistically projects reordered queue and dispatches ReorderTrackEffect', () {
       final initial = QueueModel(
         playerQueue: PlayerQueue(nextTracks: [track1, track2]),
         contextTracks: [track1, track2],
@@ -77,20 +83,60 @@ void main() {
         ReorderTrackEvent(track: track2, destinationVisibleIndex: 0),
       );
 
-      expect(next.hasModel, isFalse);
+      expect(next.hasModel, isTrue);
+      final model = next.model;
+      expect(model, isNotNull);
+      if (model != null) {
+        expect(model.contextTracks.map((t) => t.uid), equals(['uid2', 'uid1']));
+        expect(model.userQueue, isEmpty);
+      }
       expect(next.hasEffects, isTrue);
       expect(next.effects.first, isA<ReorderTrackEffect>());
     });
 
-    test('ClearQueueEvent dispatches ClearQueueEffect', () {
+    test('ReorderTrackEvent moving context track to top of context section does not hijack into userQueue', () {
+      final initial = QueueModel(
+        playerQueue: PlayerQueue(nextTracks: [userTrack, track1, track2]),
+        userQueue: [userTrack],
+        contextTracks: [track1, track2],
+        totalQueuedCount: 1,
+      );
+      final next = queueMobiusUpdate(
+        initial,
+        ReorderTrackEvent(
+          track: track2,
+          destinationVisibleIndex: 1,
+          sourceVisibleIndex: 2,
+        ),
+      );
+
+      expect(next.hasModel, isTrue);
+      final model = next.model;
+      expect(model, isNotNull);
+      if (model != null) {
+        expect(model.userQueue.map((t) => t.uid), equals(['uid_u']));
+        expect(model.contextTracks.map((t) => t.uid), equals(['uid2', 'uid1']));
+        expect(model.totalQueuedCount, equals(1));
+      }
+    });
+
+    test('ClearQueueEvent optimistically clears userQueue while preserving contextTracks and dispatches ClearQueueEffect', () {
       final initial = QueueModel(
         playerQueue: PlayerQueue(nextTracks: [userTrack, track1]),
         userQueue: [userTrack],
         contextTracks: [track1],
+        totalQueuedCount: 1,
       );
       final next = queueMobiusUpdate(initial, const ClearQueueEvent());
 
-      expect(next.hasModel, isFalse);
+      expect(next.hasModel, isTrue);
+      final model = next.model;
+      expect(model, isNotNull);
+      if (model != null) {
+        expect(model.userQueue, isEmpty);
+        expect(model.totalQueuedCount, equals(0));
+        expect(model.contextTracks.map((t) => t.uid), equals(['uid1']));
+      }
       expect(next.hasEffects, isTrue);
       expect(next.effects.first, isA<ClearQueueEffect>());
     });
@@ -216,7 +262,142 @@ void main() {
       await sub.cancel();
       loop.dispose();
     });
+
+    test('QueueMobiusEffectHandler serializes rapid concurrent removals without resurrecting earlier removed tracks', () async {
+      final t1 = ContextTrack.builder('spotify:track:1').uid('u1').build();
+      final t2 = ContextTrack.builder('spotify:track:2').uid('u2').build();
+      final t3 = ContextTrack.builder('spotify:track:3').uid('u3').build();
+      final rawQueue = PlayerQueue(revision: '10', nextTracks: [t1, t2, t3]);
+
+      final fakeQueueClient = _AsyncRecordingQueueClient();
+      final handler = QueueMobiusEffectHandler(
+        queueClient: fakeQueueClient,
+        getCurrentQueue: () => rawQueue,
+        getCurrentModel: () => QueueModel(playerQueue: rawQueue),
+      );
+
+      // Dispatch two removals back-to-back before the first async SetQueue completes.
+      final results = await Future.wait([
+        handler.handleEffect(RemoveTracksEffect([t1])),
+        handler.handleEffect(RemoveTracksEffect([t2])),
+      ]);
+
+      expect(results, equals([null, null]));
+      expect(fakeQueueClient.commands.length, equals(2));
+      expect(
+        fakeQueueClient.commands[0].nextTracks.map((t) => t.uid),
+        equals(['u2', 'u3']),
+      );
+      expect(
+        fakeQueueClient.commands[1].nextTracks.map((t) => t.uid),
+        equals(['u3']),
+      );
+    });
+
+    test('PlayerResponseFailure rolls back optimistic state and clears pendingRemovalKeys', () async {
+      final t1 = ContextTrack.builder('spotify:track:1').uid('u1').build();
+      final t2 = ContextTrack.builder('spotify:track:2').uid('u2').build();
+      final initialQueue = PlayerQueue(revision: '5', nextTracks: [t1, t2]);
+
+      final failingClient = _AsyncRecordingQueueClient(
+        responseToReturn: const PlayerResponseFailure('set_queue_rejected'),
+      );
+      final controller = PlayerQueueMobiusController(
+        queueClient: failingClient,
+        initialModel: const QueueModel(isLoading: false),
+      );
+      addTearDown(() async {
+        await controller.close();
+      });
+
+      controller.dispatch(QueueUpdatedEvent(initialQueue));
+      expect(controller.state.visibleTracks.map((t) => t.uid), equals(['u1', 'u2']));
+
+      controller.dispatch(RemoveTrackEvent(t1));
+      // Optimistically hidden while SetQueue is in flight.
+      expect(controller.state.visibleTracks.map((t) => t.uid), equals(['u2']));
+
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      // Rolled back cleanly after backend failure: t1 is visible again!
+      expect(controller.state.pendingRemovalKeys, isEmpty);
+      expect(controller.state.visibleTracks.map((t) => t.uid), equals(['u1', 'u2']));
+      expect(controller.state.errorMessage, equals('set_queue_rejected'));
+    });
+
+    test('playContext forces CommandOptions(onlyForLocalDevice: true) for Vault contexts only', () async {
+      final fakePlayClient = _RecordingPlayClient();
+      final controller = PlayerQueueMobiusController(
+        playClient: fakePlayClient,
+        initialModel: const QueueModel(isLoading: false),
+      );
+      addTearDown(() async {
+        await controller.close();
+      });
+
+      await controller.playContext(
+        Context.builder('spotify:internal:vault-playlist:secret_1')
+            .metadata(const {'is_vault_context': 'true'})
+            .build(),
+        playOrigin: const PlayOrigin(featureIdentifier: 'vault_playlist'),
+      );
+      expect(fakePlayClient.commands.length, equals(1));
+      expect(
+        fakePlayClient.commands[0].commandOptions?.onlyForLocalDevice,
+        isTrue,
+      );
+
+      await controller.playContext(
+        Context.builder('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M').build(),
+        playOrigin: const PlayOrigin(featureIdentifier: 'playlist'),
+      );
+      expect(fakePlayClient.commands.length, equals(2));
+      expect(fakePlayClient.commands[1].commandOptions, isNull);
+    });
   });
+}
+
+final class _NoopTransport implements EsperantoTransport {
+  const _NoopTransport();
+
+  @override
+  Future<Uint8List> callSingle(String service, String method, Uint8List payload) async =>
+      Uint8List(0);
+
+  @override
+  Stream<Uint8List> callStream(String service, String method, Uint8List payload) =>
+      const Stream<Uint8List>.empty();
+
+  @override
+  Uint8List callSync(String service, String method, Uint8List payload) => Uint8List(0);
+}
+
+final class _AsyncRecordingQueueClient extends ContextPlayerQueueClient {
+  final List<SetQueueCommand> commands = [];
+  final PlayerResponse responseToReturn;
+
+  _AsyncRecordingQueueClient({
+    this.responseToReturn = const PlayerResponseSuccess(),
+  }) : super(const _NoopTransport());
+
+  @override
+  Future<PlayerResponse> setQueue(SetQueueCommand command) async {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    commands.add(command);
+    return responseToReturn;
+  }
+}
+
+final class _RecordingPlayClient extends ContextPlayerPlayClient {
+  final List<PlayCommand> commands = [];
+
+  _RecordingPlayClient() : super(const _NoopTransport());
+
+  @override
+  Future<PlayerResponse> play(PlayCommand command) async {
+    commands.add(command);
+    return const PlayerResponseSuccess();
+  }
 }
 
 class _MockEffectHandler implements MobiusEffectHandler<QueueEffect, QueueEvent> {

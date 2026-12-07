@@ -304,6 +304,7 @@ private:
         kPutState = 0,
         kSetDeviceInactive = 1,
         kProxyTransfer = 2,
+        kDeleteDevice = 3,
     };
 
     struct QueuedPutStateTask {
@@ -316,6 +317,9 @@ private:
     };
 
     void setup_dealer_callbacks();
+    [[nodiscard]] bool is_vault_mode_active() const;
+    void enter_vault_isolation(bool enqueue_server_delete);
+    void purge_all_pending_outbound_tasks();
     void enqueue_put_state(QueuedPutStateTask task);
     void purge_pending_local_player_state_tasks();
     PutStateResult execute_put_state_task(const QueuedPutStateTask& task);
@@ -351,6 +355,8 @@ private:
     mutable std::mutex state_mutex_;
     bool running_{false};
     bool local_active_{false};
+    bool vault_isolated_{false};
+    bool pending_vault_server_delete_{false};
     std::string last_cluster_active_device_id_;
     int64_t clock_skew_ms_{0};
     bool last_needs_state_updates_{false};

@@ -103,6 +103,15 @@ class DevicePickerSheet extends StatefulWidget {
       null => context.read<PlayerQueueMobiusController?>(),
     };
 
+    if (resolvedQueueController case final qc?
+        when qc.state.isVaultContextActive) {
+      dev.log(
+        'DevicePickerSheet.show suppressed: Vault context is active',
+        name: 'DevicePickerSheet',
+      );
+      return Future<void>.value();
+    }
+
     return showModalBottomSheet<void>(
       context: context,
       useRootNavigator: true,

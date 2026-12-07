@@ -9,9 +9,11 @@ import 'package:musify_mu/core/protocol/generated/spotify/contentagnostic/v2/pla
     as pb;
 import 'package:musify_mu/core/protocol/generated/spotify/extension_kind.pbenum.dart';
 import 'package:musify_mu/features/home_feed/domain/models/traits.dart';
-import 'package:musify_mu/features/player/data/services/spotify_head_resolver.dart';
 import 'package:musify_mu/features/player/data/services/spotify_hex_utils.dart';
 
+// Head URL building and bitrate classification live in native HeadFileManager
+// (cpp/content_delivery) since the Dart SpotifyHeadResolver was removed; the
+// plugin now emits one AudioPlayback per protobuf map entry.
 void main() {
   group('PlaybackTraitPlugin (ExtensionKind 212 - 1:1 with Spotify aks0.java)', () {
     const plugin = PlaybackTraitPlugin();
@@ -41,25 +43,21 @@ void main() {
       final payload = proto.writeToBuffer();
       final trait = plugin.parse(payload);
 
-      expect(trait.hasAudio, isTrue);
-      expect(trait.primaryFileIdHex, equals(expectedHex));
-      expect(
-        trait.headUrl,
-        equals(SpotifyHeadResolver.instance.buildHeadUrl(expectedHex)),
-      );
-      expect(trait.audioTracks.length, equals(1));
-      expect(trait.audioTracks.first.formatNumber, equals(1));
-      expect(trait.audioTracks.first.reportingUri, equals('spotify:play:report:123'));
-      expect(trait.audioTracks.first.startOffsetMs, equals(10500));
-      expect(trait.audioTracks.first.endOffsetMs, equals(40000));
+      expect(trait.audio, hasLength(1));
+      final playback = trait.audio.single;
+      expect(playback.reportingUri, equals('spotify:play:report:123'));
+      final source = playback.source as AudioHosted;
+      expect(source.audioId, equals(expectedHex));
+      expect(playback.offsets!.start, equals(const Duration(milliseconds: 10500)));
+      expect(playback.offsets!.end, equals(const Duration(seconds: 40)));
     });
 
-    test('Vorbis bitrate fallback: prefers 160 kbps, then falls back to closest 320 kbps, then 96 kbps', () {
+    test('parses one AudioPlayback per map entry keyed by format', () {
       final fileId96 = List<int>.filled(20, 0x09);
       final fileId320 = List<int>.filled(20, 0x32);
+      final hex96 = SpotifyHexUtils.formatFileId(fileId96);
       final hex320 = SpotifyHexUtils.formatFileId(fileId320);
 
-      // Scenario: 160 is missing, only 96 and 320 are provided
       final proto = pb.PlaybackTrait()
         ..audio.addAll([
           pb.AudioMapEntry()
@@ -74,28 +72,20 @@ void main() {
 
       final trait = plugin.parse(proto.writeToBuffer());
 
-      // Closest Vorbis bitrate fallback must pick 320 kbps
-      expect(trait.primaryFileIdHex, equals(hex320));
-      expect(
-        trait.headUrl,
-        equals(SpotifyHeadResolver.instance.buildHeadUrl(hex320)),
-      );
+      expect(trait.audio, hasLength(2));
+      final ids = trait.audio
+          .map((a) => (a.source as AudioHosted).audioId)
+          .toSet();
+      expect(ids, equals({hex96, hex320}));
     });
 
-    test('accurately classifies multi-stream hosted files by bitrate without formatNumber shadowing', () {
+    test('ignores nested hosted files; the hosted audio_id is the source of truth', () {
       // 16-byte HLS master audio ID
       final audioIdBytes = List<int>.generate(16, (i) => 0xaa);
-      // 20-byte file IDs
       final mp4_256Bytes = List<int>.filled(20, 0x1c);
       final vorbis_320Bytes = List<int>.filled(20, 0x5f);
-      final mp4_128Bytes = List<int>.filled(20, 0x3b);
-      final vorbis_160Bytes = List<int>.filled(20, 0x49);
-      final vorbis_96Bytes = List<int>.filled(20, 0x62);
-      final aac_24Bytes = List<int>.filled(20, 0xb7);
-      final flacBytes = List<int>.filled(20, 0x92);
 
-      final expectedVorbis160Hex = SpotifyHexUtils.formatFileId(vorbis_160Bytes);
-      final expectedMp4128Hex = SpotifyHexUtils.formatFileId(mp4_128Bytes);
+      final expectedMasterHex = SpotifyHexUtils.formatFileId(audioIdBytes);
 
       final proto = pb.PlaybackTrait()
         ..audio.add(
@@ -108,58 +98,15 @@ void main() {
                 ..files.addAll([
                   pb.AudioFile()..fileId = mp4_256Bytes..averageBitrate = 257624,
                   pb.AudioFile()..fileId = vorbis_320Bytes..averageBitrate = 361431,
-                  pb.AudioFile()..fileId = mp4_128Bytes..averageBitrate = 132398,
-                  pb.AudioFile()..fileId = flacBytes..averageBitrate = 1614849,
-                  pb.AudioFile()..fileId = aac_24Bytes..averageBitrate = 24317,
-                  pb.AudioFile()..fileId = vorbis_160Bytes..averageBitrate = 161679,
-                  pb.AudioFile()..fileId = vorbis_96Bytes..averageBitrate = 96917,
                 ]))),
         );
 
       final trait = plugin.parse(proto.writeToBuffer());
 
-      expect(trait.hasAudio, isTrue);
-      // Vorbis 160 must be picked for Chunk 0 Head (NOT mp4_256!)
-      expect(trait.primaryFileIdHex, equals(expectedVorbis160Hex));
-      expect(
-        trait.headUrl,
-        equals(SpotifyHeadResolver.instance.buildHeadUrl(expectedVorbis160Hex)),
-      );
-
-      // MP4_128 must be picked for Full Track AAC (NOT empty and NOT Vorbis!)
-      expect(trait.aacFileIdHex, equals(expectedMp4128Hex));
-
-      // 1 audio_id + 7 files = 8 audioTracks
-      expect(trait.audioTracks.length, equals(8));
-    });
-
-    test('accurately classifies files using explicit protobuf format field 2 (1:1 with Kotlin MusifyMU)', () {
-      final audioIdBytes = List<int>.generate(16, (i) => 0xbb);
-      final vorbis160Bytes = List<int>.filled(20, 0x01);
-      final mp4_128Bytes = List<int>.filled(20, 0x10);
-
-      final expectedVorbisHex = SpotifyHexUtils.formatFileId(vorbis160Bytes);
-      final expectedMp4Hex = SpotifyHexUtils.formatFileId(mp4_128Bytes);
-
-      final proto = pb.PlaybackTrait()
-        ..audio.add(
-          pb.AudioMapEntry()
-            ..key = 1
-            ..value = (pb.AudioPlayback()
-              ..hosted = (pb.AudioHosted()
-                ..audioId = audioIdBytes
-                ..files.addAll([
-                  // Tag 2 format = 1 (OGG_VORBIS_160)
-                  pb.AudioFile()..fileId = vorbis160Bytes..format = 1..averageBitrate = 160000,
-                  // Tag 2 format = 10 (MP4_128)
-                  pb.AudioFile()..fileId = mp4_128Bytes..format = 10..averageBitrate = 128000,
-                ]))),
-        );
-
-      final trait = plugin.parse(proto.writeToBuffer());
-
-      expect(trait.primaryFileIdHex, equals(expectedVorbisHex));
-      expect(trait.aacFileIdHex, equals(expectedMp4Hex));
+      expect(trait.audio, hasLength(1));
+      final source = trait.audio.single.source as AudioHosted;
+      expect(source.audioId, equals(expectedMasterHex));
+      expect(trait.audio.single.reportingUri, equals('spotify:play:report:456'));
     });
 
     test('parses pass-through CDN stream when hosted is absent', () {
@@ -176,10 +123,9 @@ void main() {
 
       final trait = plugin.parse(proto.writeToBuffer());
 
-      expect(trait.hasAudio, isTrue);
-      expect(trait.primaryFileIdHex, isEmpty);
-      expect(trait.passThroughCdnUrl, equals(cdnUrl));
-      expect(trait.audioTracks.first.cdnUrl, equals(cdnUrl));
+      expect(trait.audio, hasLength(1));
+      final source = trait.audio.single.source as AudioPassThrough;
+      expect(source.url, equals(cdnUrl));
     });
 
     test('registered in createDefaultExtendedMetadataPlugins and plugin registry', () {
@@ -198,9 +144,15 @@ void main() {
 
     test('KodiakCellMapper maps PlaybackTrait into typed CellKey', () {
       const trackUri = 'spotify:track:2YBt1Fy6ZLBCjxYjI8v2YW';
-      const trait = PlaybackTrait(
-        primaryFileIdHex: '0102030405060708090a0b0c0d0e0f1011121314',
-        headUrl: 'https://heads-fa.spotifycdn.com/head/0102030405060708090a0b0c0d0e0f1011121314',
+      final trait = PlaybackTrait(
+        audio: [
+          AudioPlayback(
+            source: AudioHosted(
+              audioId: '0102030405060708090a0b0c0d0e0f1011121314',
+            ),
+            reportingUri: '',
+          ),
+        ],
       );
 
       final input = {

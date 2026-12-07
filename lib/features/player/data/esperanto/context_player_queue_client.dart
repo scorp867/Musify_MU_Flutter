@@ -129,17 +129,15 @@ class ContextPlayerQueueClient extends EsperantoClientBase {
       req.options = _toCommandOptionsProto(options);
     }
 
-    final queueRevisionInt64 =
-        switch (Int64.tryParseInt(command.queueRevision)) {
-      final rev? => rev,
-      null => null,
-    };
-    if (queueRevisionInt64 == null) {
-      // 1:1 with pvy.java line 70-71: catch (NumberFormatException) -> png.m71652b("Invalid revision")
-      return const PlayerResponseFailure('Invalid revision');
+    final rawRev = command.queueRevision.trim();
+    if (rawRev.isNotEmpty) {
+      final parsedRev = _tryParseRevisionInt64(rawRev);
+      if (parsedRev == null) {
+        // 1:1 with pvy.java line 70-71: catch (NumberFormatException) -> png.m71652b("Invalid revision")
+        return const PlayerResponseFailure('Invalid revision');
+      }
+      req.queueRevision = parsedRev;
     }
-
-    req.queueRevision = queueRevisionInt64;
 
     final decoratedLoggingParams =
         _decorateLoggingParams(command.loggingParams);
@@ -262,6 +260,21 @@ class ContextPlayerQueueClient extends EsperantoClientBase {
       built.provider(p.provider);
     }
     return built.build();
+  }
+
+  static Int64? _tryParseRevisionInt64(String raw) {
+    if (Int64.tryParseInt(raw) case final signedRev?) {
+      return signedRev;
+    }
+    if (BigInt.tryParse(raw) case final bigRev?) {
+      final maxUint64 = BigInt.parse('FFFFFFFFFFFFFFFF', radix: 16);
+      if (bigRev >= BigInt.zero && bigRev <= maxUint64) {
+        final high32 = (bigRev >> 32).toInt();
+        final low32 = (bigRev & BigInt.from(0xFFFFFFFF)).toInt();
+        return Int64.fromInts(high32, low32);
+      }
+    }
+    return null;
   }
 
   // 1:1 with dsl1.m39189n

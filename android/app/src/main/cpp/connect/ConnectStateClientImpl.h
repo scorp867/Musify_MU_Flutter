@@ -24,6 +24,7 @@
 #ifndef MUSIFY_CONNECT_CONNECT_STATE_CLIENT_IMPL_H_
 #define MUSIFY_CONNECT_CONNECT_STATE_CLIENT_IMPL_H_
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -225,6 +226,14 @@ public:
     void set_local_device_id(std::string device_id);
     [[nodiscard]] std::string local_device_id() const;
 
+    // Blocks all outbound PUT/POST mutations to connect-state and connect-group
+    // while allowing DELETE connect-state/v1/devices/{device_id} deregistration.
+    void set_outbound_updates_blocked(bool blocked);
+    [[nodiscard]] bool outbound_updates_blocked() const noexcept;
+
+    // Cancels all stashed backoff, throttled PutState, and deferred volume replays.
+    void cancel_pending_put_states();
+
     void set_cluster_callback(ClusterCallback callback);
     void set_volume_applied_callback(VolumeAppliedCallback callback);
 
@@ -364,6 +373,7 @@ private:
     std::string spclient_base_url_;
     std::string connection_id_;
     std::string local_device_id_;
+    std::atomic<bool> outbound_updates_blocked_{false};
 
     mutable std::mutex callback_mutex_;
     ClusterCallback cluster_callback_;

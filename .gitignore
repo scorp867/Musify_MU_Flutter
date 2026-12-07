@@ -1,3 +1,6 @@
+# Ghidra project databases (huge binary; never tracked or hashed)
+spotify_ghidra_decompiled/
+
 # Miscellaneous
 .agent/
 *.class
@@ -82,3 +85,5 @@ vault-core-screens-figma-redesign.md
 vault-remaining-areas-figma-redesign.md
 vault-settings-figma-redesign.md
 vault-state-investigation.md
+
+/native/bin

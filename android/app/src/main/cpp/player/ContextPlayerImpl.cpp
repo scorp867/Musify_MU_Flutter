@@ -4818,13 +4818,40 @@ ContextPlayerImpl::OutboundForwardOutcome ContextPlayerImpl::try_forward_remote_
         const uint8_t* payload,
         size_t payload_len) {
     IRemotePlaybackDelegate* delegate = nullptr;
+    bool local_vault_active = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         delegate = remote_delegate_;
+        local_vault_active =
+            origin_ == PlaybackOrigin::kLocal &&
+            (SpotifyPlaybackPolicy::is_vault_context(
+                 context_uri_, context_url_, context_metadata_, play_origin_) ||
+             (context_uri_.empty() && current_track_.has_value() &&
+              SpotifyPlaybackPolicy::is_vault_entry(*current_track_)));
     }
-    if (delegate == nullptr || !delegate->is_remote_active()) {
+    if (local_vault_active || delegate == nullptr || !delegate->is_remote_active()) {
         return OutboundForwardOutcome{.intercepted = false, .ok = false};
     }
+
+    const auto is_vault_prepare_play = [](const DecodedPreparePlay& req) noexcept {
+        if (SpotifyPlaybackPolicy::is_vault_context(
+                req.context_uri, req.context_url, req.context_metadata, req.play_origin)) {
+            return true;
+        }
+        for (const auto& entry : req.tracks) {
+            if (SpotifyPlaybackPolicy::is_vault_entry(entry)) {
+                return true;
+            }
+        }
+        for (const auto& page : req.pages) {
+            for (const auto& entry : page.tracks) {
+                if (SpotifyPlaybackPolicy::is_vault_entry(entry)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
 
     std::string endpoint;
     std::string payload_json;
@@ -4845,7 +4872,8 @@ ContextPlayerImpl::OutboundForwardOutcome ContextPlayerImpl::try_forward_remote_
                 }
                 return OutboundForwardOutcome{.intercepted = true, .ok = false};
             }
-            only_for_local = parsed.command_options.only_for_local_device;
+            only_for_local =
+                parsed.command_options.only_for_local_device || is_vault_prepare_play(parsed);
             if (!only_for_local) {
                 endpoint = "play";
                 payload_json = build_play_command_json(endpoint, parsed, false);
@@ -4862,7 +4890,8 @@ ContextPlayerImpl::OutboundForwardOutcome ContextPlayerImpl::try_forward_remote_
             }
             return OutboundForwardOutcome{.intercepted = true, .ok = false};
         }
-        only_for_local = parsed.command_options.only_for_local_device;
+        only_for_local =
+            parsed.command_options.only_for_local_device || is_vault_prepare_play(parsed);
         if (!only_for_local) {
             endpoint = "prepare_play";
             payload_json = build_play_command_json(endpoint, parsed, true);
@@ -5043,7 +5072,8 @@ ContextPlayerImpl::OutboundForwardOutcome ContextPlayerImpl::try_forward_remote_
         if (!decode_add_to_queue_request_full(payload, payload_len, req)) {
             return OutboundForwardOutcome{.intercepted = true, .ok = false};
         }
-        only_for_local = req.options.only_for_local_device;
+        only_for_local =
+            req.options.only_for_local_device || SpotifyPlaybackPolicy::is_vault_entry(req.track);
         if (!only_for_local) {
             endpoint = "add_to_queue";
             payload_json = "{\"endpoint\":\"add_to_queue\",\"track\":";
@@ -5057,7 +5087,22 @@ ContextPlayerImpl::OutboundForwardOutcome ContextPlayerImpl::try_forward_remote_
         if (!decode_set_queue_request_full(payload, payload_len, req)) {
             return OutboundForwardOutcome{.intercepted = true, .ok = false};
         }
-        only_for_local = req.options.only_for_local_device;
+        bool has_vault_track = false;
+        for (const auto& entry : req.next_tracks) {
+            if (SpotifyPlaybackPolicy::is_vault_entry(entry)) {
+                has_vault_track = true;
+                break;
+            }
+        }
+        if (!has_vault_track) {
+            for (const auto& entry : req.prev_tracks) {
+                if (SpotifyPlaybackPolicy::is_vault_entry(entry)) {
+                    has_vault_track = true;
+                    break;
+                }
+            }
+        }
+        only_for_local = req.options.only_for_local_device || has_vault_track;
         if (!only_for_local) {
             endpoint = "set_queue";
             payload_json = "{\"endpoint\":\"set_queue\",\"next_tracks\":[";
@@ -5102,7 +5147,14 @@ ContextPlayerImpl::OutboundForwardOutcome ContextPlayerImpl::try_forward_remote_
         if (!decode_play_as_next_request_full(payload, payload_len, req)) {
             return OutboundForwardOutcome{.intercepted = true, .ok = false};
         }
-        only_for_local = req.options.only_for_local_device;
+        bool has_vault_track = false;
+        for (const auto& entry : req.tracks) {
+            if (SpotifyPlaybackPolicy::is_vault_entry(entry)) {
+                has_vault_track = true;
+                break;
+            }
+        }
+        only_for_local = req.options.only_for_local_device || has_vault_track;
         if (!only_for_local) {
             endpoint = "play_as_next_in_queue";
             payload_json = "{\"endpoint\":\"play_as_next_in_queue\",\"tracks\":[";
@@ -5120,6 +5172,9 @@ ContextPlayerImpl::OutboundForwardOutcome ContextPlayerImpl::try_forward_remote_
         if (!payload || payload_len == 0 ||
             !decode_context_submessage(payload, payload_len, parsed)) {
             return OutboundForwardOutcome{.intercepted = true, .ok = false};
+        }
+        if (is_vault_prepare_play(parsed)) {
+            return OutboundForwardOutcome{.intercepted = false, .ok = false};
         }
         endpoint = "update_context";
         payload_json = "{\"endpoint\":\"update_context\",\"context\":";
@@ -6313,6 +6368,11 @@ bool ContextPlayerImpl::set_queue(const uint8_t* payload, size_t len) {
             user_queue_.clear();
             std::vector<context_view::Entry> remaining_context;
             for (auto& t : req.next_tracks) {
+                if (t.is_delimiter() ||
+                    ContextProcessor::is_delimiter(t.uri) ||
+                    t.is_placeholder()) {
+                    break;
+                }
                 if (t.uid.empty()) {
                     t.uid = generate_hex_track_uid_20();
                 }
@@ -6324,13 +6384,17 @@ bool ContextPlayerImpl::set_queue(const uint8_t* payload, size_t len) {
                     t.metadata["provider"] = "queue";
                     user_queue_.push_back(std::move(t));
                 } else {
-                    t.provider = "context";
+                    const bool is_vault = SpotifyPlaybackPolicy::is_vault_entry(t);
+                    t.provider = is_vault
+                                     ? std::string(SpotifyPlaybackPolicy::kVaultProvider)
+                                     : "context";
                     t.metadata.erase("is_queued");
-                    t.metadata["provider"] = "context";
+                    t.metadata["provider"] = t.provider;
                     remaining_context.push_back(std::move(t));
                 }
             }
-            context_processor_.set_next_tracks_slice(remaining_context);
+            context_processor_.set_next_tracks_slice(
+                remaining_context, kDefaultLookaheadMaxCount);
             if (req.has_prev_tracks) {
                 explicit_prev_tracks_ = std::move(req.prev_tracks);
             }
@@ -7871,6 +7935,21 @@ bool ContextPlayerImpl::apply_connect_remote_command(
     const std::string& sent_by_device_id,
     uint32_t message_id,
     uint32_t target_alias_id) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const bool local_vault_active =
+            origin_ == PlaybackOrigin::kLocal &&
+            (SpotifyPlaybackPolicy::is_vault_context(
+                 context_uri_, context_url_, context_metadata_, play_origin_) ||
+             (context_uri_.empty() && current_track_.has_value() &&
+              SpotifyPlaybackPolicy::is_vault_entry(*current_track_)));
+        if (local_vault_active) {
+            PLAYER_REMOTE_LOGW(
+                "Rejecting inbound Connect command endpoint=%s while Vault context is active",
+                endpoint.c_str());
+            return false;
+        }
+    }
     const auto parsed = json::parse_json(command_json);
     const std::string resolved_endpoint =
         !endpoint.empty()
@@ -8178,6 +8257,11 @@ bool ContextPlayerImpl::apply_connect_remote_command(
                 user_queue_.clear();
                 std::vector<context_view::Entry> remaining_context;
                 for (auto& t : next_tracks) {
+                    if (t.is_delimiter() ||
+                        ContextProcessor::is_delimiter(t.uri) ||
+                        t.is_placeholder()) {
+                        break;
+                    }
                     const auto it = t.metadata.find("is_queued");
                     if ((it != t.metadata.end() && (it->second == "true" || it->second == "True")) ||
                         t.provider == "queue") {
@@ -8186,13 +8270,17 @@ bool ContextPlayerImpl::apply_connect_remote_command(
                         t.metadata["provider"] = "queue";
                         user_queue_.push_back(std::move(t));
                     } else {
-                        t.provider = "context";
+                        const bool is_vault = SpotifyPlaybackPolicy::is_vault_entry(t);
+                        t.provider = is_vault
+                                         ? std::string(SpotifyPlaybackPolicy::kVaultProvider)
+                                         : "context";
                         t.metadata["is_queued"] = "false";
-                        t.metadata["provider"] = "context";
+                        t.metadata["provider"] = t.provider;
                         remaining_context.push_back(std::move(t));
                     }
                 }
-                context_processor_.set_next_tracks_slice(remaining_context);
+                context_processor_.set_next_tracks_slice(
+                    remaining_context, kDefaultLookaheadMaxCount);
             }
             if (has_prev_arr) {
                 explicit_prev_tracks_ = std::move(prev_tracks);
@@ -8793,7 +8881,7 @@ void ContextPlayerImpl::emit_queue_locked() {
     }
 
     // Context lookahead tracks
-    const auto ctx_next = context_processor_.get_next_tracks(50);
+    const auto ctx_next = context_processor_.get_next_tracks(kDefaultLookaheadMaxCount);
     for (const auto& entry : ctx_next) {
         combined_next.push_back(normalize_delimiter_entry(entry));
     }

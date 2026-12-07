@@ -40,6 +40,7 @@ import 'package:musify_mu/features/player/data/queue/context_track_extensions.da
 import 'package:musify_mu/features/player/domain/commands/options/logging_params.dart';
 import 'package:musify_mu/features/player/domain/models/context_track.dart';
 import 'package:musify_mu/features/player/domain/models/playback_quality.dart';
+import 'package:musify_mu/features/player/domain/policies/spotify_track_eligibility_policy.dart';
 import 'package:musify_mu/features/player/presentation/screens/player_screen.dart';
 import 'package:musify_mu/features/player/presentation/widgets/mini_player_models.dart';
 import 'package:musify_mu/features/player/presentation/widgets/player_artwork.dart';
@@ -1007,6 +1008,15 @@ class _MiniPlayerState extends State<MiniPlayer>
         _resolveConnectController();
     final ConnectOutputStatusPolicy policy = _resolveOutputStatusPolicy();
     final MiniPlayerTrackBadges effectiveBadges = _resolveEffectiveBadges(state);
+    final ContextTrack? activeTrackForPolicy = switch (state?.nowPlaying) {
+      final np? => np,
+      null => widget.currentTrack,
+    };
+    final bool isConnectDisabled =
+        SpotifyTrackEligibilityPolicy.isVaultConnectDisabled(
+          playerState: state?.playerState,
+          currentTrack: activeTrackForPolicy,
+        );
 
     final double screenWidth = MediaQuery.sizeOf(context).width;
     final double fontScale = MediaQuery.textScalerOf(context).scale(1.0);
@@ -1183,6 +1193,7 @@ class _MiniPlayerState extends State<MiniPlayer>
                             connectController: effectiveConnectController,
                             connectState: connectState,
                             policy: policy,
+                            isConnectDisabled: isConnectDisabled,
                           ),
                         ),
                       ),
@@ -1222,14 +1233,22 @@ class _MiniPlayerState extends State<MiniPlayer>
     required ConnectMobiusController? connectController,
     required ConnectState? connectState,
     required ConnectOutputStatusPolicy policy,
+    required bool isConnectDisabled,
   }) {
     final ConnectIconState connectIconState = switch (connectState) {
-      final state? => resolveConnectIconState(state, policy: policy),
-      null => const ConnectIconIdle(),
+      final state? => resolveConnectIconState(
+          state,
+          policy: policy,
+          isDisabled: isConnectDisabled,
+        ),
+      null => isConnectDisabled
+          ? const ConnectIconDisabled()
+          : const ConnectIconIdle(),
     };
     final ConnectLabelState connectLabelState = switch (connectState) {
-      final state? => resolveConnectLabelState(state, policy: policy),
-      null => const ConnectLabelIdle(),
+      final state? when !isConnectDisabled =>
+        resolveConnectLabelState(state, policy: policy),
+      _ => const ConnectLabelIdle(),
     };
     final bool hasConnectLabel = connectLabelState is! ConnectLabelIdle;
 
@@ -1333,7 +1352,7 @@ class _MiniPlayerState extends State<MiniPlayer>
       _MiniPlayerActionButton(
         key: const ValueKey<String>('mini_player_connect_button'),
         tooltip: 'Devices',
-        onPressed: handleConnectTap,
+        onPressed: isConnectDisabled ? null : handleConnectTap,
         child: ConnectStateIcon(
           iconState: connectIconState,
           size: 24.0,
@@ -1939,7 +1958,7 @@ class _MiniPlayerActionButton extends StatelessWidget {
   });
 
   final String tooltip;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
   final Widget child;
 
   @override

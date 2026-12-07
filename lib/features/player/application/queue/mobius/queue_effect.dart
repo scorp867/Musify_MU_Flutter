@@ -26,14 +26,16 @@ final class RemoveTracksEffect extends QueueEffect {
 final class ReorderTrackEffect extends QueueEffect {
   final ContextTrack track;
   final int destinationIndex;
+  final int? sourceVisibleIndex;
 
   const ReorderTrackEffect({
     required this.track,
     required this.destinationIndex,
+    this.sourceVisibleIndex,
   });
 
   @override
-  List<Object?> get props => [track, destinationIndex];
+  List<Object?> get props => [track, destinationIndex, sourceVisibleIndex];
 }
 
 /// Adds or moves a track to user queue (1:1 with Spotify `pax0.java`).

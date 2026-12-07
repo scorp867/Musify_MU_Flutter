@@ -33,6 +33,36 @@ std::string entry_identity_key(const context_view::Entry& entry) {
     return entry.uid.empty() ? entry.uri : entry.uid;
 }
 
+bool is_vault_like_entry(const context_view::Entry& entry) noexcept {
+    if (entry.provider == "musify_vault") {
+        return true;
+    }
+    if (entry.uid.rfind("vault_", 0) == 0 ||
+        entry.uri.rfind("vault:", 0) == 0 ||
+        entry.uri.rfind("musify:vault:", 0) == 0) {
+        return true;
+    }
+    if (const auto it = entry.metadata.find("is_vault_track");
+        it != entry.metadata.end() && it->second == "true") {
+        return true;
+    }
+    if (const auto it = entry.metadata.find("musify_vault_masked");
+        it != entry.metadata.end() && it->second == "true") {
+        return true;
+    }
+    if (entry.metadata.find("vault_track_id") != entry.metadata.end() ||
+        entry.metadata.find("vault_playlist_id") != entry.metadata.end() ||
+        entry.metadata.find("vault_source_type") != entry.metadata.end()) {
+        return true;
+    }
+    if (const auto it = entry.metadata.find("local_file_path");
+        it != entry.metadata.end() &&
+        it->second.find("vault_media/.nomedia") != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
 void normalize_context_entry(context_view::Entry& entry) {
     if (entry.uid.empty()) {
         entry.uid = generate_track_uid();
@@ -352,28 +382,40 @@ void ContextProcessor::filter_next_tracks(const std::vector<context_view::Entry>
     rebuild_cyclic_list_locked();
 }
 
-void ContextProcessor::set_next_tracks_slice(const std::vector<context_view::Entry>& reordered_next) {
+void ContextProcessor::set_next_tracks_slice(
+        const std::vector<context_view::Entry>& reordered_next,
+        int32_t exposed_lookahead_limit) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (index_ < 0) return;
 
+    const int32_t effective_limit = std::max<int32_t>(0, exposed_lookahead_limit);
+
     std::vector<context_view::Entry> normalized_next;
     normalized_next.reserve(reordered_next.size());
-    std::unordered_set<std::string> incoming_uids;
-    incoming_uids.reserve(reordered_next.size());
+    std::unordered_set<std::string> incoming_keys;
+    incoming_keys.reserve(reordered_next.size());
+    std::unordered_map<std::string, size_t> incoming_key_counts;
+    incoming_key_counts.reserve(reordered_next.size());
+
     for (const auto& req : reordered_next) {
+        if (req.is_delimiter() || is_delimiter(req.uri) || req.is_placeholder()) {
+            continue;
+        }
         auto track = req;
         if (track.uid.empty()) {
             track.uid = generate_track_uid();
         }
-        track.provider = "context";
-        track.metadata["provider"] = "context";
+        track.provider = is_vault_like_entry(track) ? "musify_vault" : "context";
+        track.metadata["provider"] = track.provider;
         track.metadata["is_queued"] = "false";
-        incoming_uids.insert(track.uid);
+        const std::string key = entry_identity_key(track);
+        incoming_keys.insert(key);
+        ++incoming_key_counts[key];
         normalized_next.push_back(std::move(track));
     }
 
     auto apply_slice_to_list = [&](std::vector<context_view::Entry>& list,
-                                   std::unordered_set<std::string>* removed_keys_out) {
+                                   std::unordered_map<std::string, size_t>* removed_key_counts_out) {
         if (index_ + 1 >= static_cast<int32_t>(list.size())) {
             for (const auto& track : normalized_next) {
                 list.push_back(track);
@@ -384,19 +426,41 @@ void ContextProcessor::set_next_tracks_slice(const std::vector<context_view::Ent
         std::vector<context_view::Entry> tail(list.begin() + (index_ + 1), list.end());
         list.erase(list.begin() + (index_ + 1), list.end());
 
-        // 1. Directly adopt the client's resolved reordered slice
+        // 1. Adopt the client's resolved reordered slice for the exposed lookahead window.
         for (const auto& track : normalized_next) {
             list.push_back(track);
         }
 
-        // 2. Preserve unexposed trailing tail items (delimiters, placeholders, and tracks beyond lookahead)
+        // 2. Partition the previous tail into:
+        //    (a) the exposed window (up to effective_limit tracks prior to any delimiter/placeholder):
+        //        omissions here are intentional client deletions and must NOT be re-appended;
+        //    (b) the unexposed tail (delimiters, placeholders, and tracks beyond effective_limit):
+        //        preserved in order unless already placed into normalized_next.
+        int32_t exposed_seen = 0;
+        bool reached_boundary = false;
+        auto remaining_incoming_counts = incoming_key_counts;
+
         for (auto& item : tail) {
-            if (item.is_delimiter() || item.is_placeholder()) {
+            if (item.is_delimiter() || is_delimiter(item.uri) || item.is_placeholder()) {
+                reached_boundary = true;
                 list.push_back(std::move(item));
-            } else if (!item.uid.empty() && incoming_uids.find(item.uid) == incoming_uids.end()) {
+                continue;
+            }
+
+            const std::string key = entry_identity_key(item);
+            if (!reached_boundary && exposed_seen < effective_limit) {
+                ++exposed_seen;
+                auto count_it = remaining_incoming_counts.find(key);
+                if (count_it != remaining_incoming_counts.end() && count_it->second > 0) {
+                    --(count_it->second);
+                } else if (removed_key_counts_out != nullptr && !key.empty()) {
+                    ++((*removed_key_counts_out)[key]);
+                }
+                continue;
+            }
+
+            if (incoming_keys.find(key) == incoming_keys.end()) {
                 list.push_back(std::move(item));
-            } else if (removed_keys_out != nullptr && !item.uid.empty()) {
-                removed_keys_out->insert(item.uid);
             }
         }
     };
@@ -409,26 +473,35 @@ void ContextProcessor::set_next_tracks_slice(const std::vector<context_view::Ent
         }
         build_shuffled_order_locked();
     } else {
-        std::unordered_set<std::string> prefix_uids;
+        std::unordered_map<std::string, size_t> prefix_key_counts;
         const int32_t prefix_end = std::min(index_, static_cast<int32_t>(shuffled_order_.size()) - 1);
         for (int32_t i = 0; i <= prefix_end; ++i) {
-            if (!shuffled_order_[static_cast<size_t>(i)].uid.empty()) {
-                prefix_uids.insert(shuffled_order_[static_cast<size_t>(i)].uid);
+            const std::string key = entry_identity_key(shuffled_order_[static_cast<size_t>(i)]);
+            if (!key.empty()) {
+                ++prefix_key_counts[key];
             }
         }
 
-        std::unordered_set<std::string> removed_uids;
-        apply_slice_to_list(shuffled_order_, &removed_uids);
-        for (const auto& uid : incoming_uids) {
-            removed_uids.erase(uid);
-        }
+        std::unordered_map<std::string, size_t> removed_key_counts;
+        apply_slice_to_list(shuffled_order_, &removed_key_counts);
 
-        if (!removed_uids.empty()) {
+        if (!removed_key_counts.empty()) {
             auto lit = loaded_tracks_.begin();
             while (lit != loaded_tracks_.end()) {
-                if (!lit->uid.empty() &&
-                    prefix_uids.find(lit->uid) == prefix_uids.end() &&
-                    removed_uids.find(lit->uid) != removed_uids.end()) {
+                if (lit->is_delimiter() || is_delimiter(lit->uri) || lit->is_placeholder()) {
+                    ++lit;
+                    continue;
+                }
+                const std::string key = entry_identity_key(*lit);
+                auto pref_it = prefix_key_counts.find(key);
+                if (pref_it != prefix_key_counts.end() && pref_it->second > 0) {
+                    --(pref_it->second);
+                    ++lit;
+                    continue;
+                }
+                auto rem_it = removed_key_counts.find(key);
+                if (rem_it != removed_key_counts.end() && rem_it->second > 0) {
+                    --(rem_it->second);
                     lit = loaded_tracks_.erase(lit);
                 } else {
                     ++lit;
@@ -436,16 +509,18 @@ void ContextProcessor::set_next_tracks_slice(const std::vector<context_view::Ent
             }
         }
 
-        std::unordered_set<std::string> existing_loaded_uids;
-        existing_loaded_uids.reserve(loaded_tracks_.size());
+        std::unordered_set<std::string> existing_loaded_keys;
+        existing_loaded_keys.reserve(loaded_tracks_.size());
         for (const auto& item : loaded_tracks_) {
-            if (!item.uid.empty()) {
-                existing_loaded_uids.insert(item.uid);
+            const std::string key = entry_identity_key(item);
+            if (!key.empty()) {
+                existing_loaded_keys.insert(key);
             }
         }
         for (const auto& track : normalized_next) {
-            if (existing_loaded_uids.find(track.uid) == existing_loaded_uids.end()) {
-                existing_loaded_uids.insert(track.uid);
+            const std::string key = entry_identity_key(track);
+            if (!key.empty() && existing_loaded_keys.find(key) == existing_loaded_keys.end()) {
+                existing_loaded_keys.insert(key);
                 loaded_tracks_.push_back(track);
             }
         }

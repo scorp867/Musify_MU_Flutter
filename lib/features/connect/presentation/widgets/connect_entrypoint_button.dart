@@ -51,7 +51,7 @@ class ConnectEntrypointButton extends StatelessWidget {
     };
 
     final ConnectLabelState labelState = switch (connectState) {
-      final state? when showLabel => resolveConnectLabelState(
+      final state? when showLabel && !isDisabled => resolveConnectLabelState(
           state,
           policy: outputStatusPolicy,
         ),

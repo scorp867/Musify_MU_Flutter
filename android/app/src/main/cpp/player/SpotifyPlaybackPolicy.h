@@ -190,13 +190,24 @@ public:
         return false;
     }
 
-    [[nodiscard]] static bool is_private_or_local_snapshot(
+    [[nodiscard]] static bool is_vault_snapshot(
         const ContextPlayerImpl::ConnectPlayerSnapshot& snapshot) noexcept {
         if (is_vault_context(
                 snapshot.context_uri,
                 snapshot.context_url,
                 snapshot.context_metadata,
-                snapshot.play_origin) ||
+                snapshot.play_origin)) {
+            return true;
+        }
+        if (snapshot.current_track.has_value() && is_vault_entry(*snapshot.current_track)) {
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] static bool is_private_or_local_snapshot(
+        const ContextPlayerImpl::ConnectPlayerSnapshot& snapshot) noexcept {
+        if (is_vault_snapshot(snapshot) ||
             is_local_context(
                 snapshot.context_uri,
                 snapshot.context_url,
@@ -204,8 +215,7 @@ public:
             return true;
         }
         if (snapshot.current_track.has_value()) {
-            return is_vault_entry(*snapshot.current_track) ||
-                   is_local_entry(*snapshot.current_track);
+            return is_local_entry(*snapshot.current_track);
         }
         return false;
     }

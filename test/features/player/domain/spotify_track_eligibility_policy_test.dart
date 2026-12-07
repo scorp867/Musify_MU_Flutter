@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:musify_mu/features/player/application/queue/player_queue_state.dart';
+import 'package:musify_mu/features/player/domain/models/context.dart';
 import 'package:musify_mu/features/player/domain/models/context_track.dart';
 import 'package:musify_mu/features/player/domain/models/now_playing_view_model.dart';
 import 'package:musify_mu/features/player/domain/models/play_origin.dart';
@@ -176,5 +177,70 @@ void main() {
         );
       }
     });
+
+    test(
+      'isVaultConnectDisabled stays true for entire Vault context even when normal Spotify playlist tracks are queued and playing',
+      () {
+        final normalQueuedTrack =
+            ContextTrack.builder('spotify:track:3ySVdXje5nm31d7vL3jNV3')
+                .uid('queued_public_1')
+                .provider('queue')
+                .metadata(const {
+                  ContextTrackMetadata.keyTitle: 'Public Song In Queue',
+                  ContextTrackMetadata.keyIsQueued: 'true',
+                })
+                .build();
+
+        final vaultContextPlayingQueuedNormalTrack = PlayerState(
+          contextUri: 'spotify:internal:vault-playlist:vault_pl_42',
+          contextUrl: 'context://spotify:internal:vault-playlist:vault_pl_42',
+          contextMetadata: const {'is_vault_context': 'true'},
+          playOrigin: const PlayOrigin(
+            featureIdentifier: 'vault_playlist',
+            viewUri: 'spotify:internal:vault-playlist:vault_pl_42',
+          ),
+          track: normalQueuedTrack,
+          isPlaying: true,
+          isPaused: false,
+        );
+
+        expect(
+          SpotifyTrackEligibilityPolicy.isVaultConnectDisabled(
+            playerState: vaultContextPlayingQueuedNormalTrack,
+            currentTrack: normalQueuedTrack,
+          ),
+          isTrue,
+        );
+
+        final publicContextState = PlayerState(
+          contextUri: 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M',
+          playOrigin: const PlayOrigin(featureIdentifier: 'playlist'),
+          track: normalQueuedTrack,
+          isPlaying: true,
+          isPaused: false,
+        );
+
+        expect(
+          SpotifyTrackEligibilityPolicy.isVaultConnectDisabled(
+            playerState: publicContextState,
+            currentTrack: normalQueuedTrack,
+          ),
+          isFalse,
+        );
+
+        expect(
+          SpotifyTrackEligibilityPolicy.isVaultContextModel(
+            Context.builder('spotify:internal:vault-track:vt_9').build(),
+          ),
+          isTrue,
+        );
+        expect(
+          SpotifyTrackEligibilityPolicy.isVaultContextModel(
+            Context.builder('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M').build(),
+          ),
+          isFalse,
+        );
+      },
+    );
   });
 }

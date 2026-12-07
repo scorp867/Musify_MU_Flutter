@@ -9,11 +9,12 @@
 //   - `p199p/erl.java:40-69` (`m42237b` delimiter & hidden/banned track filtering)
 // ============================================================================
 
+import 'dart:async';
+
 import '../../../data/esperanto/context_player_control_client.dart';
 import '../../../data/esperanto/context_player_options_client.dart';
 import '../../../data/esperanto/context_player_queue_client.dart';
 import '../../../data/queue/queue_key_resolver.dart';
-import '../../../data/queue/queue_track_filter.dart';
 import '../../../domain/commands/add_to_queue_command.dart';
 import '../../../domain/commands/options/command_options.dart';
 import '../../../domain/commands/pause_command.dart';
@@ -27,21 +28,32 @@ import '../../../domain/commands/skip_to_next_track_command.dart';
 import '../../../domain/commands/skip_to_prev_track_command.dart';
 import '../../../domain/models/context_track.dart';
 import '../../../domain/models/player_queue.dart';
+import '../../../domain/models/player_response.dart';
 import 'mobius_types.dart';
 import 'queue_effect.dart';
 import 'queue_event.dart';
 import 'queue_model.dart';
+import 'queue_mutation_projector.dart';
 
 /// 1:1 replica of Spotify Mobius Queue Effect Handler (`tbx0.java`, `sfo0.java`, `wos0.java`, `lgx0.java`).
 ///
 /// Executes asynchronous side effects against Esperanto ContextPlayer clients,
-/// maintaining native Orbit as the single source of truth.
+/// serializing all queue-mutating operations in a strict FIFO chain against the
+/// latest committed/staged queue snapshot and propagating explicit rollback
+/// events when a mutation fails.
 class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, QueueEvent> {
   final ContextPlayerQueueClient? queueClient;
   final ContextPlayerControlClient? controlClient;
   final ContextPlayerOptionsClient? optionsClient;
   final PlayerQueue Function() getCurrentQueue;
   final QueueModel Function() getCurrentModel;
+  void Function()? onMutationsIdle;
+
+  Future<void> _mutationChain = Future<void>.value();
+  int _pendingMutationCount = 0;
+  PlayerQueue? _latestCommittedEngineQueue;
+  PlayerQueue? _stagedWorkingQueue;
+  PlayerQueue? _lastStandaloneSourceQueue;
 
   QueueMobiusEffectHandler({
     this.queueClient,
@@ -49,7 +61,115 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
     this.optionsClient,
     required this.getCurrentQueue,
     required this.getCurrentModel,
+    this.onMutationsIdle,
   });
+
+  /// True while one or more queue mutations are executing or queued in FIFO order.
+  bool get hasPendingMutations => _pendingMutationCount > 0;
+
+  /// Records an authoritative queue emission from the native C++ engine.
+  void notifyEngineQueueCommitted(PlayerQueue engineQueue) {
+    _latestCommittedEngineQueue = engineQueue;
+    if (_pendingMutationCount == 0) {
+      _stagedWorkingQueue = engineQueue;
+    }
+  }
+
+  /// Resets staged queue state when the queue is explicitly reset.
+  void notifyQueueReset() {
+    _latestCommittedEngineQueue = PlayerQueue.empty;
+    if (_pendingMutationCount == 0) {
+      _stagedWorkingQueue = PlayerQueue.empty;
+    }
+  }
+
+  PlayerQueue _resolveWorkingBaseQueue() {
+    if (_latestCommittedEngineQueue == null) {
+      final externalQueue = getCurrentQueue();
+      if (_stagedWorkingQueue case final staged?
+          when identical(externalQueue, _lastStandaloneSourceQueue)) {
+        return staged;
+      }
+      _lastStandaloneSourceQueue = externalQueue;
+      return externalQueue;
+    }
+    if (_stagedWorkingQueue case final staged?) {
+      return staged;
+    }
+    if (_latestCommittedEngineQueue case final committed?) {
+      return committed;
+    }
+    return getCurrentQueue();
+  }
+
+  Future<QueueEvent?> _enqueueSerialMutation(
+    Future<QueueEvent?> Function() action,
+  ) {
+    _pendingMutationCount++;
+    final completer = Completer<QueueEvent?>();
+    _mutationChain = _mutationChain.then((_) async {
+      try {
+        final event = await action();
+        completer.complete(event);
+      } catch (err) {
+        completer.complete(QueueErrorEvent(err.toString()));
+      } finally {
+        _pendingMutationCount--;
+        if (_pendingMutationCount == 0) {
+          if (onMutationsIdle case final idleCallback?) {
+            idleCallback();
+          }
+        }
+      }
+    });
+    return completer.future;
+  }
+
+  Future<QueueEvent?> _commitSetQueueMutation({
+    required ContextPlayerQueueClient qc,
+    required PlayerQueue baseQueue,
+    required PlayerQueue updatedQueue,
+    Set<String> removedKeys = const {},
+  }) async {
+    try {
+      final command = SetQueueCommand.builder(playerQueue: updatedQueue)
+          .options(CommandOptions.builder().overrideRestrictions(true).build())
+          .build();
+      final response = await qc.setQueue(command);
+      return switch (response) {
+        PlayerResponseSuccess() => () {
+            _stagedWorkingQueue = updatedQueue;
+            return null;
+          }(),
+        PlayerResponseFailure(:final reasons) => () {
+            _stagedWorkingQueue = baseQueue;
+            return QueueMutationFailedEvent(
+              rollbackQueue: baseQueue,
+              failedRemovalKeys: removedKeys,
+              errorMessage: reasons.isEmpty ? 'Queue update failed' : reasons,
+            );
+          }(),
+      };
+    } catch (err) {
+      _stagedWorkingQueue = baseQueue;
+      return QueueMutationFailedEvent(
+        rollbackQueue: baseQueue,
+        failedRemovalKeys: removedKeys,
+        errorMessage: err.toString(),
+      );
+    }
+  }
+
+  static QueueEvent? _mapCommandResponse(
+    PlayerResponse response,
+    String defaultError,
+  ) {
+    return switch (response) {
+      PlayerResponseSuccess() => null,
+      PlayerResponseFailure(:final reasons) =>
+        QueueErrorEvent(reasons.isEmpty ? defaultError : reasons),
+    };
+  }
 
   @override
   Future<QueueEvent?> handleEffect(QueueEffect effect) async {
@@ -57,187 +177,151 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
       switch (effect) {
         // 1:1 with Spotify sfo0.java case 27 & xos0.java m92227d
         case RemoveTracksEffect(:final tracks):
-          final qc = queueClient;
-          if (qc == null) return null;
+          return await _enqueueSerialMutation(() async {
+            final qc = queueClient;
+            if (qc == null) return null;
 
-          final keysToRemove = tracks.map(QueueKeyResolver.resolveKey).toList();
-
-          final remaining = <ContextTrack>[];
-          for (final t in currentQueueTracks()) {
-            final key = QueueKeyResolver.resolveKey(t);
-            final removeIdx = keysToRemove.indexOf(key);
-            if (removeIdx != -1) {
-              keysToRemove.removeAt(removeIdx);
-            } else {
-              remaining.add(t);
-            }
-          }
-
-          final current = getCurrentQueue();
-          final updatedQueue = current.toBuilder().nextTracks(remaining).build();
-          final command = SetQueueCommand.builder(playerQueue: updatedQueue)
-              .options(CommandOptions.builder().overrideRestrictions(true).build())
-              .build();
-          await qc.setQueue(command);
-          return null;
+            final baseQueue = _resolveWorkingBaseQueue();
+            final removedKeys = Set<String>.unmodifiable(
+              tracks.map(QueueKeyResolver.resolveKey).toSet(),
+            );
+            final updatedQueue = QueueMutationProjector.removeTracks(
+              baseQueue,
+              tracks,
+            );
+            return _commitSetQueueMutation(
+              qc: qc,
+              baseQueue: baseQueue,
+              updatedQueue: updatedQueue,
+              removedKeys: removedKeys,
+            );
+          });
 
         // 1:1 with Spotify wos0.java lines 40-87 & lr5.java lines 580-596:
         // Resolve the visible `destinationIndex` against the delimiter-filtered
         // visible list and map it back to raw `nextTracks` so delimiters and
         // post-delimiter tracks are never crossed or lost.
-        case ReorderTrackEffect(:final track, :final destinationIndex):
-          final qc = queueClient;
-          if (qc == null) return null;
+        case ReorderTrackEffect(
+            :final track,
+            :final destinationIndex,
+            :final sourceVisibleIndex,
+          ):
+          return await _enqueueSerialMutation(() async {
+            final qc = queueClient;
+            if (qc == null) return null;
 
-          final current = getCurrentQueue();
-          final nextTracks = List<ContextTrack>.from(current.nextTracks);
-          if (nextTracks.isEmpty) return null;
+            final baseQueue = _resolveWorkingBaseQueue();
+            if (baseQueue.nextTracks.isEmpty) return null;
 
-          final filtered = QueueTrackFilter.partitionAndFilter(nextTracks);
-          final visibleTracks = <ContextTrack>[
-            ...filtered.userQueue,
-            ...filtered.contextTracks,
-          ];
-          if (visibleTracks.isEmpty) return null;
-
-          final maxVisibleIdx = visibleTracks.length - 1;
-          final boundVisibleDest = destinationIndex < 0
-              ? 0
-              : (destinationIndex > maxVisibleIdx ? maxVisibleIdx : destinationIndex);
-          final targetVisibleTrack = visibleTracks[boundVisibleDest];
-
-          int findRawIndex(ContextTrack needle) {
-            final needleKey = QueueKeyResolver.resolveKey(needle);
-            for (int i = 0; i < nextTracks.length; i++) {
-              if (QueueKeyResolver.resolveKey(nextTracks[i]) == needleKey) {
-                return i;
-              }
-            }
-            if (needle.uid.isNotEmpty) {
-              for (int i = 0; i < nextTracks.length; i++) {
-                if (nextTracks[i].uid == needle.uid) {
-                  return i;
-                }
-              }
-            }
-            return -1;
-          }
-
-          final sourceIndex = findRawIndex(track);
-          final rawDestIndex = findRawIndex(targetVisibleTrack);
-          if (sourceIndex == -1 || rawDestIndex == -1) return null;
-
-          final trackKey = QueueKeyResolver.resolveKey(track);
-          int lastVisibleQueuedIdx = -1;
-          for (int i = visibleTracks.length - 1; i >= 0; i--) {
-            final candidate = visibleTracks[i];
-            final isSameTrack =
-                QueueKeyResolver.resolveKey(candidate) == trackKey ||
-                (track.uid.isNotEmpty && candidate.uid == track.uid);
-            if (!isSameTrack && QueueKeyResolver.isQueued(candidate)) {
-              lastVisibleQueuedIdx = i;
-              break;
-            }
-          }
-
-          final bool targetIsQueued;
-          if (lastVisibleQueuedIdx == -1) {
-            targetIsQueued =
-                boundVisibleDest == 0 && QueueKeyResolver.isQueued(track);
-          } else {
-            targetIsQueued = boundVisibleDest <= (lastVisibleQueuedIdx + 1);
-          }
-
-          final movedItem = nextTracks.removeAt(sourceIndex);
-          final updatedMetadata = Map<String, String>.from(movedItem.metadata);
-          updatedMetadata[ContextTrackMetadata.keyIsQueued] = targetIsQueued ? 'true' : 'false';
-          updatedMetadata['provider'] = targetIsQueued ? 'queue' : 'context';
-
-          final mutatedTrack = movedItem
-              .toBuilder()
-              .provider(targetIsQueued ? 'queue' : 'context')
-              .metadata(updatedMetadata)
-              .build();
-
-          final insertIdx =
-              rawDestIndex <= nextTracks.length ? rawDestIndex : nextTracks.length;
-          nextTracks.insert(insertIdx, mutatedTrack);
-
-          final updatedQueue = current.toBuilder().nextTracks(nextTracks).build();
-          final command = SetQueueCommand.builder(playerQueue: updatedQueue)
-              .options(CommandOptions.builder().overrideRestrictions(true).build())
-              .build();
-          await qc.setQueue(command);
-          return null;
+            final updatedQueue = QueueMutationProjector.reorderTrack(
+              baseQueue,
+              track: track,
+              destinationVisibleIndex: destinationIndex,
+              sourceVisibleIndex: sourceVisibleIndex,
+            );
+            return _commitSetQueueMutation(
+              qc: qc,
+              baseQueue: baseQueue,
+              updatedQueue: updatedQueue,
+            );
+          });
 
         // 1:1 with Spotify p2k1 line 207 / dwp0 lines 28-33 / pvy.java line 36
         // Appends to user queue without mutating or removing context tracks
         case AddToQueueEffect(:final track, :final playNext, :final loggingParams):
-          final ctrl = controlClient;
-          final qc = queueClient;
+          return await _enqueueSerialMutation(() async {
+            final ctrl = controlClient;
+            final qc = queueClient;
 
-          if (playNext && ctrl != null) {
-            final builder = PlayAsNextInQueueCommand.builder([track]);
-            if (loggingParams case final lp?) {
-              builder.loggingParams(lp);
+            if (playNext && ctrl != null) {
+              final builder = PlayAsNextInQueueCommand.builder([track]);
+              if (loggingParams case final lp?) {
+                builder.loggingParams(lp);
+              }
+              final response = await ctrl.playAsNextInQueue(builder.build());
+              final failure = _mapCommandResponse(
+                response,
+                'Play as next in queue failed',
+              );
+              if (failure == null) {
+                _stagedWorkingQueue = null;
+                _lastStandaloneSourceQueue = null;
+              }
+              return failure;
             }
-            await ctrl.playAsNextInQueue(builder.build());
-          } else if (qc != null) {
-            final builder = AddToQueueCommand.builder(track);
-            if (loggingParams case final lp?) {
-              builder.loggingParams(lp);
+            if (qc != null) {
+              final builder = AddToQueueCommand.builder(track);
+              if (loggingParams case final lp?) {
+                builder.loggingParams(lp);
+              }
+              final response = await qc.addToQueue(builder.build());
+              final failure = _mapCommandResponse(
+                response,
+                'Add to queue failed',
+              );
+              if (failure == null) {
+                _stagedWorkingQueue = null;
+                _lastStandaloneSourceQueue = null;
+              }
+              return failure;
             }
-            await qc.addToQueue(builder.build());
-          }
-          return null;
+            return null;
+          });
 
         // 1:1 with Spotify w9x0.java / fcx0
         case ClearQueueEffect():
-          final qc = queueClient;
-          if (qc == null) return null;
+          return await _enqueueSerialMutation(() async {
+            final qc = queueClient;
+            if (qc == null) return null;
 
-          final current = getCurrentQueue();
-          final contextOnly = <ContextTrack>[];
-          for (final t in current.nextTracks) {
-            if (!QueueKeyResolver.isQueued(t)) {
-              contextOnly.add(t);
-            }
-          }
-          final updatedQueue = current.toBuilder().nextTracks(contextOnly).build();
-          final command = SetQueueCommand.builder(playerQueue: updatedQueue)
-              .options(CommandOptions.builder().overrideRestrictions(true).build())
-              .build();
-          await qc.setQueue(command);
-          return null;
+            final baseQueue = _resolveWorkingBaseQueue();
+            final updatedQueue = QueueMutationProjector.clearUserQueue(baseQueue);
+            return _commitSetQueueMutation(
+              qc: qc,
+              baseQueue: baseQueue,
+              updatedQueue: updatedQueue,
+            );
+          });
 
         case ResetQueueEffect():
-          final qc = queueClient;
-          if (qc != null) {
-            final command = SetQueueCommand.builder(playerQueue: PlayerQueue.empty)
-                .options(CommandOptions.builder().overrideRestrictions(true).build())
-                .build();
-            await qc.setQueue(command);
-          }
-          return null;
+          return await _enqueueSerialMutation(() async {
+            final qc = queueClient;
+            if (qc == null) return null;
+
+            final baseQueue = _resolveWorkingBaseQueue();
+            final emptyWithRevision = PlayerQueue(revision: baseQueue.revision);
+            return _commitSetQueueMutation(
+              qc: qc,
+              baseQueue: baseQueue,
+              updatedQueue: emptyWithRevision,
+            );
+          });
 
         // 1:1 with Spotify bpp.java line 767 / uyb0.java line 140
         case SkipToTrackEffect(:final track):
           final ctrl = controlClient;
           if (ctrl != null) {
             final command = SkipToNextTrackCommand.builder().track(track).build();
-            await ctrl.skipToNext(command);
+            final response = await ctrl.skipToNext(command);
+            return _mapCommandResponse(response, 'Skip to track failed');
           }
           return null;
 
         case SetQueueEffect(:final queue):
-          final qc = queueClient;
-          if (qc != null) {
-            final command = SetQueueCommand.builder(playerQueue: queue)
-                .options(CommandOptions.builder().overrideRestrictions(true).build())
-                .build();
-            await qc.setQueue(command);
-          }
-          return null;
+          return await _enqueueSerialMutation(() async {
+            final qc = queueClient;
+            if (qc == null) return null;
+
+            final baseQueue = _resolveWorkingBaseQueue();
+            final targetQueue = queue.revision.isEmpty && baseQueue.revision.isNotEmpty
+                ? queue.toBuilder().revision(baseQueue.revision).build()
+                : queue;
+            return _commitSetQueueMutation(
+              qc: qc,
+              baseQueue: baseQueue,
+              updatedQueue: targetQueue,
+            );
+          });
 
         case ToggleShuffleEffect(:final enableShuffle, :final loggingParams):
           final opt = optionsClient;
@@ -246,11 +330,16 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
             if (loggingParams case final lp?) {
               builder.loggingParams(lp);
             }
-            await opt.setShufflingContext(builder.build());
+            final response = await opt.setShufflingContext(builder.build());
+            return _mapCommandResponse(response, 'Toggle shuffle failed');
           }
           return null;
 
-        case ToggleRepeatEffect(:final repeatingContext, :final repeatingTrack, :final loggingParams):
+        case ToggleRepeatEffect(
+            :final repeatingContext,
+            :final repeatingTrack,
+            :final loggingParams,
+          ):
           final opt = optionsClient;
           if (opt != null) {
             final builder = SetOptionsCommand.builder()
@@ -259,7 +348,8 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
             if (loggingParams case final lp?) {
               builder.loggingParams(lp);
             }
-            await opt.setOptions(builder.build());
+            final response = await opt.setOptions(builder.build());
+            return _mapCommandResponse(response, 'Toggle repeat failed');
           }
           return null;
 
@@ -270,11 +360,10 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
           final ctrl = controlClient;
           if (ctrl != null) {
             final model = getCurrentModel();
-            if (model.isPlaying) {
-              await ctrl.pause(PauseCommand.create());
-            } else {
-              await ctrl.resume(ResumeCommand.create());
-            }
+            final response = model.isPlaying
+                ? await ctrl.pause(PauseCommand.create())
+                : await ctrl.resume(ResumeCommand.create());
+            return _mapCommandResponse(response, 'Toggle play/pause failed');
           }
           return null;
 
@@ -285,7 +374,8 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
             if (loggingParams case final lp?) {
               builder.loggingParams(lp);
             }
-            await ctrl.skipToNext(builder.build());
+            final response = await ctrl.skipToNext(builder.build());
+            return _mapCommandResponse(response, 'Skip next failed');
           }
           return null;
 
@@ -296,7 +386,8 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
             if (loggingParams case final lp?) {
               builder.loggingParams(lp);
             }
-            await ctrl.skipToPrev(builder.build());
+            final response = await ctrl.skipToPrev(builder.build());
+            return _mapCommandResponse(response, 'Skip previous failed');
           }
           return null;
 
@@ -307,7 +398,8 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
             if (loggingParams case final lp?) {
               builder.loggingParams(lp);
             }
-            await ctrl.seekTo(builder.build());
+            final response = await ctrl.seekTo(builder.build());
+            return _mapCommandResponse(response, 'Seek failed');
           }
           return null;
       }
@@ -316,5 +408,5 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
     }
   }
 
-  List<ContextTrack> currentQueueTracks() => getCurrentQueue().nextTracks;
+  List<ContextTrack> currentQueueTracks() => _resolveWorkingBaseQueue().nextTracks;
 }

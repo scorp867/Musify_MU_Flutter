@@ -16,12 +16,12 @@
 
 import '../../../data/esperanto/context_player_options_client.dart';
 import '../../../data/queue/queue_key_resolver.dart';
-import '../../../data/queue/queue_track_filter.dart';
 import '../../../domain/models/context_track.dart';
 import 'mobius_types.dart';
 import 'queue_effect.dart';
 import 'queue_event.dart';
 import 'queue_model.dart';
+import 'queue_mutation_projector.dart';
 
 /// 1:1 pure functional Mobius Update function matching Spotify's `jcv0.java` (`m54765n`).
 Next<QueueModel, QueueEffect> _dispatch(Set<QueueEffect> effects) =>
@@ -39,55 +39,14 @@ Next<QueueModel, QueueEffect> queueMobiusUpdate(
   QueueEvent event,
 ) {
   return switch (event) {
-    QueueUpdatedEvent(:final queue) => () {
-        // 1:1 with `p199p/bh10.java:344-361` -> `p199p/erl.java:40-69`:
-        // Partition raw `queue.nextTracks` by `isQueued` and stop each partition
-        // at the first `spotify:delimiter` / `spotify:meta:delimiter` (excluding
-        // the delimiter and all post-delimiter tracks, plus blacklisted/banned/hidden).
-        // The raw `queue` is retained untouched in `model.playerQueue` for `SetQueue`.
-        final filtered = QueueTrackFilter.partitionAndFilter(queue.nextTracks);
-        final userQueue = filtered.userQueue;
-        final contextTracks = filtered.contextTracks;
-
-        // Keep pendingRemovalKeys that are still visible in the filtered queue.
-        final activeKeys = <String>{};
-        for (final t in userQueue) {
-          activeKeys.add(QueueKeyResolver.resolveKey(t));
-        }
-        for (final t in contextTracks) {
-          activeKeys.add(QueueKeyResolver.resolveKey(t));
-        }
-        final updatedPending = <String>{};
-        for (final k in model.pendingRemovalKeys) {
-          if (activeKeys.contains(k)) {
-            updatedPending.add(k);
-          }
-        }
-
-        // 1:1 with `p199p/fi31.java:42-88`: next track comes from filtered lists,
-        // never a delimiter or post-delimiter track.
-        final ContextTrack? nextTrack;
-        if (userQueue.isNotEmpty) {
-          nextTrack = userQueue.first;
-        } else if (contextTracks.isNotEmpty) {
-          nextTrack = contextTracks.first;
-        } else {
-          nextTrack = null;
-        }
-
-        return _next(model.copyWith(
-          currentTrack: queue.track,
-          clearCurrentTrack: queue.track == null,
-          nextTrack: nextTrack,
-          clearNextTrack: nextTrack == null,
-          userQueue: List.unmodifiable(userQueue),
-          contextTracks: List.unmodifiable(contextTracks),
-          pendingRemovalKeys: updatedPending,
-          totalQueuedCount: userQueue.length,
-          playerQueue: queue,
-          isLoading: false,
-        ));
-      }(),
+    QueueUpdatedEvent(:final queue) => _next(
+        QueueMutationProjector.projectQueueToModel(
+          model,
+          queue,
+          updateCurrentTrackFromQueue: true,
+          clearErrorMessage: true,
+        ),
+      ),
 
     PlayerStateChangedEvent(:final playerState) => () {
         final incomingTrack = playerState.track;
@@ -129,29 +88,73 @@ Next<QueueModel, QueueEffect> queueMobiusUpdate(
 
     RemoveTrackEvent(:final track) => () {
         final key = QueueKeyResolver.resolveKey(track);
-        final updatedPending = Set<String>.from(model.pendingRemovalKeys)..add(key);
+        final updatedPending = Set<String>.unmodifiable(
+          Set<String>.from(model.pendingRemovalKeys)..add(key),
+        );
+        final nextModel = model.copyWith(
+          pendingRemovalKeys: updatedPending,
+          clearErrorMessage: true,
+        );
+        final visible = nextModel.visibleTracks;
+        final resolvedNext = visible.isNotEmpty ? visible.first : null;
         return _next(
-          model.copyWith(pendingRemovalKeys: updatedPending),
+          nextModel.copyWith(
+            nextTrack: resolvedNext,
+            clearNextTrack: resolvedNext == null,
+          ),
           {RemoveTracksEffect([track])},
         );
       }(),
 
     RemoveTracksEvent(:final tracks) => () {
         final keys = tracks.map(QueueKeyResolver.resolveKey);
-        final updatedPending = Set<String>.from(model.pendingRemovalKeys)..addAll(keys);
+        final updatedPending = Set<String>.unmodifiable(
+          Set<String>.from(model.pendingRemovalKeys)..addAll(keys),
+        );
+        final nextModel = model.copyWith(
+          pendingRemovalKeys: updatedPending,
+          clearErrorMessage: true,
+        );
+        final visible = nextModel.visibleTracks;
+        final resolvedNext = visible.isNotEmpty ? visible.first : null;
         return _next(
-          model.copyWith(pendingRemovalKeys: updatedPending),
+          nextModel.copyWith(
+            nextTrack: resolvedNext,
+            clearNextTrack: resolvedNext == null,
+          ),
           {RemoveTracksEffect(tracks)},
         );
       }(),
 
-    ReorderTrackEvent(:final track, :final destinationVisibleIndex) =>
-      _dispatch({
-        ReorderTrackEffect(
+    ReorderTrackEvent(
+      :final track,
+      :final destinationVisibleIndex,
+      :final sourceVisibleIndex,
+    ) =>
+      () {
+        final reorderedQueue = QueueMutationProjector.reorderTrack(
+          model.playerQueue,
           track: track,
-          destinationIndex: destinationVisibleIndex,
-        ),
-      }),
+          destinationVisibleIndex: destinationVisibleIndex,
+          sourceVisibleIndex: sourceVisibleIndex,
+          excludedKeys: model.pendingRemovalKeys,
+        );
+        final projectedModel = QueueMutationProjector.projectQueueToModel(
+          model,
+          reorderedQueue,
+          clearErrorMessage: true,
+        );
+        return _next(
+          projectedModel,
+          {
+            ReorderTrackEffect(
+              track: track,
+              destinationIndex: destinationVisibleIndex,
+              sourceVisibleIndex: sourceVisibleIndex,
+            ),
+          },
+        );
+      }(),
 
     AddToQueueEvent(:final track, :final playNext, :final loggingParams) =>
       _dispatch({
@@ -166,9 +169,20 @@ Next<QueueModel, QueueEffect> queueMobiusUpdate(
         SkipToTrackEffect(track),
       }),
 
-    ClearQueueEvent() => _dispatch({
-        const ClearQueueEffect(),
-      }),
+    ClearQueueEvent() => () {
+        final clearedQueue = QueueMutationProjector.clearUserQueue(
+          model.playerQueue,
+        );
+        final projectedModel = QueueMutationProjector.projectQueueToModel(
+          model,
+          clearedQueue,
+          clearErrorMessage: true,
+        );
+        return _next(
+          projectedModel,
+          {const ClearQueueEffect()},
+        );
+      }(),
 
     ResetQueueEvent() => _next(
         const QueueModel(isLoading: false),
@@ -223,5 +237,22 @@ Next<QueueModel, QueueEffect> queueMobiusUpdate(
         isLoading: false,
         errorMessage: errorMessage,
       )),
+
+    QueueMutationFailedEvent(
+      :final rollbackQueue,
+      :final failedRemovalKeys,
+      :final errorMessage,
+    ) =>
+      () {
+        final restoredPending = Set<String>.from(model.pendingRemovalKeys)
+          ..removeAll(failedRemovalKeys);
+        final rolledBackModel = QueueMutationProjector.projectQueueToModel(
+          model,
+          rollbackQueue,
+          pendingRemovalKeysOverride: restoredPending,
+          errorMessage: errorMessage,
+        );
+        return _next(rolledBackModel);
+      }(),
   };
 }

@@ -1060,7 +1060,13 @@ class _PlayerScreenState extends State<PlayerScreen>
           required BetamaxPlayer? activePlayer,
           required ConnectState? connectState,
         }) {
-          final isRemoteOutputActive = connectState != null &&
+          final isConnectDisabled =
+              SpotifyTrackEligibilityPolicy.isVaultConnectDisabled(
+                playerState: queueState?.playerState,
+                currentTrack: track,
+              );
+          final isRemoteOutputActive = !isConnectDisabled &&
+              connectState != null &&
               policy.isRemoteOutputActive(connectState);
           final isVaultMasked = vm.isVaultMasked;
           final isVideoFirstActive = vm.isVideoFirstMode &&
@@ -1182,6 +1188,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                             PlayerUtilityRow(
                               connectController: effectiveConnectController,
                               outputStatusPolicy: policy,
+                              isConnectDisabled: isConnectDisabled,
                               onQueue: () => _showQueue(
                                 context,
                                 activeTrack: track,

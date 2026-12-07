@@ -21,6 +21,7 @@ import '../../../data/esperanto/context_player_options_client.dart';
 import '../../../data/esperanto/context_player_play_client.dart';
 import '../../../data/esperanto/context_player_queue_client.dart';
 import '../../../data/esperanto/context_player_state_client.dart';
+import '../../../domain/commands/options/command_options.dart';
 import '../../../domain/commands/options/play_operation.dart';
 import '../../../domain/commands/options/play_options.dart';
 import '../../../domain/commands/options/play_trigger.dart';
@@ -30,6 +31,7 @@ import '../../../domain/models/context.dart';
 import '../../../domain/models/play_origin.dart';
 import '../../../domain/models/player_queue.dart';
 import '../../../domain/models/player_response.dart';
+import '../../../domain/policies/spotify_track_eligibility_policy.dart';
 import 'mobius_loop.dart';
 import 'queue_effect.dart';
 import 'queue_effect_handler.dart';
@@ -44,6 +46,7 @@ export 'queue_effect_handler.dart';
 export 'queue_event.dart';
 export 'queue_mobius_update.dart';
 export 'queue_model.dart';
+export 'queue_mutation_projector.dart';
 
 /// Mutable holder for dynamic queue resolution without using banned late fields.
 final class _DynamicQueueRef {
@@ -93,6 +96,7 @@ class PlayerQueueMobiusController extends ChangeNotifier
   final QueueMobiusEffectHandler _effectHandler;
   final MobiusLoop<QueueModel, QueueEvent, QueueEffect> _loop;
   final List<StreamSubscription> _subscriptions = [];
+  PlayerQueue? _deferredEngineQueue;
   bool _isClosed = false;
 
   PlayerQueueMobiusController._({
@@ -138,6 +142,9 @@ class PlayerQueueMobiusController extends ChangeNotifier
 
     queueRef.bind(() => loop.currentModel.playerQueue);
     modelRef.bind(() => loop.currentModel);
+    if (initialModel.playerQueue != PlayerQueue.empty) {
+      handler.notifyEngineQueueCommitted(initialModel.playerQueue);
+    }
 
     final controller = PlayerQueueMobiusController._(
       queueClient: queueClient,
@@ -154,6 +161,17 @@ class PlayerQueueMobiusController extends ChangeNotifier
   }
 
   void _init() {
+    _effectHandler.onMutationsIdle = () {
+      if (_isClosed) {
+        _deferredEngineQueue = null;
+        return;
+      }
+      if (_deferredEngineQueue case final latestQueue?) {
+        _deferredEngineQueue = null;
+        dispatch(QueueUpdatedEvent(latestQueue));
+      }
+    };
+
     _subscriptions.add(
       _loop.models.listen((newModel) {
         notifyListeners();
@@ -164,7 +182,15 @@ class PlayerQueueMobiusController extends ChangeNotifier
     if (queueClient != null) {
       _subscriptions.add(
         queueClient.queueStream.listen(
-          (queue) => dispatch(QueueUpdatedEvent(queue)),
+          (queue) {
+            if (_effectHandler.hasPendingMutations) {
+              _effectHandler.notifyEngineQueueCommitted(queue);
+              _deferredEngineQueue = queue;
+              return;
+            }
+            _deferredEngineQueue = null;
+            dispatch(QueueUpdatedEvent(queue));
+          },
           onError: (Object err, StackTrace stackTrace) {
             dev.log(
               'PlayerQueueMobiusController: queueStream error: $err',
@@ -217,6 +243,12 @@ class PlayerQueueMobiusController extends ChangeNotifier
 
   void dispatch(QueueEvent event) {
     if (!_isClosed) {
+      if (event is QueueUpdatedEvent) {
+        _effectHandler.notifyEngineQueueCommitted(event.queue);
+      } else if (event is ResetQueueEvent) {
+        _deferredEngineQueue = null;
+        _effectHandler.notifyQueueReset();
+      }
       _loop.dispatchEvent(event);
     }
   }
@@ -227,6 +259,7 @@ class PlayerQueueMobiusController extends ChangeNotifier
     Context context, {
     PreparePlayOptions? options,
     PlayOrigin? playOrigin,
+    CommandOptions? commandOptions,
   }) async {
     final pc = _playClient;
     if (pc == null) return;
@@ -242,6 +275,19 @@ class PlayerQueueMobiusController extends ChangeNotifier
     );
     if (options case final opt?) {
       builder.options(opt);
+    }
+    final isVault = SpotifyTrackEligibilityPolicy.isVaultContextModel(
+      context,
+      playOrigin: origin,
+    );
+    if (isVault) {
+      final localOnlyOptions = switch (commandOptions) {
+        final existing? => existing.toBuilder().onlyForLocalDevice(true).build(),
+        null => CommandOptions.builder().onlyForLocalDevice(true).build(),
+      };
+      builder.commandOptions(localOnlyOptions);
+    } else if (commandOptions case final existing?) {
+      builder.commandOptions(existing);
     }
     final command = builder.build();
     final response = await pc.play(command);

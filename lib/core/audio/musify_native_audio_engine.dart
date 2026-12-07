@@ -342,7 +342,7 @@ class MusifyNativeAudioEngine implements Finalizable {
   }
 }
 
-/// Native C++ ContextProcessor wrapper (1:1 with liborbit.so ContextProcessor & ContextView).
+/// Native C++ ContextProcessor wrapper (1:1 with lo.so ContextProcessor & ContextView).
 class NativeContextProcessor implements Finalizable {
   factory NativeContextProcessor() {
     final ffi = MusifyFfiBindings.instance;

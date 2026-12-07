@@ -25,8 +25,12 @@ import 'package:musify_mu/features/connect/presentation/screens/device_picker_sh
 import 'package:musify_mu/features/connect/presentation/theme/connect_encore_theme.dart';
 import 'package:musify_mu/features/connect/presentation/widgets/connect_entrypoint_button.dart';
 import 'package:musify_mu/features/connect/presentation/widgets/connect_state_icon.dart';
+import 'package:musify_mu/features/player/application/queue/player_queue_bloc.dart';
 import 'package:musify_mu/features/player/application/scroll/now_playing_scroll_bloc.dart';
 import 'package:musify_mu/features/player/data/esperanto/esperanto_transport.dart';
+import 'package:musify_mu/features/player/domain/models/context_track.dart';
+import 'package:musify_mu/features/player/domain/models/play_origin.dart';
+import 'package:musify_mu/features/player/domain/models/player_state.dart';
 import 'package:musify_mu/features/player/presentation/screens/player_screen.dart';
 import 'package:musify_mu/features/player/presentation/widgets/player_utility_row.dart';
 
@@ -369,6 +373,104 @@ void main() {
         expect(find.byType(PlayerScreen), findsOneWidget);
         final pushed = tester.widget<PlayerScreen>(find.byType(PlayerScreen));
         expect(identical(pushed.connectController, harness.controller), isTrue);
+      },
+    );
+
+    testWidgets(
+      'Vault context greys out and disables ConnectEntrypointButton even when a normal Spotify song is queued and playing',
+      (tester) async {
+        final harness = _PlayerScreenConnectHarness();
+        addTearDown(() => tester.runAsync(harness.dispose));
+        final queueController = PlayerQueueMobiusController(
+          initialModel: const QueueModel(isLoading: false),
+        );
+        addTearDown(() => queueController.close());
+        await setViewportSize(tester, const Size(390, 844));
+
+        final normalQueuedSpotifyTrack =
+            ContextTrack.builder('spotify:track:3ySVdXje5nm31d7vL3jNV3')
+                .uid('queued_normal_1')
+                .provider('queue')
+                .metadata(const {
+                  ContextTrackMetadata.keyTitle: 'Normal Queued Song',
+                  ContextTrackMetadata.keyArtistName: 'Public Artist',
+                  ContextTrackMetadata.keyIsQueued: 'true',
+                })
+                .build();
+
+        queueController.dispatch(
+          PlayerStateChangedEvent(
+            PlayerState(
+              contextUri: 'spotify:internal:vault-playlist:vault_secret',
+              contextMetadata: const {'is_vault_context': 'true'},
+              playOrigin: const PlayOrigin(featureIdentifier: 'vault_playlist'),
+              track: normalQueuedSpotifyTrack,
+              isPlaying: true,
+              isPaused: false,
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark,
+            home: PlayerScreen(
+              title: 'Normal Queued Song',
+              artist: 'Public Artist',
+              album: 'Vault Session',
+              duration: const Duration(minutes: 3, seconds: 20),
+              queueBloc: queueController,
+              connectController: harness.controller,
+            ),
+          ),
+        );
+
+        harness.emitCluster(
+          selfActive: false,
+          remoteName: 'Studio Monitor',
+          remoteActive: true,
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final disabledIcon = tester.widget<ConnectStateIcon>(
+          find.descendant(
+            of: find.byType(PlayerUtilityRow),
+            matching: find.byType(ConnectStateIcon),
+          ),
+        );
+        expect(disabledIcon.iconState, isA<ConnectIconDisabled>());
+        expect(find.text('Studio Monitor'), findsNothing);
+
+        // Tapping the disabled Connect button must NOT open DevicePickerSheet.
+        await tester.tap(find.byType(ConnectEntrypointButton));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byType(DevicePickerSheet), findsNothing);
+
+        // Switching to a public Spotify context re-enables Connect immediately.
+        queueController.dispatch(
+          PlayerStateChangedEvent(
+            PlayerState(
+              contextUri: 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M',
+              playOrigin: const PlayOrigin(featureIdentifier: 'playlist'),
+              track: normalQueuedSpotifyTrack,
+              isPlaying: true,
+              isPaused: false,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final activeIcon = tester.widget<ConnectStateIcon>(
+          find.descendant(
+            of: find.byType(PlayerUtilityRow),
+            matching: find.byType(ConnectStateIcon),
+          ),
+        );
+        expect(activeIcon.iconState, isA<ConnectIconActive>());
+        expect(find.text('Studio Monitor'), findsOneWidget);
       },
     );
   });

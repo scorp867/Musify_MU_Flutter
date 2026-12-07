@@ -67,14 +67,20 @@ final class RemoveTracksEvent extends QueueEvent {
 final class ReorderTrackEvent extends QueueEvent {
   final ContextTrack track;
   final int destinationVisibleIndex;
+  final int? sourceVisibleIndex;
 
   const ReorderTrackEvent({
     required this.track,
     required this.destinationVisibleIndex,
+    this.sourceVisibleIndex,
   });
 
   @override
-  List<Object?> get props => [track, destinationVisibleIndex];
+  List<Object?> get props => [
+        track,
+        destinationVisibleIndex,
+        sourceVisibleIndex,
+      ];
 }
 
 /// Swipe or tap to add track to queue (1:1 with Spotify `hdx0.java`).
@@ -172,4 +178,25 @@ final class QueueErrorEvent extends QueueEvent {
 
   @override
   List<Object?> get props => [errorMessage];
+}
+
+/// Dispatched when an asynchronous queue mutation is rejected by the engine so
+/// optimistic projections and pending removal keys roll back deterministically.
+final class QueueMutationFailedEvent extends QueueEvent {
+  final PlayerQueue rollbackQueue;
+  final Set<String> failedRemovalKeys;
+  final String errorMessage;
+
+  const QueueMutationFailedEvent({
+    required this.rollbackQueue,
+    this.failedRemovalKeys = const {},
+    required this.errorMessage,
+  });
+
+  @override
+  List<Object?> get props => [
+        rollbackQueue,
+        failedRemovalKeys,
+        errorMessage,
+      ];
 }

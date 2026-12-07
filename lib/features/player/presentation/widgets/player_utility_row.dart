@@ -9,6 +9,7 @@ import 'package:musify_mu/features/connect/presentation/icons/connect_encore_ico
 import 'package:musify_mu/features/connect/presentation/screens/device_picker_sheet.dart';
 import 'package:musify_mu/features/connect/presentation/theme/connect_encore_theme.dart';
 import 'package:musify_mu/features/connect/presentation/widgets/connect_entrypoint_button.dart';
+import 'package:musify_mu/features/player/application/queue/player_queue_bloc.dart';
 
 /// Player utility row hosting Spotify's `qsq.java` Connect entrypoint
 /// (`ConnectStateIcon` + inline `ConnectDeviceLabel`) and Encore Queue trigger.
@@ -19,12 +20,14 @@ class PlayerUtilityRow extends StatelessWidget {
     this.onDevice,
     this.connectController,
     this.outputStatusPolicy,
+    this.isConnectDisabled = false,
   });
 
   final VoidCallback onQueue;
   final VoidCallback? onDevice;
   final ConnectMobiusController? connectController;
   final ConnectOutputStatusPolicy? outputStatusPolicy;
+  final bool isConnectDisabled;
 
   static void _noop() {}
 
@@ -50,16 +53,20 @@ class PlayerUtilityRow extends StatelessWidget {
     final effectiveController = _resolveConnectController(context);
     final policy = _resolvePolicy(context);
 
-    final VoidCallback resolvedOnDevice = switch (onDevice) {
-      final cb? => cb,
-      null => switch (effectiveController) {
-          final controller? => () => DevicePickerSheet.show(
-                context,
-                controller: controller,
-              ),
-          null => _noop,
-        },
-    };
+    final VoidCallback resolvedOnDevice = isConnectDisabled
+        ? _noop
+        : switch (onDevice) {
+            final cb? => cb,
+            null => switch (effectiveController) {
+                final controller? => () => DevicePickerSheet.show(
+                      context,
+                      controller: controller,
+                      queueController:
+                          context.read<PlayerQueueMobiusController?>(),
+                    ),
+                null => _noop,
+              },
+          };
 
     final Widget connectEntrypoint = switch (effectiveController) {
       final controller? => ValueListenableBuilder<ConnectState>(
@@ -72,6 +79,7 @@ class PlayerUtilityRow extends StatelessWidget {
               iconSize: 20.0,
               showLabel: true,
               showBadgeIcon: false,
+              isDisabled: isConnectDisabled,
               idleColor: ConnectEncoreTheme.textSubdued,
               onPressed: resolvedOnDevice,
             );
@@ -83,6 +91,7 @@ class PlayerUtilityRow extends StatelessWidget {
           outputStatusPolicy: policy,
           iconSize: 20.0,
           showLabel: false,
+          isDisabled: isConnectDisabled,
           idleColor: ConnectEncoreTheme.textSubdued,
           onPressed: resolvedOnDevice,
         ),

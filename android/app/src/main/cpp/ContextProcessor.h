@@ -23,6 +23,9 @@ namespace spotify::player {
 /// Page size used by Spotify context resolution (30 tracks per page window)
 inline constexpr int32_t kDefaultContextPageSize = 30;
 
+/// Default number of upcoming context tracks exposed in queue lookahead slices
+inline constexpr int32_t kDefaultLookaheadMaxCount = 50;
+
 /// Number of remaining tracks before delimiter at which next page fetch is triggered (lookahead threshold)
 inline constexpr int32_t kPageLookaheadThreshold = 3;
 
@@ -61,7 +64,8 @@ public:
 
     /// 1:1 replica of liborbit.so 0xf5529c - 0xf552cd lookahead queue loop
     /// Scans forward from active index, terminating lookahead at is_delimiter
-    [[nodiscard]] std::vector<context_view::Entry> get_next_tracks(int32_t max_count = 50) const;
+    [[nodiscard]] std::vector<context_view::Entry> get_next_tracks(
+        int32_t max_count = kDefaultLookaheadMaxCount) const;
 
     /// Returns ALL loaded upcoming playable tracks following active index up to the next
     /// delimiter or placeholder, with no numeric count cap (for unbounded metadata hydration).
@@ -74,7 +78,9 @@ public:
     void filter_next_tracks(const std::vector<context_view::Entry>& valid_next);
 
     /// Synchronizes and reorders lookahead context tracks following active index (1:1 with liborbit.so QueueImpl::setQueueWithinSlice)
-    void set_next_tracks_slice(const std::vector<context_view::Entry>& reordered_next);
+    void set_next_tracks_slice(
+        const std::vector<context_view::Entry>& reordered_next,
+        int32_t exposed_lookahead_limit = kDefaultLookaheadMaxCount);
 
     /// Patches metadata in-place for every matching track URI across loaded_tracks_,
     /// shuffled_order_, and active context_view structures without disturbing indices or order.
