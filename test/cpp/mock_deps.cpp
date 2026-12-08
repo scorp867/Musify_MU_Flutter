@@ -7,13 +7,19 @@
 #include "drm/AndroidPlayPlayAuthProvider.h"
 #include "drm/PlayPlayLicenseClient.h"
 #include "network/AuthSessionStore.h"
+#include "network/CurlMultiReactor.h"
 #include "network/HttpRangeStreamCache.h"
 #include "network/NativeHttpClient.h"
 #include "network/NativeTrafficController.h"
 #include "streamer/FileStreamerImpl.h"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <fcntl.h>
 #include <memory>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 
 namespace spotify::player::test {
@@ -122,6 +128,29 @@ void simulateDetailedFailure(AudioEngine* engine, EngineStatus status, const std
     } else if (fallback_cb) {
         fallback_cb(reason);
     }
+}
+
+OfflineMockController& offlineMockController() {
+    static OfflineMockController inst;
+    return inst;
+}
+
+void resetOfflineMockController() {
+    auto& c = offlineMockController();
+    c.online.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(c.mu);
+        c.on_playplay = nullptr;
+        c.on_storage_resolve = nullptr;
+        c.on_acquire_head = nullptr;
+        c.on_stream_head = nullptr;
+    }
+    network::NativeTrafficController::instance().refreshRouteState();
+}
+
+void setMockOnline(bool online) {
+    offlineMockController().online.store(online, std::memory_order_release);
+    network::NativeTrafficController::instance().refreshRouteState();
 }
 
 }  // namespace spotify::player::test
@@ -450,6 +479,7 @@ void AudioEngine::onErrorAfterClose(oboe::AudioStream*, oboe::Result) {}
 
 namespace spotify {
 
+#if !defined(MUSIFY_OFFLINE_ENGINE_HOST_TEST)
 namespace cache {
 namespace {
 std::mutex g_mock_tinfo_mu;
@@ -493,21 +523,151 @@ void DiskCache::clearSessionCache() {
     g_mock_tinfo_blobs.clear();
 }
 }  // namespace cache
+#endif
 
 namespace network {
 AuthSessionStore& AuthSessionStore::instance() {
     static AuthSessionStore inst;
     return inst;
 }
+void AuthSessionStore::updateSession(const char* access_token,
+                                     const char* client_token,
+                                     const char* sp_dc,
+                                     const char* country,
+                                     const char* catalogue,
+                                     const char* accept_language,
+                                     const char* cache_dir) {
+    AuthCredentials copy;
+    std::vector<SessionListener> listeners_copy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        creds_.access_token = access_token ? access_token : "";
+        creds_.client_token = client_token ? client_token : "";
+        creds_.sp_dc = sp_dc ? sp_dc : "";
+        creds_.country = country ? country : "";
+        creds_.catalogue = catalogue ? catalogue : "";
+        creds_.accept_language = accept_language ? accept_language : "";
+        creds_.cache_dir = cache_dir ? cache_dir : "";
+        creds_.generation += 1;
+        copy = creds_;
+        for (const auto& kv : listeners_) {
+            if (kv.second) listeners_copy.push_back(kv.second);
+        }
+    }
+    cv_.notify_all();
+    for (const auto& cb : listeners_copy) {
+        cb(copy);
+    }
+}
+void AuthSessionStore::clearSession() {
+    AuthCredentials copy;
+    std::vector<SessionListener> listeners_copy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        creds_.access_token.clear();
+        creds_.client_token.clear();
+        creds_.sp_dc.clear();
+        creds_.country.clear();
+        creds_.catalogue.clear();
+        creds_.accept_language.clear();
+        creds_.generation += 1;
+        copy = creds_;
+        for (const auto& kv : listeners_) {
+            if (kv.second) listeners_copy.push_back(kv.second);
+        }
+    }
+    cv_.notify_all();
+    for (const auto& cb : listeners_copy) {
+        cb(copy);
+    }
+}
+uint64_t AuthSessionStore::add_listener(SessionListener listener) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t id = next_listener_id_++;
+    listeners_.emplace_back(id, std::move(listener));
+    return id;
+}
+uint64_t AuthSessionStore::add_listener(VoidSessionListener listener) {
+    return add_listener([cb = std::move(listener)](const AuthCredentials&) {
+        if (cb) cb();
+    });
+}
+void AuthSessionStore::remove_listener(uint64_t listener_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    listeners_.erase(
+        std::remove_if(listeners_.begin(), listeners_.end(),
+                       [listener_id](const auto& kv) { return kv.first == listener_id; }),
+        listeners_.end());
+}
 AuthCredentials AuthSessionStore::snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return creds_;
+}
+
+SharedPriorityPool::SharedPriorityPool(size_t worker_count) {
+    const size_t n = std::max<size_t>(1, worker_count);
+    workers_.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        workers_.emplace_back(&SharedPriorityPool::workerLoop, this);
+    }
+}
+SharedPriorityPool::~SharedPriorityPool() {
+    shutdown();
+}
+bool SharedPriorityPool::submit(CurlTransferPriority priority, std::function<void()> task) {
+    if (!task) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_) return false;
+    queue_.push_back(TaskItem{priority, next_seq_++, std::move(task)});
+    cv_.notify_one();
+    return true;
+}
+void SharedPriorityPool::shutdown() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) return;
+        stopping_ = true;
+        queue_.clear();
+    }
+    cv_.notify_all();
+    for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+    }
+    workers_.clear();
+}
+void SharedPriorityPool::workerLoop() {
+    while (true) {
+        std::function<void()> fn;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [this]() { return stopping_ || !queue_.empty(); });
+            if (stopping_ && queue_.empty()) return;
+            auto best_it = std::min_element(
+                queue_.begin(), queue_.end(),
+                [](const TaskItem& a, const TaskItem& b) {
+                    if (a.priority != b.priority) {
+                        return static_cast<uint8_t>(a.priority) <
+                               static_cast<uint8_t>(b.priority);
+                    }
+                    return a.sequence < b.sequence;
+                });
+            fn = std::move(best_it->fn);
+            queue_.erase(best_it);
+        }
+        if (fn) {
+            fn();
+        }
+    }
 }
 
 NativeHttpClient::NativeHttpClient(AuthSessionStore& auth_store) : auth_store_(auth_store) {}
 NativeHttpClient& NativeHttpClient::defaultInstance() {
     static NativeHttpClient inst(AuthSessionStore::instance());
     return inst;
+}
+SharedPriorityPool& NativeHttpClient::priorityPool() const {
+    static SharedPriorityPool pool(2);
+    return pool;
 }
 bool NativeHttpClient::hasActiveNetworkRoute() noexcept {
     return NativeTrafficController::instance().isOnline();
@@ -537,6 +697,22 @@ HttpResponse NativeHttpClient::post(const std::string&,
                                     const HttpRequestOptions&) const {
     return {};
 }
+HttpRangeResult NativeHttpClient::streamByteRange(
+    const std::string&,
+    int64_t,
+    size_t,
+    const RangeChunkCallback&,
+    const std::vector<std::pair<std::string, std::string>>&,
+    const std::atomic<bool>*,
+    const CancelPredicate&,
+    int,
+    int) const {
+    HttpRangeResult res;
+    res.status = NativeTrafficController::instance().isOnline()
+        ? RangeFetchStatus::NetworkError
+        : RangeFetchStatus::Offline;
+    return res;
+}
 
 void TrafficPermit::complete(TransferOutcome) noexcept { release(); }
 void TrafficPermit::release() noexcept {
@@ -545,23 +721,85 @@ void TrafficPermit::release() noexcept {
 }
 
 NativeTrafficController& NativeTrafficController::instance() {
-    static NativeTrafficController inst([]() { return true; });
+    static NativeTrafficController inst([]() {
+        return spotify::player::test::offlineMockController().online.load(
+            std::memory_order_acquire);
+    });
     return inst;
 }
 NativeTrafficController::NativeTrafficController() = default;
 NativeTrafficController::NativeTrafficController(RouteProbeFn fn) : route_probe_fn_(std::move(fn)) {
-    quality_.store(NetworkQuality::Fast, std::memory_order_release);
+    const bool online = route_probe_fn_ ? route_probe_fn_() : true;
+    quality_.store(online ? NetworkQuality::Fast : NetworkQuality::Offline,
+                   std::memory_order_release);
 }
-NativeTrafficController::~NativeTrafficController() = default;
+NativeTrafficController::~NativeTrafficController() {
+    lifecycle_.store(ControllerLifecycle::ShuttingDown, std::memory_order_release);
+    cv_.notify_all();
+}
 TrafficPermit NativeTrafficController::acquirePermit(RequestPriority prio,
-                                                     OfflinePolicy,
+                                                     OfflinePolicy offline_policy,
                                                      std::string,
-                                                     const std::atomic<bool>*,
-                                                     const CancelPredicate&) {
+                                                     const std::atomic<bool>* cancel_flag,
+                                                     const CancelPredicate& cancel_pred) {
+    auto is_canceled = [&]() {
+        return (cancel_flag && cancel_flag->load(std::memory_order_acquire)) ||
+               (cancel_pred && cancel_pred()) ||
+               lifecycle_.load(std::memory_order_acquire) == ControllerLifecycle::ShuttingDown;
+    };
+    if (is_canceled()) {
+        return {};
+    }
+    if (!isOnline()) {
+        if (offline_policy == OfflinePolicy::FailFastOffline) {
+            return {};
+        }
+        std::unique_lock<std::mutex> lock(mu_);
+        while (!isOnline() && !is_canceled()) {
+            cv_.wait_for(lock, std::chrono::milliseconds(15));
+        }
+    }
+    if (is_canceled()) {
+        return {};
+    }
     return TrafficPermit(this, prio, std::chrono::steady_clock::now());
 }
-void NativeTrafficController::cancelByTagPrefix(std::string_view) noexcept {}
+void NativeTrafficController::cancelByTagPrefix(std::string_view) noexcept {
+    cv_.notify_all();
+}
 void NativeTrafficController::notifyAllWaiters() noexcept { cv_.notify_all(); }
+int32_t NativeTrafficController::addEventListener(EventListener listener) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const int32_t id = next_listener_id_++;
+    event_listeners_.emplace_back(id, std::move(listener));
+    return id;
+}
+void NativeTrafficController::removeEventListener(int32_t listener_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    event_listeners_.erase(
+        std::remove_if(event_listeners_.begin(), event_listeners_.end(),
+                       [listener_id](const auto& kv) { return kv.first == listener_id; }),
+        event_listeners_.end());
+}
+RouteStatus NativeTrafficController::refreshRouteState() noexcept {
+    const bool online = route_probe_fn_
+        ? route_probe_fn_()
+        : spotify::player::test::offlineMockController().online.load(std::memory_order_acquire);
+    const NetworkQuality next_q = online ? NetworkQuality::Fast : NetworkQuality::Offline;
+    std::vector<EventListener> listeners;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        quality_.store(next_q, std::memory_order_release);
+        for (const auto& kv : event_listeners_) {
+            if (kv.second) listeners.push_back(kv.second);
+        }
+    }
+    cv_.notify_all();
+    for (const auto& cb : listeners) {
+        cb();
+    }
+    return online ? RouteStatus::Online : RouteStatus::Offline;
+}
 }  // namespace network
 
 namespace content_delivery {
@@ -577,9 +815,112 @@ HeadFileManager::HeadFileManager(cache::DiskCache& disk_cache,
       core_(std::make_shared<InstanceCore>()) {}
 HeadFileManager::~HeadFileManager() = default;
 void HeadFileManager::wakeAllWaiters() {}
+
+bool HeadFileManager::streamHeadFile(network::NativeHttpClient&,
+                                     const std::string& file_id_hex,
+                                     const std::string& target_path,
+                                     network::AcquisitionIntent,
+                                     const network::CancelPredicate& cancel_pred,
+                                     cache::DiskCache* disk_cache) {
+    if (cancel_pred && cancel_pred()) {
+        return false;
+    }
+    std::function<bool(const std::string&, const std::string&, const network::CancelPredicate&)> fn;
+    {
+        auto& c = spotify::player::test::offlineMockController();
+        std::lock_guard<std::mutex> lock(c.mu);
+        fn = c.on_stream_head;
+    }
+    bool ok = false;
+    if (fn) {
+        ok = fn(file_id_hex, target_path, cancel_pred);
+    } else if (network::NativeTrafficController::instance().isOnline() && !target_path.empty()) {
+        const size_t slash = target_path.find_last_of('/');
+        if (slash != std::string::npos) {
+            const std::string parent = target_path.substr(0, slash);
+            if (!parent.empty()) {
+                ::mkdir(parent.c_str(), 0755);
+            }
+        }
+        const int fd = ::open(target_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            std::vector<uint8_t> head_bytes(1024, 0x4F);
+            const ssize_t n = ::write(fd, head_bytes.data(), head_bytes.size());
+            ::close(fd);
+            ok = (n == static_cast<ssize_t>(head_bytes.size()));
+        }
+    }
+#if defined(MUSIFY_OFFLINE_ENGINE_HOST_TEST)
+    if (ok && disk_cache != nullptr) {
+        disk_cache->onHeadStored(file_id_hex);
+    }
+#else
+    (void)disk_cache;
+#endif
+    return ok;
+}
+
+std::string HeadFileManager::lookupCachedHeadFile(const std::string& file_id_hex) const {
+#if defined(MUSIFY_OFFLINE_ENGINE_HOST_TEST)
+    return disk_cache_.lookupValidHead(file_id_hex);
+#else
+    (void)file_id_hex;
+    return {};
+#endif
+}
+
+std::string HeadFileManager::acquireHeadFile(const std::string& file_id_hex,
+                                             const network::CancelPredicate& cancel_pred) {
+    std::string cached = lookupCachedHeadFile(file_id_hex);
+    if (!cached.empty()) {
+        return cached;
+    }
+    std::function<std::string(const std::string&, const network::CancelPredicate&)> fn;
+    {
+        auto& c = spotify::player::test::offlineMockController();
+        std::lock_guard<std::mutex> lock(c.mu);
+        fn = c.on_acquire_head;
+    }
+    if (fn) {
+        return fn(file_id_hex, cancel_pred);
+    }
+#if defined(MUSIFY_OFFLINE_ENGINE_HOST_TEST)
+    const std::string path = disk_cache_.resolveHeadPath(file_id_hex);
+    if (!path.empty() &&
+        streamHeadFile(http_client_,
+                       file_id_hex,
+                       path,
+                       network::AcquisitionIntent::InteractivePlayback,
+                       cancel_pred,
+                       &disk_cache_)) {
+        return disk_cache_.lookupValidHead(file_id_hex);
+    }
+#endif
+    return {};
+}
+
+void HeadFileManager::prefetchHeadAsync(const std::string&) {}
+
+std::string HeadFileManager::currentCacheDir() const {
+    return auth_store_.snapshot().cache_dir;
+}
 }  // namespace content_delivery
 
 namespace drm {
+namespace {
+std::string makeKeyCacheKey(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (char ch : raw) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (std::isxdigit(u)) {
+            out.push_back(static_cast<char>(std::tolower(u)));
+        }
+    }
+    return out;
+}
+}  // namespace
+
 AndroidPlayPlayAuthProvider::AndroidPlayPlayAuthProvider(network::NativeHttpClient& http_client,
                                                          network::AuthSessionStore& auth_store)
     : http_client_(http_client), auth_store_(auth_store) {}
@@ -589,14 +930,176 @@ PlayPlayLicenseClient::PlayPlayLicenseClient(network::NativeHttpClient& http_cli
                                              cache::DiskCache& disk_cache,
                                              AndroidPlayPlayAuthProvider& android_auth)
     : http_client_(http_client), disk_cache_(disk_cache), android_auth_(android_auth) {}
+
+std::optional<crypto::keymachine::Payload16> PlayPlayLicenseClient::tryGetCachedPayload(
+    const std::string& file_id_hex) {
+    const std::string canonical = makeKeyCacheKey(file_id_hex);
+    if (canonical.empty()) return std::nullopt;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = ram_cache_.find(canonical);
+        if (it != ram_cache_.end()) {
+            return it->second;
+        }
+    }
+#if defined(MUSIFY_OFFLINE_ENGINE_HOST_TEST)
+    crypto::keymachine::Payload16 f1{};
+    if (disk_cache_.readPlayPlayKey(canonical, f1)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ram_cache_[canonical] = f1;
+        return f1;
+    }
+#endif
+    return std::nullopt;
+}
+
+PlayPlayResult PlayPlayLicenseClient::acquireObfuscatedKey(
+    const std::string& file_id_hex,
+    network::AcquisitionIntent intent,
+    const network::CancelPredicate& cancel_pred) {
+    const std::string canonical = makeKeyCacheKey(file_id_hex);
+    if (const auto cached = tryGetCachedPayload(canonical); cached.has_value()) {
+        PlayPlayResult r;
+        r.status = PlayPlayStatus::Resolved;
+        r.obfuscated_key = *cached;
+        r.http_status = 200;
+        return r;
+    }
+    std::function<PlayPlayResult(const std::string&, network::AcquisitionIntent)> fn;
+    {
+        auto& c = spotify::player::test::offlineMockController();
+        std::lock_guard<std::mutex> lock(c.mu);
+        fn = c.on_playplay;
+    }
+    PlayPlayResult out;
+    if (fn) {
+        out = fn(canonical, intent);
+    } else {
+        auto permit = network::NativeTrafficController::instance().acquirePermit(
+            network::RequestPriority::P1_PlaybackSetup,
+            intent == network::AcquisitionIntent::BackgroundPrefetch
+                ? network::OfflinePolicy::FailFastOffline
+                : network::OfflinePolicy::WaitForOnline,
+            "playplay:" + canonical,
+            nullptr,
+            cancel_pred);
+        if (!permit) {
+            out.status = (cancel_pred && cancel_pred())
+                ? PlayPlayStatus::Canceled
+                : PlayPlayStatus::Failed;
+            return out;
+        }
+        out.status = PlayPlayStatus::Resolved;
+        out.http_status = 200;
+        for (size_t i = 0; i < out.obfuscated_key.size(); ++i) {
+            out.obfuscated_key[i] = static_cast<uint8_t>((i + 1) * 7U);
+        }
+    }
+    if (out.isResolved()) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ram_cache_[canonical] = out.obfuscated_key;
+        }
+#if defined(MUSIFY_OFFLINE_ENGINE_HOST_TEST)
+        disk_cache_.writePlayPlayKey(canonical, out.obfuscated_key);
+#endif
+    }
+    return out;
+}
+
+void PlayPlayLicenseClient::clearUserState() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ram_cache_.clear();
+}
 }  // namespace drm
 
 namespace content_delivery {
 StorageResolveClient::StorageResolveClient(network::NativeHttpClient& http_client,
                                            std::vector<std::string> base_urls)
     : http_client_(http_client), base_urls_(std::move(base_urls)) {}
+
+StorageResolveResult StorageResolveClient::tryGetCached(int32_t format_code,
+                                                        const std::string& file_id_hex) {
+    const std::string key = std::to_string(format_code) + ":" + file_id_hex;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = cache_.find(key);
+    if (it != cache_.end() && std::chrono::steady_clock::now() < it->second.expires_at) {
+        StorageResolveResult res;
+        res.status = StorageResolveStatus::Resolved;
+        res.cdn_urls = it->second.cdn_urls;
+        res.http_status = 200;
+        return res;
+    }
+    return {};
+}
+
+void StorageResolveClient::invalidate(int32_t format_code, const std::string& file_id_hex) {
+    const std::string key = std::to_string(format_code) + ":" + file_id_hex;
+    std::lock_guard<std::mutex> lock(mutex_);
+    cache_.erase(key);
+}
+
+StorageResolveResult StorageResolveClient::resolveAudioFile(int32_t format_code,
+                                                            const std::string& file_id_hex,
+                                                            network::AcquisitionIntent intent,
+                                                            const network::CancelPredicate& cancel_pred,
+                                                            bool force_refresh) {
+    if (force_refresh) {
+        invalidate(format_code, file_id_hex);
+    } else {
+        auto cached = tryGetCached(format_code, file_id_hex);
+        if (cached.isResolved()) {
+            return cached;
+        }
+    }
+    std::function<StorageResolveResult(int32_t, const std::string&, network::AcquisitionIntent, bool)> fn;
+    {
+        auto& c = spotify::player::test::offlineMockController();
+        std::lock_guard<std::mutex> lock(c.mu);
+        fn = c.on_storage_resolve;
+    }
+    StorageResolveResult out;
+    if (fn) {
+        out = fn(format_code, file_id_hex, intent, force_refresh);
+    } else {
+        auto permit = network::NativeTrafficController::instance().acquirePermit(
+            intent == network::AcquisitionIntent::BackgroundPrefetch
+                ? network::RequestPriority::P3_BackgroundBatch
+                : network::RequestPriority::P1_PlaybackSetup,
+            intent == network::AcquisitionIntent::BackgroundPrefetch
+                ? network::OfflinePolicy::FailFastOffline
+                : network::OfflinePolicy::WaitForOnline,
+            "storage:" + file_id_hex,
+            nullptr,
+            cancel_pred);
+        if (!permit) {
+            out.status = (cancel_pred && cancel_pred())
+                ? StorageResolveStatus::Canceled
+                : StorageResolveStatus::Offline;
+            return out;
+        }
+        out.status = StorageResolveStatus::Resolved;
+        out.http_status = 200;
+        out.cdn_urls = {"https://mock-cdn.local/" + file_id_hex};
+    }
+    if (out.isResolved()) {
+        const std::string key = std::to_string(format_code) + ":" + file_id_hex;
+        std::lock_guard<std::mutex> lock(mutex_);
+        cache_[key] = CachedEntry{
+            out.cdn_urls,
+            std::chrono::steady_clock::now() + std::chrono::minutes(10),
+        };
+    }
+    return out;
+}
+
+void StorageResolveClient::clearCache() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cache_.clear();
+}
 }  // namespace content_delivery
 
+#if !defined(MUSIFY_OFFLINE_ENGINE_HOST_TEST)
 namespace streamer {
 struct FileStreamerImpl::TaskTracker {};
 
@@ -746,6 +1249,12 @@ std::optional<ResolvedFullStream> FileStreamerImpl::resolveFullTrackStream(
     const metadata::TrackInfo&, const network::CancelPredicate&, network::AcquisitionIntent) {
     return std::nullopt;
 }
+
+int32_t FileStreamerImpl::getTrackPlayability(
+    const metadata::TrackInfoProvider&, const std::string&) const {
+    return 0;
+}
 }  // namespace streamer
+#endif
 
 }  // namespace spotify

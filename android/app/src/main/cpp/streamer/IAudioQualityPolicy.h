@@ -36,12 +36,14 @@ enum class NetworkTransportKind : uint8_t {
     Offline = 4,
 };
 
-/// Immutable user quality preferences split across Wi-Fi and Cellular transports.
+/// Immutable user quality preferences split across Wi-Fi, Cellular, and Offline Downloads.
 struct AudioQualitySettings {
     StreamQualityTier wifi_quality{StreamQualityTier::Auto};
     StreamQualityTier cellular_quality{StreamQualityTier::Auto};
     bool allow_auto_adjust{true};
     bool background_complete_active_track{true};
+    StreamQualityTier download_quality{StreamQualityTier::High};
+    bool download_over_cellular{false};
 
     bool operator==(const AudioQualitySettings&) const noexcept = default;
 };
@@ -102,15 +104,22 @@ public:
         const std::vector<metadata::AudioFileDescriptor>& files,
         const QualityPolicyContext& ctx) const = 0;
 
+    /// Selects and orders playable Ogg candidates for offline downloads according to `download_quality`
+    /// (or `override_tier` during bulk redownload) and catalogue entitlement.
+    [[nodiscard]] virtual ResolvedQualityPlan selectDownloadCandidates(
+        const std::vector<metadata::AudioFileDescriptor>& files,
+        std::string_view catalogue,
+        std::optional<StreamQualityTier> override_tier = std::nullopt) const = 0;
+
     /// Returns whether `tier` is permitted under the given Spotify product/catalogue (`"premium"`, `"free"`).
     [[nodiscard]] virtual bool isTierAllowedForCatalogue(
         StreamQualityTier tier,
         std::string_view catalogue) const noexcept = 0;
 
-    /// Replaces user streaming quality settings thread-safely.
+    /// Replaces user streaming & download quality settings thread-safely.
     virtual void updateSettings(const AudioQualitySettings& settings) = 0;
 
-    /// Returns a consistent snapshot of user streaming quality settings.
+    /// Returns a consistent snapshot of user streaming & download quality settings.
     [[nodiscard]] virtual AudioQualitySettings settingsSnapshot() const = 0;
 
     /// Updates observed OS transport (`Wifi`/`Cellular`/`Ethernet`/`Offline`) and app mode (`offline_mode_active`).

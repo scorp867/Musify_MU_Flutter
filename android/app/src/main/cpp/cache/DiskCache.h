@@ -6,8 +6,10 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace spotify::cache {
@@ -21,14 +23,34 @@ struct StreamCachePrefixInfo {
     bool is_complete{false};
 };
 
-/// Thread-safe POSIX four-tier LRU disk cache for:
-/// 1. Chunk 0 Ogg Vorbis head files (`<cache_dir>/heads/<fileId>.ogg`)
+/// Explicit offline download pin binding a track inside a context (`context_uri`)
+/// for a specific user (`offline/<user_hash>/pins.bin`).
+struct PinnedTrackEntry {
+    std::string context_uri;
+    std::string track_uri;
+    std::string file_id_hex;
+    std::string track_id;
+    uint8_t tier{0};
+};
+
+/// Native storage breakdown separating volatile LRU cache from permanently locked
+/// offline downloads plus available device filesystem space via `statvfs`.
+struct StorageStats {
+    uint64_t volatile_bytes{0};
+    uint64_t locked_bytes{0};
+    uint64_t free_bytes{0};
+};
+
+/// Thread-safe POSIX four-tier LRU disk cache + user-scoped offline pin manifest:
+/// 1. Chunk 0 Ogg Vorbis head files (`<cache_dir>/heads/<fileId>.ogg`) [volatile]
 /// 2. Fixed-size 64 KiB random-access encrypted stream blocks
 ///    (`<cache_dir>/streams/<streamKey>_<blockIdx>.blk`) and stream metadata +
 ///    downloaded-block completeness bitmap (`<cache_dir>/streams/<streamKey>.meta`).
 /// 3. Obfuscated 16-byte PlayPlay `f1` payloads (`<cache_dir>/keys/<fileId>.ppk`).
 ///    Note: Raw derived AES keys are NEVER persisted to disk.
 /// 4. Serialized `TrackInfo` records (`<cache_dir>/tracks/<hash>.tinfo`) for durable offline starts.
+/// 5. Atomic per-user offline pin manifests (`<cache_dir>/offline/<user_hash>/pins.bin`)
+///    protecting locked downloads across LRU eviction, `clearUnlockedCache()`, and account switches.
 class DiskCache {
 public:
     static constexpr uint64_t kDefaultMaxBytes = 64ULL * 1024ULL * 1024ULL;           // 64 MiB for heads
@@ -140,11 +162,66 @@ public:
         const uint8_t* data,
         size_t len);
 
+    // --- Tier 5: User-Scoped Pin Manifest & Lock Management ---
+
+    [[nodiscard]] static std::string hashUserIdHex(const std::string& user_id);
+    [[nodiscard]] static std::string hashTrackUriHex(const std::string& entity_uri);
+
+    /// Switches the active user manifest without deleting any other user's locked downloads.
+    void setActiveUser(const std::string& user_id);
+    [[nodiscard]] std::string activeUser() const;
+    [[nodiscard]] std::string offlineDir() const;
+    [[nodiscard]] std::string userOfflineDir(const std::string& user_id) const;
+
+    /// Atomically pins `(context_uri, track_uri)` -> `{file_id_hex, track_id, tier}` in
+    /// `offline/<user_hash>/pins.bin` and increments lock refcounts.
+    bool pinTrackForContext(const std::string& user_id, const PinnedTrackEntry& entry);
+
+    /// Unpins a single `(context_uri, track_uri)` entry for `user_id` (demoting unreferenced
+    /// items back to volatile LRU).
+    bool unpinTrackInContext(const std::string& user_id,
+                             const std::string& context_uri,
+                             const std::string& track_uri);
+
+    /// Unpins all tracks belonging to `context_uri` for `user_id` (demoting unreferenced items
+    /// back to volatile LRU).
+    bool unpinContext(const std::string& user_id,
+                      const std::string& context_uri,
+                      std::vector<PinnedTrackEntry>* out_removed = nullptr);
+
+    /// Unpins all downloads for `user_id` (demoting unreferenced items back to volatile LRU).
+    void unpinAllForUser(const std::string& user_id);
+
+    /// Explicitly removes `user_id`'s pin manifest and deletes unreferenced media files from disk.
+    /// Call ONLY on explicit logout / permanent auth revocation, NEVER on account switch.
+    void purgeUserDownloads(const std::string& user_id);
+
+    [[nodiscard]] bool isLockedStream(const std::string& file_id_hex) const;
+    [[nodiscard]] bool isLockedKey(const std::string& file_id_hex) const;
+    [[nodiscard]] bool isLockedTrackInfo(const std::string& track_id) const;
+
+    [[nodiscard]] bool isTrackPinnedForActiveUser(const std::string& track_uri) const;
+    [[nodiscard]] std::optional<PinnedTrackEntry> findActiveUserPinForTrack(
+        const std::string& track_uri) const;
+    [[nodiscard]] std::vector<PinnedTrackEntry> getPinnedEntriesForUser(
+        const std::string& user_id) const;
+    [[nodiscard]] std::vector<PinnedTrackEntry> getPinnedEntriesForActiveUser() const;
+
+    /// Returns `{volatile_bytes, locked_bytes, free_bytes}` (`statvfs` on cache directory).
+    [[nodiscard]] StorageStats getStorageStats() const;
+
     /// Computes total on-disk bytes across all native cache tiers (`heads`, `streams`, `keys`, `tracks`).
     [[nodiscard]] uint64_t computeTotalCacheBytes() const;
 
-    /// Thread-safely clears cached head/stream/key/track files (without holding `mutex_` across I/O)
-    /// and resets per-session prune counters on logout or account switch while keeping directories.
+    /// Deletes ALL volatile `heads/` and unpinned `streams/`/`keys/`/`tracks/` while keeping
+    /// ALL locked downloads across all users completely intact.
+    void clearUnlockedCache();
+
+    /// Immediately enforces volatile LRU budgets across all tiers without touching locked entries.
+    void pruneVolatileCache();
+
+    /// Delegates to `clearUnlockedCache()` so account switches and session resets preserve
+    /// permanently locked offline downloads.
     void clearSessionCache();
 
 private:
@@ -165,6 +242,11 @@ private:
         std::vector<size_t> pending_blocks;
     };
 
+    struct UserPinManifest {
+        std::string user_hash;
+        std::vector<PinnedTrackEntry> entries;
+    };
+
     [[nodiscard]] std::shared_ptr<StreamMetaEntry> getOrCreateMetaEntry(
         const std::string& stream_key);
     bool loadStreamMetaEntryLocked(
@@ -183,6 +265,17 @@ private:
         uint64_t expected_gen);
 
     void ensureDirsLocked() const;
+    void reloadAllManifestsLocked();
+    void loadManifestForHashLocked(const std::string& user_hash);
+    bool persistManifestLocked(const std::string& user_hash,
+                               const std::vector<PinnedTrackEntry>& entries) const;
+    void adjustPinRefcountsLocked(const PinnedTrackEntry& entry, int delta);
+    void clearPinStateLocked();
+
+    [[nodiscard]] std::unordered_set<std::string> snapshotLockedStreams() const;
+    [[nodiscard]] std::unordered_set<std::string> snapshotLockedKeys() const;
+    [[nodiscard]] std::unordered_set<std::string> snapshotLockedTrackHashes() const;
+
     void evictSimpleDirectoryUnlocked(const std::string& dir_path,
                                       uint64_t max_bytes,
                                       CacheTier tier,
@@ -190,14 +283,16 @@ private:
     void evictStreamsUnlocked(const std::string& streams_dir,
                               uint64_t max_bytes,
                               uint64_t expected_gen);
-    static void clearDirectoryUnlocked(const std::string& dir_path, CacheTier tier);
+    void clearUnlockedDirectory(const std::string& dir_path, CacheTier tier) const;
     static uint64_t sumDirectoryBytesUnlocked(const std::string& dir_path);
 
     mutable std::mutex mutex_;
+    std::string base_dir_;
     std::string heads_dir_;
     std::string streams_dir_;
     std::string keys_dir_;
     std::string tracks_dir_;
+    std::string offline_dir_;
     uint64_t max_head_bytes_;
     uint64_t max_stream_bytes_;
     uint64_t max_key_bytes_;
@@ -211,6 +306,15 @@ private:
     bool key_pruning_{false};
     bool track_pruning_{false};
     std::atomic<uint64_t> session_generation_{1};
+
+    std::string active_user_id_;
+    std::string active_user_hash_;
+    std::unordered_map<std::string, UserPinManifest> user_manifests_;
+    std::unordered_map<std::string, uint32_t> locked_stream_refs_;
+    std::unordered_map<std::string, uint32_t> locked_key_refs_;
+    std::unordered_map<std::string, uint32_t> locked_track_hash_refs_;
+    std::unordered_map<std::string, uint32_t> locked_track_uri_refs_;
+    std::unordered_map<std::string, uint32_t> locked_track_id_refs_;
 
     std::mutex meta_mutex_;
     std::unordered_map<std::string, std::shared_ptr<StreamMetaEntry>> stream_meta_entries_;

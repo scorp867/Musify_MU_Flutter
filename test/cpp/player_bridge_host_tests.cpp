@@ -24,15 +24,25 @@
 #include "network/NativeTrafficController.h"
 #include "network/AuthSessionStore.h"
 #include "network/NativeHttpClient.h"
+#if defined(MUSIFY_OFFLINE_ENGINE_HOST_TEST)
+#include "offline/OfflineDownloadManager.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#else
 #include "player/ContextPlayerImpl.h"
 #include "rendering/AudioTrackPlayer.h"
 #include "rendering/CoreAudioTrackPlayer.h"
 #include "rendering/RoutingTrackPlayer.h"
 #include "rendering/TrackPlayer.h"
+#endif
 #include "streamer/FileStreamerImpl.h"
 
 using namespace spotify::player;
+#if !defined(MUSIFY_OFFLINE_ENGINE_HOST_TEST)
 using namespace spotify::player::rendering;
+#endif
 using namespace spotify::player::test;
 
 namespace {
@@ -45,6 +55,8 @@ namespace {
             std::abort();                                                      \
         }                                                                      \
     } while (false)
+
+#if !defined(MUSIFY_OFFLINE_ENGINE_HOST_TEST)
 
 void write_varint(std::vector<uint8_t>& out, uint64_t val) {
     while (val >= 0x80) {
@@ -1912,3 +1924,740 @@ int main() {
     std::cout << "[ALL_HOST_TESTS_PASSED]\n";
     return 0;
 }
+
+#else  // MUSIFY_OFFLINE_ENGINE_HOST_TEST
+
+struct TempDirGuard {
+    std::string path;
+    explicit TempDirGuard(const char* prefix) {
+        std::string tmpl = std::string("/tmp/") + prefix + ".XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char* created = ::mkdtemp(buf.data());
+        TEST_CHECK(created != nullptr);
+        path = created;
+    }
+    ~TempDirGuard() {
+        removeRecursive(path);
+    }
+    static void removeRecursive(const std::string& p) {
+        DIR* dir = ::opendir(p.c_str());
+        if (!dir) {
+            ::unlink(p.c_str());
+            return;
+        }
+        struct dirent* ent = nullptr;
+        while ((ent = ::readdir(dir)) != nullptr) {
+            if (std::strcmp(ent->d_name, ".") == 0 ||
+                std::strcmp(ent->d_name, "..") == 0) {
+                continue;
+            }
+            const std::string child = p + "/" + ent->d_name;
+            struct stat st{};
+            if (::lstat(child.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                removeRecursive(child);
+            } else {
+                ::unlink(child.c_str());
+            }
+        }
+        ::closedir(dir);
+        ::rmdir(p.c_str());
+    }
+};
+
+void off_write_varint(std::vector<uint8_t>& out, uint64_t val) {
+    while (val >= 0x80) {
+        out.push_back(static_cast<uint8_t>((val & 0x7FU) | 0x80U));
+        val >>= 7U;
+    }
+    out.push_back(static_cast<uint8_t>(val));
+}
+
+void off_write_len(std::vector<uint8_t>& out,
+                   uint32_t field,
+                   const std::vector<uint8_t>& sub) {
+    off_write_varint(out, (static_cast<uint64_t>(field) << 3U) | 2U);
+    off_write_varint(out, sub.size());
+    out.insert(out.end(), sub.begin(), sub.end());
+}
+
+void off_write_str(std::vector<uint8_t>& out,
+                   uint32_t field,
+                   const std::string& s) {
+    off_write_varint(out, (static_cast<uint64_t>(field) << 3U) | 2U);
+    off_write_varint(out, s.size());
+    out.insert(out.end(), s.begin(), s.end());
+}
+
+void off_write_varint_field(std::vector<uint8_t>& out,
+                            uint32_t field,
+                            uint64_t v) {
+    off_write_varint(out, (static_cast<uint64_t>(field) << 3U) | 0U);
+    off_write_varint(out, v);
+}
+
+std::vector<uint8_t> hex_to_bytes_20(const std::string& hex40) {
+    std::vector<uint8_t> out;
+    for (size_t i = 0; i + 1 < hex40.size(); i += 2) {
+        auto nibble = [](char ch) -> uint8_t {
+            if (ch >= '0' && ch <= '9') return static_cast<uint8_t>(ch - '0');
+            if (ch >= 'a' && ch <= 'f') return static_cast<uint8_t>(ch - 'a' + 10);
+            return static_cast<uint8_t>(ch - 'A' + 10);
+        };
+        out.push_back(static_cast<uint8_t>((nibble(hex40[i]) << 4) |
+                                           nibble(hex40[i + 1])));
+    }
+    return out;
+}
+
+void seed_multi_ogg_track(
+    spotify::metadata::TrackInfoProvider& tip,
+    const std::string& uri,
+    const std::vector<std::pair<int32_t, std::string>>& format_and_fids,
+    uint32_t duration_ms = 180000) {
+    std::vector<uint8_t> track_pb;
+    off_write_str(track_pb, 2, "Title " + uri);
+    const uint32_t u = static_cast<uint32_t>(static_cast<int32_t>(duration_ms));
+    const uint64_t zz = static_cast<uint64_t>((u << 1) ^ static_cast<uint32_t>(static_cast<int32_t>(duration_ms) >> 31));
+    off_write_varint_field(track_pb, 7, zz);
+    for (const auto& entry : format_and_fids) {
+        std::vector<uint8_t> audio_file;
+        off_write_len(audio_file, 1, hex_to_bytes_20(entry.second));
+        off_write_varint_field(audio_file, 2, static_cast<uint64_t>(entry.first));
+        off_write_len(track_pb, 12, audio_file);
+    }
+    tip.seedExtensionPayload(10, uri, track_pb.data(), track_pb.size());
+}
+
+void populate_complete_stream(spotify::cache::DiskCache& dc,
+                              const std::string& fid,
+                              size_t num_blocks = 3,
+                              size_t last_block_bytes = 12345,
+                              bool with_head = true,
+                              bool with_key = true) {
+    constexpr size_t kBlk = spotify::cache::DiskCache::kDefaultStreamBlockSize;
+    const int64_t total_bytes = static_cast<int64_t>((num_blocks - 1) * kBlk + last_block_bytes);
+    dc.writeStreamTotalSize(fid, total_bytes, kBlk);
+    for (size_t i = 0; i < num_blocks; ++i) {
+        const size_t sz = (i + 1 == num_blocks) ? last_block_bytes : kBlk;
+        std::vector<uint8_t> blk(sz, static_cast<uint8_t>(0x30 + (i % 13)));
+        dc.writeStreamBlock(fid, i, blk.data(), blk.size());
+    }
+    if (with_key) {
+        std::array<uint8_t, spotify::cache::DiskCache::kPlayPlayKeySize> f1{};
+        for (size_t i = 0; i < f1.size(); ++i) {
+            f1[i] = static_cast<uint8_t>(0xA0 + i);
+        }
+        dc.writePlayPlayKey(fid, f1);
+    }
+    if (with_head) {
+        const std::string hp = dc.resolveHeadPath(fid);
+        const int fd = ::open(hp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        TEST_CHECK(fd >= 0);
+        std::vector<uint8_t> head(1024, 0x4F);
+        TEST_CHECK(::write(fd, head.data(), head.size()) == static_cast<ssize_t>(head.size()));
+        ::close(fd);
+        dc.onHeadStored(fid);
+    }
+}
+
+void test_disk_cache_pins_eviction_clear_and_user_isolation() {
+    using namespace spotify::cache;
+    TempDirGuard tmp("musify_dc_test");
+
+    const std::string fid_pin(40, 'a');
+    const std::string fid_vol(40, 'b');
+    const std::string fid_vol2(40, 'c');
+
+    {
+        // Tight volatile budget (256 KiB stream, 2 KiB tinfo) so LRU pressure triggers reliably.
+        DiskCache dc(12ULL * 1024ULL, 256ULL * 1024ULL, 1024ULL, 2048ULL);
+        dc.setBaseCacheDir(tmp.path);
+        dc.setActiveUser("userA");
+
+        // Complete pinned track: 4 blocks (~256 KiB) + key + head + tinfo
+        populate_complete_stream(dc, fid_pin, 4, DiskCache::kDefaultStreamBlockSize, true, true);
+        std::vector<uint8_t> tinfo_pin(1500, 0x11);
+        dc.writeTrackInfoBlob("spotify:track:pin1", tinfo_pin.data(), tinfo_pin.size());
+        TEST_CHECK(dc.pinTrackForContext(
+            "userA",
+            PinnedTrackEntry{
+                "spotify:playlist:A",
+                "spotify:track:pin1",
+                fid_pin,
+                "pin1",
+                3,
+            }));
+
+        TEST_CHECK(dc.isLockedStream(fid_pin));
+        TEST_CHECK(dc.isLockedKey(fid_pin));
+        TEST_CHECK(dc.isLockedTrackInfo("pin1"));
+        TEST_CHECK(!dc.isLockedStream(fid_vol));
+
+        // Write oversized volatile stream (5 blocks = 320 KiB > 256 KiB budget) + volatile tinfo (1500B -> >2048B total).
+        populate_complete_stream(dc, fid_vol, 5, DiskCache::kDefaultStreamBlockSize, true, true);
+        std::vector<uint8_t> tinfo_vol(1500, 0x22);
+        dc.writeTrackInfoBlob("spotify:track:vol1", tinfo_vol.data(), tinfo_vol.size());
+        dc.pruneVolatileCache();
+
+        // Locked entries MUST survive volatile LRU eviction & stay excluded from volatile budget!
+        TEST_CHECK(dc.isStreamComplete(fid_pin));
+        std::array<uint8_t, DiskCache::kPlayPlayKeySize> k{};
+        TEST_CHECK(dc.readPlayPlayKey(fid_pin, k));
+        std::vector<uint8_t> tinfo_out;
+        TEST_CHECK(dc.readTrackInfoBlob("spotify:track:pin1", tinfo_out));
+        // Volatile oversized stream should have been pruned down below 256 KiB (not complete anymore).
+        TEST_CHECK(!dc.isStreamComplete(fid_vol));
+
+        // Switch user -> MUST NOT delete userA's downloads, but active user manifest flips cleanly.
+        dc.setActiveUser("userB");
+        TEST_CHECK(dc.isLockedStream(fid_pin));
+        TEST_CHECK(!dc.isTrackPinnedForActiveUser("spotify:track:pin1"));
+        TEST_CHECK(dc.isStreamComplete(fid_pin));
+
+        dc.setActiveUser("userA");
+        TEST_CHECK(dc.isTrackPinnedForActiveUser("spotify:track:pin1"));
+
+        // Verify volatile cache + clearUnlockedCache(): wipes volatile heads/streams/keys/tracks ONLY!
+        populate_complete_stream(dc, fid_vol2, 2, 32768, true, true);
+        dc.writeTrackInfoBlob("spotify:track:vol2", tinfo_vol.data(), tinfo_vol.size());
+        TEST_CHECK(dc.isStreamComplete(fid_vol2));
+
+        const StorageStats before_clear = dc.getStorageStats();
+        TEST_CHECK(before_clear.locked_bytes >= 4ULL * DiskCache::kDefaultStreamBlockSize);
+        TEST_CHECK(before_clear.volatile_bytes >= 2ULL * DiskCache::kDefaultStreamBlockSize);
+        TEST_CHECK(before_clear.free_bytes > 0);
+
+        dc.clearUnlockedCache();
+
+        // Volatile streams/keys/tracks/heads (including pinned track's volatile head!) are wiped.
+        TEST_CHECK(!dc.isStreamComplete(fid_vol2));
+        TEST_CHECK(!dc.readPlayPlayKey(fid_vol2, k));
+        TEST_CHECK(!dc.readTrackInfoBlob("spotify:track:vol2", tinfo_out));
+        TEST_CHECK(dc.lookupValidHead(fid_pin).empty());
+
+        // All locked stream/key/trackInfo for fid_pin survive clearUnlockedCache() and clearSessionCache()!
+        dc.clearSessionCache();
+        TEST_CHECK(dc.isStreamComplete(fid_pin));
+        TEST_CHECK(dc.readPlayPlayKey(fid_pin, k));
+        TEST_CHECK(dc.readTrackInfoBlob("spotify:track:pin1", tinfo_out));
+
+        const StorageStats after_clear = dc.getStorageStats();
+        TEST_CHECK(after_clear.volatile_bytes == 0);
+        TEST_CHECK(after_clear.locked_bytes >= 4ULL * DiskCache::kDefaultStreamBlockSize);
+    }
+
+    // Reopen fresh DiskCache against same directory -> pins.bin reloads cleanly across restarts!
+    {
+        DiskCache dc2;
+        dc2.setBaseCacheDir(tmp.path);
+        dc2.setActiveUser("userA");
+        TEST_CHECK(dc2.isLockedStream(fid_pin));
+        TEST_CHECK(dc2.isTrackPinnedForActiveUser("spotify:track:pin1"));
+        TEST_CHECK(dc2.isStreamComplete(fid_pin));
+
+        // Unpin context -> demotes to volatile without deleting; purgeUserDownloads deletes when unreferenced.
+        TEST_CHECK(dc2.unpinContext("userA", "spotify:playlist:A"));
+        TEST_CHECK(!dc2.isLockedStream(fid_pin));
+        TEST_CHECK(dc2.isStreamComplete(fid_pin));
+
+        // Re-pin under userB, purge userA -> userB's pin keeps files intact!
+        TEST_CHECK(dc2.pinTrackForContext(
+            "userB",
+            PinnedTrackEntry{"spotify:playlist:B", "spotify:track:pin1", fid_pin, "pin1", 3}));
+        dc2.purgeUserDownloads("userA");
+        TEST_CHECK(dc2.isLockedStream(fid_pin));
+        TEST_CHECK(dc2.isStreamComplete(fid_pin));
+
+        // Purge userB -> files removed because refcount hits 0.
+        dc2.purgeUserDownloads("userB");
+        TEST_CHECK(!dc2.isLockedStream(fid_pin));
+        TEST_CHECK(!dc2.isStreamComplete(fid_pin));
+    }
+
+    std::cout << "[PASS] test_disk_cache_pins_eviction_clear_and_user_isolation\n";
+}
+
+void test_strict_offline_completeness_and_playability_012() {
+    using namespace spotify::cache;
+    using namespace spotify::content_delivery;
+    using namespace spotify::drm;
+    using namespace spotify::metadata;
+    using namespace spotify::network;
+    using namespace spotify::streamer;
+
+    TempDirGuard tmp("musify_strict_off");
+    resetOfflineMockController();
+
+    DiskCache dc;
+    dc.setBaseCacheDir(tmp.path);
+    dc.setActiveUser("u_strict");
+
+    AuthSessionStore auth;
+    auth.updateSession("tok", "ctok", "spdc", "US", "premium", "en", tmp.path.c_str());
+    NativeHttpClient http(auth);
+    HeadFileManager head_mgr(dc, auth, http);
+    StorageResolveClient storage_res(http);
+    AndroidPlayPlayAuthProvider pp_auth(http, auth);
+    PlayPlayLicenseClient pp_client(http, dc, pp_auth);
+    TrackInfoProvider tip(auth, http, &dc);
+    auto policy = std::make_shared<UserAudioQualityPolicy>();
+    FileStreamerImpl streamer(head_mgr, storage_res, pp_client, auth, policy);
+
+    const std::string fid_head(40, '1');
+    const std::string fid_part(40, '2');
+    const std::string fid_full(40, '3');
+    const std::string fid_dl(40, '4');
+
+    seed_multi_ogg_track(tip, "spotify:track:headonly", {{kOggVorbis320, fid_head}});
+    seed_multi_ogg_track(tip, "spotify:track:partial", {{kOggVorbis320, fid_part}});
+    seed_multi_ogg_track(tip, "spotify:track:cachedfull", {{kOggVorbis320, fid_full}});
+    seed_multi_ogg_track(tip, "spotify:track:downloaded", {{kOggVorbis320, fid_dl}});
+
+    // 1. Head-only -> NOT offline playable
+    {
+        const std::string hp = dc.resolveHeadPath(fid_head);
+        const int fd = ::open(hp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        TEST_CHECK(fd >= 0);
+        std::vector<uint8_t> hb(1024, 0x4E);
+        TEST_CHECK(::write(fd, hb.data(), hb.size()) == static_cast<ssize_t>(hb.size()));
+        ::close(fd);
+        dc.onHeadStored(fid_head);
+    }
+
+    // 2. Partial-prefix (blocks 0 and 1 written, block 2 MISSING) + valid key + head -> STILL NOT offline playable!
+    {
+        dc.writeStreamTotalSize(fid_part, 3 * DiskCache::kDefaultStreamBlockSize, DiskCache::kDefaultStreamBlockSize);
+        std::vector<uint8_t> blk(DiskCache::kDefaultStreamBlockSize, 0x55);
+        dc.writeStreamBlock(fid_part, 0, blk.data(), blk.size());
+        dc.writeStreamBlock(fid_part, 1, blk.data(), blk.size());
+        std::array<uint8_t, DiskCache::kPlayPlayKeySize> f1{};
+        f1.fill(0x77);
+        dc.writePlayPlayKey(fid_part, f1);
+        const std::string hp = dc.resolveHeadPath(fid_part);
+        const int fd = ::open(hp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        TEST_CHECK(fd >= 0);
+        std::vector<uint8_t> hb(1024, 0x4E);
+        TEST_CHECK(::write(fd, hb.data(), hb.size()) == static_cast<ssize_t>(hb.size()));
+        ::close(fd);
+        dc.onHeadStored(fid_part);
+    }
+
+    // 3. Complete volatile cache (all 2 blocks + key)
+    populate_complete_stream(dc, fid_full, 2, 16384, false, true);
+
+    // 4. Complete + pinned download
+    populate_complete_stream(dc, fid_dl, 2, 16384, false, true);
+    TEST_CHECK(dc.pinTrackForContext(
+        "u_strict",
+        PinnedTrackEntry{"spotify:playlist:dl", "spotify:track:downloaded", fid_dl, "downloaded", 4}));
+
+    // Verify playability states 0 / 1 / 2 both online and offline!
+    setMockOnline(false);
+
+    const auto ti_head = tip.getCached("spotify:track:headonly");
+    const auto ti_part = tip.getCached("spotify:track:partial");
+    const auto ti_full = tip.getCached("spotify:track:cachedfull");
+    const auto ti_dl = tip.getCached("spotify:track:downloaded");
+    TEST_CHECK(ti_head && ti_part && ti_full && ti_dl);
+
+    TEST_CHECK(!streamer.hasCachedFullTrackStream(*ti_head));
+    TEST_CHECK(!streamer.hasCachedOfflinePlayableStream(*ti_head));
+    TEST_CHECK(streamer.getTrackPlayability(tip, "spotify:track:headonly") == 0);
+
+    TEST_CHECK(!streamer.hasCachedFullTrackStream(*ti_part));
+    TEST_CHECK(!streamer.hasCachedOfflinePlayableStream(*ti_part));
+    TEST_CHECK(streamer.getTrackPlayability(tip, "spotify:track:partial") == 0);
+
+    TEST_CHECK(streamer.hasCachedFullTrackStream(*ti_full));
+    TEST_CHECK(streamer.hasCachedOfflinePlayableStream(*ti_full));
+    TEST_CHECK(streamer.getTrackPlayability(tip, "spotify:track:cachedfull") == 1);
+
+    TEST_CHECK(streamer.hasCachedFullTrackStream(*ti_dl));
+    TEST_CHECK(streamer.hasCachedOfflinePlayableStream(*ti_dl));
+    TEST_CHECK(streamer.getTrackPlayability(tip, "spotify:track:downloaded") == 2);
+
+    // Partial track fails BackgroundPrefetch while offline (no partial-prefix offline fallback!)
+    const auto part_res = streamer.resolveFullTrackStream(
+        *ti_part, nullptr, AcquisitionIntent::BackgroundPrefetch);
+    TEST_CHECK(!part_res.has_value() || part_res->status != StreamResolutionStatus::Ok);
+
+    // Complete tracks resolve cleanly from DiskCache while offline!
+    const auto full_res = streamer.resolveFullTrackStream(
+        *ti_full, nullptr, AcquisitionIntent::InteractivePlayback);
+    TEST_CHECK(full_res.has_value());
+    TEST_CHECK(full_res->status == StreamResolutionStatus::Ok);
+    TEST_CHECK(full_res->is_complete_offline);
+
+    // Uncached InteractivePlayback parks cleanly in WaitForOnline while offline & resumes on reconnect!
+    std::atomic<bool> canceled{false};
+    std::optional<ResolvedFullStream> resume_res;
+    std::thread wait_thr([&]() {
+        resume_res = streamer.resolveFullTrackStream(
+            *ti_part, [&]() { return canceled.load(); }, AcquisitionIntent::InteractivePlayback);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    setMockOnline(true);
+    wait_thr.join();
+    TEST_CHECK(resume_res.has_value());
+    TEST_CHECK(resume_res->status == StreamResolutionStatus::Ok);
+
+    resetOfflineMockController();
+    std::cout << "[PASS] test_strict_offline_completeness_and_playability_012\n";
+}
+
+void test_offline_download_manager_queue_policy_pause_resume_reconcile_errors_and_bulk() {
+    using namespace spotify::cache;
+    using namespace spotify::content_delivery;
+    using namespace spotify::drm;
+    using namespace spotify::metadata;
+    using namespace spotify::network;
+    using namespace spotify::offline;
+    using namespace spotify::streamer;
+
+    TempDirGuard tmp("musify_offline_mgr");
+    resetOfflineMockController();
+
+    DiskCache dc;
+    dc.setBaseCacheDir(tmp.path);
+
+    AuthSessionStore auth;
+    auth.updateSession("tok", "ctok", "spdc", "US", "premium", "en", tmp.path.c_str());
+    NativeHttpClient http(auth);
+    HeadFileManager head_mgr(dc, auth, http);
+    StorageResolveClient storage_res(http);
+    AndroidPlayPlayAuthProvider pp_auth(http, auth);
+    PlayPlayLicenseClient pp_client(http, dc, pp_auth);
+    TrackInfoProvider tip(auth, http, &dc);
+    auto policy = std::make_shared<UserAudioQualityPolicy>();
+    AudioQualitySettings q_settings;
+    q_settings.download_quality = StreamQualityTier::High;  // 160 kbps
+    q_settings.download_over_cellular = false;
+    policy->updateSettings(q_settings);
+    policy->updateTransport(NetworkTransportKind::Wifi, false);
+    FileStreamerImpl streamer(head_mgr, storage_res, pp_client, auth, policy);
+
+    constexpr size_t kBlk = DiskCache::kDefaultStreamBlockSize;
+    constexpr int64_t kTrackTotalSize = static_cast<int64_t>(2 * kBlk + 8192);
+    std::atomic<int> range_fetches{0};
+    std::atomic<bool> slow_bulk_block{false};
+
+    auto range_fn = [&](const std::string&,
+                        int64_t offset,
+                        size_t length,
+                        const CancelPredicate& cancel_pred) -> HttpRangeResult {
+        if (cancel_pred && cancel_pred()) {
+            HttpRangeResult r;
+            r.status = RangeFetchStatus::Canceled;
+            return r;
+        }
+        if (slow_bulk_block.load(std::memory_order_acquire)) {
+            for (int i = 0; i < 60; ++i) {
+                if (cancel_pred && cancel_pred()) {
+                    HttpRangeResult r;
+                    r.status = RangeFetchStatus::Canceled;
+                    return r;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        if (!NativeTrafficController::instance().isOnline()) {
+            HttpRangeResult r;
+            r.status = RangeFetchStatus::Offline;
+            return r;
+        }
+        range_fetches.fetch_add(1, std::memory_order_relaxed);
+        HttpRangeResult r;
+        r.status = RangeFetchStatus::Ok;
+        r.http_status = 206;
+        r.total_size = kTrackTotalSize;
+        const int64_t end = std::min<int64_t>(offset + static_cast<int64_t>(length), kTrackTotalSize);
+        if (end > offset) {
+            r.data.assign(static_cast<size_t>(end - offset), static_cast<uint8_t>((offset / kBlk) + 0x20));
+        }
+        return r;
+    };
+
+    auto head_fn = [&](const std::string& fid,
+                       const std::string& target_path,
+                       const CancelPredicate&) -> bool {
+        const size_t slash = target_path.find_last_of('/');
+        if (slash != std::string::npos) {
+            ::mkdir(target_path.substr(0, slash).c_str(), 0755);
+        }
+        const int fd = ::open(target_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return false;
+        std::vector<uint8_t> hb(1024, static_cast<uint8_t>(fid.empty() ? 0x4F : fid[0]));
+        const ssize_t n = ::write(fd, hb.data(), hb.size());
+        ::close(fd);
+        return n == static_cast<ssize_t>(hb.size());
+    };
+
+    OfflineDownloadManager mgr(
+        dc, tip, head_mgr, storage_res, pp_client, auth, http, policy, streamer, range_fn, head_fn);
+    mgr.setMinFreeBytesReserveForTest(16ULL * 1024ULL * 1024ULL);
+    mgr.setFreeBytesOverrideForTest(1024ULL * 1024ULL * 1024ULL);  // 1 GiB free
+
+    std::mutex ev_mu;
+    std::vector<std::string> events;
+    mgr.setEventCallback([&](const std::string& json) {
+        std::lock_guard<std::mutex> lock(ev_mu);
+        events.push_back(json);
+    });
+
+    mgr.setUser("user1");
+
+    // Tracks with multi-format candidates (96, 160, 320)
+    const std::string fid_cached(40, 'a');
+    const std::string fid_net1_96(40, '1');
+    const std::string fid_net1_160(40, '2');
+    const std::string fid_net1_320(40, '3');
+    const std::string fid_added_160(40, '4');
+    const std::string fid_cell_160(40, '5');
+    const std::string fid_off_160(40, '6');
+    const std::string fid_df_160(40, '7');
+    const std::string fid_restr_160(40, '8');
+
+    const std::string uri_cached = "spotify:track:dl_cached";
+    const std::string uri_net1 = "spotify:track:dl_net1";
+    const std::string uri_added = "spotify:track:dl_added";
+    const std::string uri_cell = "spotify:track:dl_cell";
+    const std::string uri_off = "spotify:track:dl_off";
+    const std::string uri_df = "spotify:track:dl_diskfull";
+    const std::string uri_restr = "spotify:track:dl_restricted";
+
+    seed_multi_ogg_track(tip, uri_cached, {{kOggVorbis160, fid_cached}});
+    populate_complete_stream(dc, fid_cached, 2, 16384, false, true);
+    seed_multi_ogg_track(tip, uri_net1, {
+        {kOggVorbis96, fid_net1_96},
+        {kOggVorbis160, fid_net1_160},
+        {kOggVorbis320, fid_net1_320},
+    });
+    seed_multi_ogg_track(tip, uri_added, {
+        {kOggVorbis160, fid_added_160},
+        {kOggVorbis320, std::string(40, '9')},
+    });
+    seed_multi_ogg_track(tip, uri_cell, {{kOggVorbis160, fid_cell_160}});
+    seed_multi_ogg_track(tip, uri_off, {{kOggVorbis160, fid_off_160}});
+    seed_multi_ogg_track(tip, uri_df, {{kOggVorbis160, fid_df_160}});
+    seed_multi_ogg_track(tip, uri_restr, {{kOggVorbis160, fid_restr_160}});
+
+    // 1. Add playlist1 with cached track + uncached multi-format track -> chooses High (160)
+    TEST_CHECK(mgr.addContext("spotify:playlist:1", {uri_cached, uri_net1}) == 0);
+    for (int i = 0; i < 200; ++i) {
+        auto ctx = mgr.getContextSnapshotForTest("spotify:playlist:1");
+        if (ctx && ctx->state == ContextState::Downloaded && ctx->downloaded_tracks == 2) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    {
+        auto ctx = mgr.getContextSnapshotForTest("spotify:playlist:1");
+        TEST_CHECK(ctx.has_value());
+        TEST_CHECK(ctx->state == ContextState::Downloaded);
+        TEST_CHECK(ctx->downloaded_tracks == 2);
+        TEST_CHECK(mgr.getTrackPlayability(uri_cached) == 2);
+        TEST_CHECK(mgr.getTrackPlayability(uri_net1) == 2);
+        TEST_CHECK(dc.isStreamComplete(fid_net1_160));
+        TEST_CHECK(!dc.isStreamComplete(fid_net1_320));
+        const auto snap_json = mgr.getSnapshotJson();
+        TEST_CHECK(snap_json.find("\"userId\":\"user1\"") != std::string::npos);
+        TEST_CHECK(snap_json.find("\"type\":\"snapshot\"") != std::string::npos);
+    }
+
+    // 2. Cellular disallowed pauses queued track cleanly -> setPolicy(allow_cellular=true) resumes automatically!
+    {
+        AudioQualitySettings cell_cfg = policy->settingsSnapshot();
+        cell_cfg.download_over_cellular = false;
+        policy->updateSettings(cell_cfg);
+        policy->updateTransport(NetworkTransportKind::Cellular, false);
+        mgr.onEnvironmentChanged();
+
+        TEST_CHECK(mgr.addContext("spotify:playlist:cell", {uri_cell}) == 0);
+        for (int i = 0; i < 60; ++i) {
+            auto ctx = mgr.getContextSnapshotForTest("spotify:playlist:cell");
+            if (ctx && ctx->state == ContextState::Waiting &&
+                ctx->waiting_reason == WaitingReason::SyncNotAllowed) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        auto ctx = mgr.getContextSnapshotForTest("spotify:playlist:cell");
+        TEST_CHECK(ctx.has_value());
+        TEST_CHECK(ctx->state == ContextState::Waiting);
+        TEST_CHECK(ctx->waiting_reason == WaitingReason::SyncNotAllowed);
+        TEST_CHECK(mgr.getTrackPlayability(uri_cell) == 0);
+
+        mgr.setPolicy(StreamQualityTier::High, true);
+        for (int i = 0; i < 200; ++i) {
+            auto c2 = mgr.getContextSnapshotForTest("spotify:playlist:cell");
+            if (c2 && c2->state == ContextState::Downloaded) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        auto c2 = mgr.getContextSnapshotForTest("spotify:playlist:cell");
+        TEST_CHECK(c2 && c2->state == ContextState::Downloaded);
+        TEST_CHECK(mgr.getTrackPlayability(uri_cell) == 2);
+    }
+
+    // 3. Offline pause (WaitingReason::NoConnection) -> setMockOnline(true) auto-resumes!
+    {
+        setMockOnline(false);
+        mgr.onEnvironmentChanged();
+        TEST_CHECK(mgr.addContext("spotify:playlist:off", {uri_off}) == 0);
+        for (int i = 0; i < 60; ++i) {
+            auto ctx = mgr.getContextSnapshotForTest("spotify:playlist:off");
+            if (ctx && ctx->state == ContextState::Waiting &&
+                ctx->waiting_reason == WaitingReason::NoConnection) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        auto ctx = mgr.getContextSnapshotForTest("spotify:playlist:off");
+        TEST_CHECK(ctx && ctx->state == ContextState::Waiting);
+        TEST_CHECK(ctx->waiting_reason == WaitingReason::NoConnection);
+
+        setMockOnline(true);
+        for (int i = 0; i < 200; ++i) {
+            auto c2 = mgr.getContextSnapshotForTest("spotify:playlist:off");
+            if (c2 && c2->state == ContextState::Downloaded) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        TEST_CHECK(mgr.getTrackPlayability(uri_off) == 2);
+    }
+
+    // 4. Playlist reconciliation: re-add playlist:1 without uri_net1 + with uri_added
+    {
+        TEST_CHECK(mgr.addContext("spotify:playlist:1", {uri_cached, uri_added}) == 0);
+        for (int i = 0; i < 200; ++i) {
+            auto ctx = mgr.getContextSnapshotForTest("spotify:playlist:1");
+            if (ctx && ctx->total_tracks == 2 && ctx->downloaded_tracks == 2 &&
+                mgr.getTrackPlayability(uri_added) == 2) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        // Removed track dropped from Downloaded (2) -> CachedComplete (1)!
+        TEST_CHECK(mgr.getTrackPlayability(uri_net1) == 1);
+        TEST_CHECK(mgr.getTrackPlayability(uri_added) == 2);
+    }
+
+    // 5. User scoping & restoration across user switch + clearUnlockedCache preserves pins
+    {
+        mgr.setUser("user2");
+        TEST_CHECK(mgr.getTrackPlayability(uri_added) == 1);  // cached complete on disk, NOT pinned for user2!
+        mgr.purgeUser("user2");
+
+        mgr.setUser("user1");
+        TEST_CHECK(mgr.getTrackPlayability(uri_added) == 2);
+
+        dc.clearUnlockedCache();
+        // Volatile unpinned uri_net1 wiped -> 0; pinned uri_added preserved -> 2!
+        TEST_CHECK(mgr.getTrackPlayability(uri_net1) == 0);
+        TEST_CHECK(mgr.getTrackPlayability(uri_added) == 2);
+    }
+
+    // 6. Bulk redownload preflight + upgrade High -> VeryHigh (320) + cancel test
+    {
+        const auto pre = mgr.preflightBulkRedownload(static_cast<int32_t>(StreamQualityTier::VeryHigh));
+        TEST_CHECK(pre.has_sufficient_storage);
+        TEST_CHECK(pre.total_tracks >= 1);
+        TEST_CHECK(pre.total_download_bytes > 0);
+        const std::string pre_json =
+            mgr.getBulkRedownloadPreflightJson(static_cast<int32_t>(StreamQualityTier::VeryHigh));
+        TEST_CHECK(pre_json.find("\"hasSufficientStorage\":true") != std::string::npos);
+
+        TEST_CHECK(mgr.startBulkRedownload(static_cast<int32_t>(StreamQualityTier::VeryHigh)) == 0);
+        for (int i = 0; i < 250; ++i) {
+            auto item = mgr.getItemSnapshotForTest(uri_added);
+            if (item && item->state == ItemState::Downloaded &&
+                item->tier == static_cast<int32_t>(StreamQualityTier::VeryHigh)) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        auto item = mgr.getItemSnapshotForTest(uri_added);
+        TEST_CHECK(item && item->state == ItemState::Downloaded);
+        TEST_CHECK(item->tier == static_cast<int32_t>(StreamQualityTier::VeryHigh));
+        TEST_CHECK(dc.isStreamComplete(std::string(40, '9')));
+
+        // Slow bulk cancel path check
+        slow_bulk_block.store(true, std::memory_order_release);
+        TEST_CHECK(mgr.startBulkRedownload(static_cast<int32_t>(StreamQualityTier::Low)) == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        mgr.cancelBulkRedownload();
+        slow_bulk_block.store(false, std::memory_order_release);
+    }
+
+    // 7. Error mapping: DiskFull & NotAllowed
+    {
+        mgr.setPolicy(StreamQualityTier::High, true);
+        mgr.setFreeBytesOverrideForTest(4ULL * 1024ULL * 1024ULL);  // < 16 MiB reserve
+        TEST_CHECK(mgr.addContext("spotify:playlist:err_df", {uri_df}) == 0);
+        for (int i = 0; i < 150; ++i) {
+            auto item = mgr.getItemSnapshotForTest(uri_df);
+            if (item && item->state == ItemState::Error) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        auto df_item = mgr.getItemSnapshotForTest(uri_df);
+        TEST_CHECK(df_item && df_item->state == ItemState::Error);
+        TEST_CHECK(df_item->error_code == ErrorCode::DiskFull);
+        mgr.setFreeBytesOverrideForTest(1024ULL * 1024ULL * 1024ULL);
+        TEST_CHECK(mgr.removeContext("spotify:playlist:err_df") == 0);
+
+        {
+            auto& mock_ctrl = offlineMockController();
+            std::lock_guard<std::mutex> lock(mock_ctrl.mu);
+            mock_ctrl.on_playplay = [&](const std::string& fid, AcquisitionIntent) {
+                PlayPlayResult res;
+                if (fid == fid_restr_160) {
+                    res.status = PlayPlayStatus::Restricted;
+                    res.http_status = 403;
+                    return res;
+                }
+                res.status = PlayPlayStatus::Resolved;
+                res.obfuscated_key.fill(0x5A);
+                return res;
+            };
+        }
+        TEST_CHECK(mgr.addContext("spotify:playlist:err_restr", {uri_restr}) == 0);
+        for (int i = 0; i < 150; ++i) {
+            auto item = mgr.getItemSnapshotForTest(uri_restr);
+            if (item && item->state == ItemState::Error) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        auto r_item = mgr.getItemSnapshotForTest(uri_restr);
+        TEST_CHECK(r_item && r_item->state == ItemState::Error);
+        TEST_CHECK(r_item->error_code == ErrorCode::NotAllowed);
+    }
+
+    // 8. Verified JSON delta event emission + removeAll cleanup
+    {
+        std::lock_guard<std::mutex> lock(ev_mu);
+        bool saw_item = false;
+        bool saw_context = false;
+        bool saw_total = false;
+        bool saw_storage = false;
+        for (const auto& j : events) {
+            if (j.find("\"type\":\"item\"") != std::string::npos) saw_item = true;
+            if (j.find("\"type\":\"context\"") != std::string::npos) saw_context = true;
+            if (j.find("\"type\":\"total\"") != std::string::npos) saw_total = true;
+            if (j.find("\"type\":\"storage\"") != std::string::npos) saw_storage = true;
+        }
+        TEST_CHECK(saw_item && saw_context && saw_total && saw_storage);
+    }
+    mgr.removeAll();
+    TEST_CHECK(mgr.getTrackPlayability(uri_added) != 2);
+
+    resetOfflineMockController();
+    std::cout << "[PASS] test_offline_download_manager_queue_policy_pause_resume_reconcile_errors_and_bulk\n";
+}
+
+}  // namespace
+
+int main() {
+    test_disk_cache_pins_eviction_clear_and_user_isolation();
+    test_strict_offline_completeness_and_playability_012();
+    test_offline_download_manager_queue_policy_pause_resume_reconcile_errors_and_bulk();
+    std::cout << "[ALL_OFFLINE_ENGINE_HOST_TESTS_PASSED]\n";
+    return 0;
+}
+
+#endif  // MUSIFY_OFFLINE_ENGINE_HOST_TEST

@@ -147,6 +147,10 @@ public:
 
     [[nodiscard]] bool hasCachedOfflinePlayableStream(const metadata::TrackInfo& info) const;
 
+    [[nodiscard]] int32_t getTrackPlayability(
+        const metadata::TrackInfoProvider& track_info_provider,
+        const std::string& track_uri) const;
+
     [[nodiscard]] ResolvedFullStream resolveOggStreamForFile(
         int32_t format_code,
         const std::string& file_id_hex,
@@ -166,6 +170,22 @@ public:
     [[nodiscard]] std::string currentCacheDir() const;
 
 private:
+    [[nodiscard]] QualityPolicyContext buildQualityContextLocked() const;
+
+    [[nodiscard]] ResolvedFullStream resolveOggStreamInternal(
+        int32_t format_code,
+        const std::string& file_id_hex,
+        const network::CancelPredicate& cancel_pred,
+        network::AcquisitionIntent intent,
+        bool force_refresh);
+
+    [[nodiscard]] std::optional<ResolvedFullStream> tryOfflineDiskCacheHit(
+        int32_t format_code,
+        const std::string& file_id_hex,
+        bool allow_partial) const;
+
+    void resetRestrictedStateIfSessionChangedLocked(uint64_t session_gen) const;
+
     content_delivery::HeadFileManager& head_manager_;
     content_delivery::StorageResolveClient& storage_resolve_;
     drm::PlayPlayLicenseClient& playplay_client_;

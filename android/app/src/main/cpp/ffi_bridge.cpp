@@ -17,6 +17,7 @@
 #include "network/NativeHttpClient.h"
 #include "network/NativeLog.h"
 #include "network/NativeTrafficController.h"
+#include "offline/OfflineDownloadManager.h"
 #include "player/ContextPlayerImpl.h"
 #include "rendering/AudioTrackPlayer.h"
 #include "rendering/CoreAudioTrackPlayer.h"
@@ -44,10 +45,23 @@
 namespace {
 
 std::atomic<int64_t> g_auth_refresh_port{0};
+std::atomic<int64_t> g_offline_port{0};
+
+char* alloc_c_string(const std::string& str) {
+    auto* buf = static_cast<char*>(std::malloc(str.size() + 1));
+    if (!buf) {
+        return nullptr;
+    }
+    if (!str.empty()) {
+        std::memcpy(buf, str.data(), str.size());
+    }
+    buf[str.size()] = '\0';
+    return buf;
+}
 
 /// Process-wide singleton holding native liborbit Layer 4 playback services so Kodiak
-/// metadata seeding, Tier 2 DiskCache, and auth session updates work deterministically
-/// across all playback and JNI subsystems.
+/// metadata seeding, Tier 2 DiskCache, offline download queue, and auth session updates
+/// work deterministically across all playback and JNI subsystems.
 struct NativePlaybackServices {
     spotify::network::AuthSessionStore& auth_store;
     spotify::network::NativeHttpClient& http_client;
@@ -58,6 +72,7 @@ struct NativePlaybackServices {
     spotify::content_delivery::StorageResolveClient storage_resolve_client;
     spotify::drm::PlayPlayLicenseClient& playplay_license_client;
     spotify::streamer::FileStreamerImpl file_streamer;
+    spotify::offline::OfflineDownloadManager offline_download_manager;
 
     NativePlaybackServices()
         : auth_store(spotify::network::AuthSessionStore::instance()),
@@ -73,7 +88,17 @@ struct NativePlaybackServices {
               storage_resolve_client,
               playplay_license_client,
               auth_store,
-              quality_policy) {}
+              quality_policy),
+          offline_download_manager(
+              disk_cache,
+              track_info_provider,
+              head_file_manager,
+              storage_resolve_client,
+              playplay_license_client,
+              auth_store,
+              http_client,
+              quality_policy,
+              file_streamer) {}
 
     [[nodiscard]] spotify::player::PlaybackQualityData buildPlaybackQualityData() const {
         const auto tel = file_streamer.activeQualityTelemetry();
@@ -316,6 +341,7 @@ MUSIFY_EXPORT void musify_set_auth_session(
         cache_dir);
     if (cache_dir && cache_dir[0] != '\0') {
         services.disk_cache.setBaseCacheDir(cache_dir);
+        services.offline_download_manager.notifyStorageChanged();
     }
     if (access_token && access_token[0] != '\0') {
         services.http_client.warmUpConnections();
@@ -354,6 +380,7 @@ MUSIFY_EXPORT void musify_set_network_transport(
         services.quality_policy->updateTransport(kind, offline_mode_active != 0);
     }
     spotify::network::NativeTrafficController::instance().refreshRouteState();
+    services.offline_download_manager.onEnvironmentChanged();
 }
 
 MUSIFY_EXPORT void musify_prefetch_track_head(const char* track_uri) {
@@ -375,12 +402,16 @@ MUSIFY_EXPORT int64_t musify_get_native_audio_cache_bytes() {
         NativePlaybackServices::instance().disk_cache.computeTotalCacheBytes());
 }
 
-MUSIFY_EXPORT void musify_clear_native_audio_cache() {
+MUSIFY_EXPORT void musify_clear_unlocked_audio_cache() {
     auto& services = NativePlaybackServices::instance();
     services.head_file_manager.resetSessionState();
     services.storage_resolve_client.clearCache();
-    services.playplay_license_client.clearUserState();
-    services.disk_cache.clearSessionCache();
+    services.disk_cache.clearUnlockedCache();
+    services.offline_download_manager.notifyStorageChanged();
+}
+
+MUSIFY_EXPORT void musify_clear_native_audio_cache() {
+    musify_clear_unlocked_audio_cache();
 }
 
 MUSIFY_EXPORT void musify_set_auth_refresh_port(int64_t dart_port) {
@@ -441,11 +472,12 @@ MUSIFY_EXPORT void musify_metadata_seed_extension(
 
 MUSIFY_EXPORT void musify_reset_user_caches() {
     auto& services = NativePlaybackServices::instance();
+    services.offline_download_manager.onSessionReset();
     services.head_file_manager.resetSessionState();
     services.track_info_provider.clearCache();
     services.storage_resolve_client.clearCache();
     services.playplay_license_client.clearUserState();
-    services.disk_cache.clearSessionCache();
+    services.disk_cache.clearUnlockedCache();
 }
 
 // ===========================================================================
@@ -1570,4 +1602,118 @@ MUSIFY_EXPORT void musify_connect_set_diagnostic_port(void* handle, int64_t dart
             post_string_to_dart_port(port, json_payload);
         }
     });
+}
+
+// ===========================================================================
+// Native Offline Availability & Download Manager FFI Bridge
+// ===========================================================================
+
+MUSIFY_EXPORT int32_t musify_offline_register_port(int64_t dart_port) {
+    auto& mgr = NativePlaybackServices::instance().offline_download_manager;
+    if (dart_port == 0) {
+        g_offline_port.store(0, std::memory_order_release);
+        mgr.setEventCallback(nullptr);
+        return 0;
+    }
+    if (Dart_PostCObject_DL == nullptr) {
+        return -2;
+    }
+    g_offline_port.store(dart_port, std::memory_order_release);
+    mgr.setEventCallback([](const std::string& json_payload) {
+        const int64_t port = g_offline_port.load(std::memory_order_acquire);
+        if (port != 0) {
+            post_string_to_dart_port(port, json_payload);
+        }
+    });
+    return 0;
+}
+
+MUSIFY_EXPORT void musify_offline_set_user(const char* user_id) {
+    NativePlaybackServices::instance().offline_download_manager.setUser(
+        user_id ? std::string(user_id) : std::string{});
+}
+
+MUSIFY_EXPORT void musify_offline_purge_user(const char* user_id) {
+    if (!user_id || user_id[0] == '\0') {
+        return;
+    }
+    NativePlaybackServices::instance().offline_download_manager.purgeUser(std::string(user_id));
+}
+
+MUSIFY_EXPORT void musify_offline_set_policy(int32_t download_tier, int32_t allow_cellular) {
+    const auto tier = spotify::streamer::parseStreamQualityTier(download_tier)
+                          .value_or(spotify::streamer::StreamQualityTier::High);
+    NativePlaybackServices::instance().offline_download_manager.setPolicy(
+        tier, allow_cellular != 0);
+}
+
+MUSIFY_EXPORT int32_t musify_offline_add_context(
+    const char* context_uri,
+    const char* const* track_uris,
+    int32_t count) {
+    if (!context_uri || context_uri[0] == '\0' || count < 0 || (count > 0 && !track_uris)) {
+        return -1;
+    }
+    std::vector<std::string> uris;
+    uris.reserve(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+        if (track_uris[i] && track_uris[i][0] != '\0') {
+            uris.emplace_back(track_uris[i]);
+        }
+    }
+    return NativePlaybackServices::instance().offline_download_manager.addContext(
+        std::string(context_uri), uris);
+}
+
+MUSIFY_EXPORT int32_t musify_offline_remove_context(const char* context_uri) {
+    if (!context_uri || context_uri[0] == '\0') {
+        return -1;
+    }
+    return NativePlaybackServices::instance().offline_download_manager.removeContext(
+        std::string(context_uri));
+}
+
+MUSIFY_EXPORT void musify_offline_remove_all() {
+    NativePlaybackServices::instance().offline_download_manager.removeAll();
+}
+
+MUSIFY_EXPORT int32_t musify_offline_get_track_playability(const char* track_uri) {
+    if (!track_uri || track_uri[0] == '\0') {
+        return 0;
+    }
+    return NativePlaybackServices::instance().offline_download_manager.getTrackPlayability(
+        std::string(track_uri));
+}
+
+MUSIFY_EXPORT char* musify_offline_get_snapshot_json() {
+    const std::string json =
+        NativePlaybackServices::instance().offline_download_manager.getSnapshotJson();
+    return alloc_c_string(json);
+}
+
+MUSIFY_EXPORT void musify_offline_get_storage_stats(
+    uint64_t* out_volatile_bytes,
+    uint64_t* out_locked_bytes,
+    uint64_t* out_free_bytes) {
+    const auto stats =
+        NativePlaybackServices::instance().offline_download_manager.getStorageStats();
+    if (out_volatile_bytes) *out_volatile_bytes = stats.volatile_bytes;
+    if (out_locked_bytes) *out_locked_bytes = stats.locked_bytes;
+    if (out_free_bytes) *out_free_bytes = stats.free_bytes;
+}
+
+MUSIFY_EXPORT char* musify_offline_bulk_redownload_preflight(int32_t target_tier) {
+    const std::string json =
+        NativePlaybackServices::instance().offline_download_manager.getBulkRedownloadPreflightJson(
+            target_tier);
+    return alloc_c_string(json);
+}
+
+MUSIFY_EXPORT int32_t musify_offline_bulk_redownload_start(int32_t target_tier) {
+    return NativePlaybackServices::instance().offline_download_manager.startBulkRedownload(
+        target_tier);
+}
+
+MUSIFY_EXPORT void musify_offline_bulk_redownload_cancel() {
+    NativePlaybackServices::instance().offline_download_manager.cancelBulkRedownload();
 }

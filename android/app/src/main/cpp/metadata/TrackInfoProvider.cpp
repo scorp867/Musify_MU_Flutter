@@ -570,6 +570,32 @@ void TrackInfoProvider::persistTrackInfo(const TrackInfo& info) const {
     }
 }
 
+bool TrackInfoProvider::persistCachedTrackInfo(const std::string& entity_uri) const {
+    if (disk_cache_ == nullptr || entity_uri.empty()) {
+        return false;
+    }
+    std::optional<TrackInfo> snap;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = store_.find(entity_uri);
+        if (it != store_.end()) {
+            snap = it->second;
+        }
+    }
+    if (!snap.has_value()) {
+        snap = getCached(entity_uri);
+    }
+    if (!snap.has_value() || (!snap->hasPlayableSource() && !snap->hasDisplayMetadata())) {
+        return false;
+    }
+    const std::vector<uint8_t> blob = serializeTrackInfoBlob(*snap);
+    if (blob.empty()) {
+        return false;
+    }
+    disk_cache_->writeTrackInfoBlob(snap->uri, blob.data(), blob.size());
+    return true;
+}
+
 void TrackInfoProvider::seedExtensionPayload(int32_t extension_kind,
                                              const std::string& entity_uri,
                                              const uint8_t* payload,
@@ -792,6 +818,18 @@ void TrackInfoProvider::removeBatchListener(int32_t listener_id) {
     batch_listeners_.erase(listener_id);
 }
 
+int32_t TrackInfoProvider::addBatchSettledListener(BatchSettledCallback callback) {
+    std::lock_guard<std::mutex> lock(listener_mutex_);
+    const int32_t id = next_listener_id_++;
+    batch_settled_listeners_[id] = std::move(callback);
+    return id;
+}
+
+void TrackInfoProvider::removeBatchSettledListener(int32_t listener_id) {
+    std::lock_guard<std::mutex> lock(listener_mutex_);
+    batch_settled_listeners_.erase(listener_id);
+}
+
 int32_t TrackInfoProvider::addFailureListener(ResolutionFailedCallback callback) {
     std::lock_guard<std::mutex> lock(listener_mutex_);
     const int32_t id = next_listener_id_++;
@@ -802,6 +840,22 @@ int32_t TrackInfoProvider::addFailureListener(ResolutionFailedCallback callback)
 void TrackInfoProvider::removeFailureListener(int32_t listener_id) {
     std::lock_guard<std::mutex> lock(listener_mutex_);
     failure_listeners_.erase(listener_id);
+}
+
+void TrackInfoProvider::notifyBatchSettled(const std::vector<std::string>& uris,
+                                             bool transient_network_failure) {
+    if (uris.empty()) return;
+    std::vector<BatchSettledCallback> cbs;
+    {
+        std::lock_guard<std::mutex> lock(listener_mutex_);
+        cbs.reserve(batch_settled_listeners_.size());
+        for (const auto& kv : batch_settled_listeners_) {
+            if (kv.second) cbs.push_back(kv.second);
+        }
+    }
+    for (const auto& cb : cbs) {
+        cb(uris, transient_network_failure);
+    }
 }
 
 void TrackInfoProvider::notifyFailure(const std::string& uri,
@@ -882,12 +936,17 @@ void TrackInfoProvider::workerLoop() {
         if (!permit) {
             if (stop_worker_.load(std::memory_order_acquire)) break;
             if (!has_interactive) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                while (!prefetch_queue_.empty()) {
-                    const std::string u = std::move(prefetch_queue_.front());
-                    prefetch_queue_.pop_front();
-                    queued_or_inflight_.erase(u);
+                std::vector<std::string> dropped;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    while (!prefetch_queue_.empty()) {
+                        const std::string u = std::move(prefetch_queue_.front());
+                        prefetch_queue_.pop_front();
+                        queued_or_inflight_.erase(u);
+                        dropped.push_back(u);
+                    }
                 }
+                notifyBatchSettled(dropped, /*transient_network_failure=*/true);
             }
             continue;
         }
@@ -971,6 +1030,10 @@ void TrackInfoProvider::workerLoop() {
                     }
                 }
             }
+        }
+
+        if (!cache_reset_during_batch && !stop_worker_.load(std::memory_order_acquire)) {
+            notifyBatchSettled(batch, result == BatchFetchResult::TransientNetworkFailure);
         }
 
         if (!cache_reset_during_batch && !failed_interactive.empty() &&

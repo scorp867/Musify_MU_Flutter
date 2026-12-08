@@ -8,7 +8,7 @@
 namespace spotify::streamer {
 
 /// Default production implementation of `IAudioQualityPolicy` driven by user settings
-/// (Wi-Fi vs Cellular tiers), Spotify account entitlement (`premium` gate for Very High 320 kbps),
+/// (Wi-Fi vs Cellular vs Download tiers), Spotify account entitlement (`premium` gate for Very High 320 kbps),
 /// live `NetworkQuality` RTT state, and per-session HTTP 403/404 restrictions.
 class UserAudioQualityPolicy final : public IAudioQualityPolicy {
 public:
@@ -21,6 +21,11 @@ public:
     [[nodiscard]] ResolvedQualityPlan selectCandidates(
         const std::vector<metadata::AudioFileDescriptor>& files,
         const QualityPolicyContext& ctx) const override;
+
+    [[nodiscard]] ResolvedQualityPlan selectDownloadCandidates(
+        const std::vector<metadata::AudioFileDescriptor>& files,
+        std::string_view catalogue,
+        std::optional<StreamQualityTier> override_tier = std::nullopt) const override;
 
     [[nodiscard]] bool isTierAllowedForCatalogue(
         StreamQualityTier tier,
@@ -35,6 +40,9 @@ public:
 
     /// Returns true if `catalogue` represents a Spotify Premium entitlement tier.
     [[nodiscard]] static bool isPremiumCatalogue(std::string_view catalogue) noexcept;
+
+    /// Maps an Ogg container format code (`0/1/2`) to a canonical `StreamQualityTier`.
+    [[nodiscard]] static StreamQualityTier formatCodeToQualityTier(int32_t format_code) noexcept;
 
     /// Maps an Ogg container format code (`0/1/2`) to a canonical Connect `BitrateLevel` wire int
     /// (`2=NORMAL`, `3=HIGH`, `4=VERY_HIGH`, `0=UNKNOWN`).

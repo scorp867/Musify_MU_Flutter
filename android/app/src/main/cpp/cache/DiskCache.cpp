@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +25,7 @@ constexpr const char* kFallbackHeadsDir = "/data/data/um.musify.mu.musify_mu/cac
 constexpr const char* kFallbackStreamsDir = "/data/data/um.musify.mu.musify_mu/cache/streams";
 constexpr const char* kFallbackKeysDir = "/data/data/um.musify.mu.musify_mu/cache/keys";
 constexpr const char* kFallbackTracksDir = "/data/data/um.musify.mu.musify_mu/cache/tracks";
+constexpr const char* kFallbackOfflineDir = "/data/data/um.musify.mu.musify_mu/cache/offline";
 
 std::string hashEntityUriHex(const std::string& uri) {
     uint64_t h1 = 14695981039346656037ULL;
@@ -43,6 +45,11 @@ std::string hashEntityUriHex(const std::string& uri) {
 constexpr uint32_t kStreamMetaMagic = 0x4D53464DU;  // 'MSFM'
 constexpr uint32_t kStreamMetaVersion = 1U;
 constexpr size_t kMaxInMemoryMetaEntries = 512;
+
+constexpr uint8_t kPinManifestMagic[4] = {'M', 'P', 'I', 'N'};
+constexpr uint32_t kPinManifestVersion = 1U;
+constexpr uint32_t kMaxPinEntries = 500000U;
+constexpr uint32_t kMaxPinStringLen = 4096U;
 
 #pragma pack(push, 1)
 struct StreamMetaHeader {
@@ -94,6 +101,14 @@ bool normalizeHexFileId(const std::string& raw, std::string& out_lower) {
         out_lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     }
     return true;
+}
+
+std::string canonicalStreamKey(const std::string& raw) {
+    std::string lower;
+    if (normalizeHexFileId(raw, lower)) {
+        return lower;
+    }
+    return raw;
 }
 
 uint64_t nextTempSuffix() noexcept {
@@ -172,6 +187,17 @@ bool fsyncFd(int fd) noexcept {
     return true;
 }
 
+void fsyncParentDirectoryBestEffort(const std::string& file_path) noexcept {
+    const size_t slash = file_path.find_last_of('/');
+    if (slash == std::string::npos) return;
+    const std::string dir_path = (slash == 0) ? "/" : file_path.substr(0, slash);
+    const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (dir_fd >= 0) {
+        (void)fsyncFd(dir_fd);
+        (void)::close(dir_fd);
+    }
+}
+
 bool writeAllBytesAtomic(const std::string& final_path, const void* data, size_t len) {
     if (final_path.empty() || (!data && len > 0)) return false;
 
@@ -195,7 +221,112 @@ bool writeAllBytesAtomic(const std::string& final_path, const void* data, size_t
         ::unlink(tmp_path.c_str());
         return false;
     }
+    fsyncParentDirectoryBestEffort(final_path);
     return true;
+}
+
+void appendU32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFU));
+}
+
+void appendStr(std::vector<uint8_t>& out, const std::string& s) {
+    const uint32_t len = static_cast<uint32_t>(s.size());
+    appendU32(out, len);
+    if (len > 0) {
+        out.insert(out.end(), s.begin(), s.end());
+    }
+}
+
+bool readU32(const uint8_t*& p, const uint8_t* end, uint32_t& out) noexcept {
+    if (static_cast<size_t>(end - p) < 4) return false;
+    out = static_cast<uint32_t>(p[0]) |
+          (static_cast<uint32_t>(p[1]) << 8) |
+          (static_cast<uint32_t>(p[2]) << 16) |
+          (static_cast<uint32_t>(p[3]) << 24);
+    p += 4;
+    return true;
+}
+
+bool readStr(const uint8_t*& p, const uint8_t* end, std::string& out) {
+    uint32_t len = 0;
+    if (!readU32(p, end, len)) return false;
+    if (len > kMaxPinStringLen || len > static_cast<size_t>(end - p)) return false;
+    out.assign(reinterpret_cast<const char*>(p), len);
+    p += len;
+    return true;
+}
+
+std::vector<uint8_t> serializePinManifest(const std::vector<PinnedTrackEntry>& entries) {
+    std::vector<uint8_t> out;
+    out.reserve(32 + entries.size() * 128);
+    out.insert(out.end(), std::begin(kPinManifestMagic), std::end(kPinManifestMagic));
+    appendU32(out, kPinManifestVersion);
+    appendU32(out, static_cast<uint32_t>(entries.size()));
+    for (const auto& e : entries) {
+        appendStr(out, e.context_uri);
+        appendStr(out, e.track_uri);
+        appendStr(out, e.file_id_hex);
+        appendStr(out, e.track_id);
+        out.push_back(e.tier);
+    }
+    return out;
+}
+
+bool deserializePinManifest(const std::vector<uint8_t>& bytes,
+                            std::vector<PinnedTrackEntry>& out_entries) {
+    out_entries.clear();
+    if (bytes.size() < 12 || std::memcmp(bytes.data(), kPinManifestMagic, 4) != 0) {
+        return false;
+    }
+    const uint8_t* p = bytes.data() + 4;
+    const uint8_t* end = bytes.data() + bytes.size();
+    uint32_t version = 0;
+    uint32_t count = 0;
+    if (!readU32(p, end, version) || version != kPinManifestVersion ||
+        !readU32(p, end, count) || count > kMaxPinEntries) {
+        return false;
+    }
+    out_entries.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        PinnedTrackEntry entry;
+        if (!readStr(p, end, entry.context_uri) ||
+            !readStr(p, end, entry.track_uri) ||
+            !readStr(p, end, entry.file_id_hex) ||
+            !readStr(p, end, entry.track_id)) {
+            return false;
+        }
+        if (static_cast<size_t>(end - p) < 1) {
+            return false;
+        }
+        entry.tier = *p++;
+        std::string canonical_fid;
+        if (normalizeHexFileId(entry.file_id_hex, canonical_fid)) {
+            entry.file_id_hex = std::move(canonical_fid);
+        }
+        if (!entry.context_uri.empty() && !entry.track_uri.empty() && !entry.file_id_hex.empty()) {
+            out_entries.push_back(std::move(entry));
+        }
+    }
+    return true;
+}
+
+void decrementRefMap(std::unordered_map<std::string, uint32_t>& map, const std::string& key) {
+    if (key.empty()) return;
+    auto it = map.find(key);
+    if (it == map.end()) return;
+    if (it->second <= 1U) {
+        map.erase(it);
+    } else {
+        it->second -= 1U;
+    }
+}
+
+void incrementRefMap(std::unordered_map<std::string, uint32_t>& map, const std::string& key) {
+    if (key.empty()) return;
+    map[key] += 1U;
 }
 
 size_t computeExpectedBlockLen(int64_t total_size, size_t block_size, size_t block_index) noexcept {
@@ -305,21 +436,34 @@ DiskCache::DiskCache(uint64_t max_head_bytes,
                      uint64_t max_stream_bytes,
                      uint64_t max_key_bytes,
                      uint64_t max_track_bytes)
-    : heads_dir_(kFallbackHeadsDir),
+    : base_dir_(kFallbackBaseDir),
+      heads_dir_(kFallbackHeadsDir),
       streams_dir_(kFallbackStreamsDir),
       keys_dir_(kFallbackKeysDir),
       tracks_dir_(kFallbackTracksDir),
+      offline_dir_(kFallbackOfflineDir),
       max_head_bytes_(max_head_bytes),
       max_stream_bytes_(max_stream_bytes),
       max_key_bytes_(max_key_bytes),
       max_track_bytes_(max_track_bytes) {
     ::mkdir(kFallbackBaseDir, 0700);
     ensureDirsLocked();
+    reloadAllManifestsLocked();
 }
 
 DiskCache& DiskCache::defaultInstance() {
     static DiskCache s_instance;
     return s_instance;
+}
+
+std::string DiskCache::hashUserIdHex(const std::string& user_id) {
+    if (user_id.empty()) return {};
+    return hashEntityUriHex("user:" + user_id);
+}
+
+std::string DiskCache::hashTrackUriHex(const std::string& entity_uri) {
+    if (entity_uri.empty()) return {};
+    return hashEntityUriHex(entity_uri);
 }
 
 void DiskCache::setBaseCacheDir(const std::string& cache_dir) {
@@ -335,17 +479,21 @@ void DiskCache::setBaseCacheDir(const std::string& cache_dir) {
     std::string next_streams = base + "/streams";
     std::string next_keys = base + "/keys";
     std::string next_tracks = base + "/tracks";
+    std::string next_offline = base + "/offline";
 
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (heads_dir_ != next_heads || streams_dir_ != next_streams ||
-            keys_dir_ != next_keys || tracks_dir_ != next_tracks) {
+        if (base_dir_ != base || heads_dir_ != next_heads || streams_dir_ != next_streams ||
+            keys_dir_ != next_keys || tracks_dir_ != next_tracks || offline_dir_ != next_offline) {
+            base_dir_ = std::move(base);
             heads_dir_ = std::move(next_heads);
             streams_dir_ = std::move(next_streams);
             keys_dir_ = std::move(next_keys);
             tracks_dir_ = std::move(next_tracks);
+            offline_dir_ = std::move(next_offline);
             ensureDirsLocked();
+            reloadAllManifestsLocked();
             changed = true;
         }
     }
@@ -356,6 +504,9 @@ void DiskCache::setBaseCacheDir(const std::string& cache_dir) {
 }
 
 void DiskCache::ensureDirsLocked() const {
+    if (!base_dir_.empty()) {
+        (void)::mkdir(base_dir_.c_str(), 0700);
+    }
     if (!heads_dir_.empty()) {
         (void)::mkdir(heads_dir_.c_str(), 0700);
     }
@@ -368,6 +519,426 @@ void DiskCache::ensureDirsLocked() const {
     if (!tracks_dir_.empty()) {
         (void)::mkdir(tracks_dir_.c_str(), 0700);
     }
+    if (!offline_dir_.empty()) {
+        (void)::mkdir(offline_dir_.c_str(), 0700);
+    }
+}
+
+void DiskCache::clearPinStateLocked() {
+    user_manifests_.clear();
+    locked_stream_refs_.clear();
+    locked_key_refs_.clear();
+    locked_track_hash_refs_.clear();
+    locked_track_uri_refs_.clear();
+    locked_track_id_refs_.clear();
+}
+
+void DiskCache::adjustPinRefcountsLocked(const PinnedTrackEntry& entry, int delta) {
+    const std::string stream_key = canonicalStreamKey(entry.file_id_hex);
+    const std::string track_hash = hashEntityUriHex(entry.track_uri);
+    if (delta > 0) {
+        incrementRefMap(locked_stream_refs_, stream_key);
+        incrementRefMap(locked_key_refs_, stream_key);
+        incrementRefMap(locked_track_hash_refs_, track_hash);
+        incrementRefMap(locked_track_uri_refs_, entry.track_uri);
+        if (!entry.track_id.empty()) {
+            incrementRefMap(locked_track_id_refs_, entry.track_id);
+        }
+    } else if (delta < 0) {
+        decrementRefMap(locked_stream_refs_, stream_key);
+        decrementRefMap(locked_key_refs_, stream_key);
+        decrementRefMap(locked_track_hash_refs_, track_hash);
+        decrementRefMap(locked_track_uri_refs_, entry.track_uri);
+        if (!entry.track_id.empty()) {
+            decrementRefMap(locked_track_id_refs_, entry.track_id);
+        }
+    }
+}
+
+void DiskCache::loadManifestForHashLocked(const std::string& user_hash) {
+    if (offline_dir_.empty() || user_hash.empty()) return;
+    if (user_manifests_.find(user_hash) != user_manifests_.end()) {
+        return;
+    }
+
+    const std::string pins_path = offline_dir_ + "/" + user_hash + "/pins.bin";
+    const int fd = ::open(pins_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0 ||
+        st.st_size > static_cast<off_t>(64ULL * 1024ULL * 1024ULL)) {
+        ::close(fd);
+        return;
+    }
+
+    std::vector<uint8_t> bytes(static_cast<size_t>(st.st_size));
+    const bool read_ok = readFully(fd, bytes.data(), bytes.size());
+    ::close(fd);
+    if (!read_ok) {
+        return;
+    }
+
+    UserPinManifest manifest;
+    manifest.user_hash = user_hash;
+    if (!deserializePinManifest(bytes, manifest.entries)) {
+        return;
+    }
+    for (const auto& entry : manifest.entries) {
+        adjustPinRefcountsLocked(entry, +1);
+    }
+    user_manifests_.emplace(user_hash, std::move(manifest));
+}
+
+void DiskCache::reloadAllManifestsLocked() {
+    clearPinStateLocked();
+    if (offline_dir_.empty()) return;
+
+    DIR* dir = ::opendir(offline_dir_.c_str());
+    if (!dir) return;
+    while (struct dirent* ent = ::readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        const std::string subdir = offline_dir_ + "/" + ent->d_name;
+        struct stat st {};
+        if (::stat(subdir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            loadManifestForHashLocked(ent->d_name);
+        }
+    }
+    ::closedir(dir);
+}
+
+bool DiskCache::persistManifestLocked(const std::string& user_hash,
+                                      const std::vector<PinnedTrackEntry>& entries) const {
+    if (offline_dir_.empty() || user_hash.empty()) return false;
+    ensureDirsLocked();
+    const std::string user_dir = offline_dir_ + "/" + user_hash;
+    (void)::mkdir(user_dir.c_str(), 0700);
+    const std::string pins_path = user_dir + "/pins.bin";
+    const std::vector<uint8_t> bytes = serializePinManifest(entries);
+    return writeAllBytesAtomic(pins_path, bytes.data(), bytes.size());
+}
+
+void DiskCache::setActiveUser(const std::string& user_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    active_user_id_ = user_id;
+    active_user_hash_ = hashUserIdHex(user_id);
+    if (!active_user_hash_.empty()) {
+        loadManifestForHashLocked(active_user_hash_);
+    }
+}
+
+std::string DiskCache::activeUser() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_user_id_;
+}
+
+std::string DiskCache::offlineDir() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ensureDirsLocked();
+    return offline_dir_;
+}
+
+std::string DiskCache::userOfflineDir(const std::string& user_id) const {
+    const std::string user_hash = hashUserIdHex(user_id);
+    if (user_hash.empty()) return {};
+    std::lock_guard<std::mutex> lock(mutex_);
+    ensureDirsLocked();
+    const std::string user_dir = offline_dir_ + "/" + user_hash;
+    (void)::mkdir(user_dir.c_str(), 0700);
+    return user_dir;
+}
+
+bool DiskCache::pinTrackForContext(const std::string& user_id, const PinnedTrackEntry& entry) {
+    if (user_id.empty() || entry.context_uri.empty() || entry.track_uri.empty() ||
+        entry.file_id_hex.empty()) {
+        return false;
+    }
+    PinnedTrackEntry normalized = entry;
+    std::string lower_fid;
+    if (!normalizeHexFileId(entry.file_id_hex, lower_fid)) {
+        return false;
+    }
+    normalized.file_id_hex = std::move(lower_fid);
+    if (normalized.track_id.empty()) {
+        const size_t last_colon = normalized.track_uri.find_last_of(':');
+        normalized.track_id = (last_colon != std::string::npos && last_colon + 1 < normalized.track_uri.size())
+            ? normalized.track_uri.substr(last_colon + 1)
+            : normalized.track_uri;
+    }
+
+    const std::string user_hash = hashUserIdHex(user_id);
+    std::lock_guard<std::mutex> lock(mutex_);
+    loadManifestForHashLocked(user_hash);
+
+    auto& manifest = user_manifests_[user_hash];
+    manifest.user_hash = user_hash;
+
+    for (size_t i = 0; i < manifest.entries.size(); ++i) {
+        auto& existing = manifest.entries[i];
+        if (existing.context_uri == normalized.context_uri &&
+            existing.track_uri == normalized.track_uri) {
+            if (existing.file_id_hex == normalized.file_id_hex &&
+                existing.track_id == normalized.track_id &&
+                existing.tier == normalized.tier) {
+                return true;
+            }
+            const PinnedTrackEntry previous = existing;
+            adjustPinRefcountsLocked(previous, -1);
+            existing = normalized;
+            adjustPinRefcountsLocked(existing, +1);
+            if (!persistManifestLocked(user_hash, manifest.entries)) {
+                adjustPinRefcountsLocked(existing, -1);
+                existing = previous;
+                adjustPinRefcountsLocked(existing, +1);
+                return false;
+            }
+            return true;
+        }
+    }
+
+    manifest.entries.push_back(normalized);
+    adjustPinRefcountsLocked(normalized, +1);
+    if (!persistManifestLocked(user_hash, manifest.entries)) {
+        adjustPinRefcountsLocked(normalized, -1);
+        manifest.entries.pop_back();
+        return false;
+    }
+    return true;
+}
+
+bool DiskCache::unpinTrackInContext(const std::string& user_id,
+                                    const std::string& context_uri,
+                                    const std::string& track_uri) {
+    if (user_id.empty() || context_uri.empty() || track_uri.empty()) return false;
+    const std::string user_hash = hashUserIdHex(user_id);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    loadManifestForHashLocked(user_hash);
+    auto it = user_manifests_.find(user_hash);
+    if (it == user_manifests_.end()) return false;
+
+    auto& entries = it->second.entries;
+    bool removed = false;
+    for (auto eit = entries.begin(); eit != entries.end();) {
+        if (eit->context_uri == context_uri && eit->track_uri == track_uri) {
+            adjustPinRefcountsLocked(*eit, -1);
+            eit = entries.erase(eit);
+            removed = true;
+        } else {
+            ++eit;
+        }
+    }
+    if (removed) {
+        (void)persistManifestLocked(user_hash, entries);
+    }
+    return removed;
+}
+
+bool DiskCache::unpinContext(const std::string& user_id,
+                             const std::string& context_uri,
+                             std::vector<PinnedTrackEntry>* out_removed) {
+    if (out_removed) out_removed->clear();
+    if (user_id.empty() || context_uri.empty()) return false;
+    const std::string user_hash = hashUserIdHex(user_id);
+
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        loadManifestForHashLocked(user_hash);
+        auto it = user_manifests_.find(user_hash);
+        if (it == user_manifests_.end()) return false;
+
+        auto& entries = it->second.entries;
+        for (auto eit = entries.begin(); eit != entries.end();) {
+            if (eit->context_uri == context_uri) {
+                adjustPinRefcountsLocked(*eit, -1);
+                if (out_removed) {
+                    out_removed->push_back(*eit);
+                }
+                eit = entries.erase(eit);
+                removed = true;
+            } else {
+                ++eit;
+            }
+        }
+        if (removed) {
+            (void)persistManifestLocked(user_hash, entries);
+        }
+    }
+    if (removed) {
+        pruneVolatileCache();
+    }
+    return removed;
+}
+
+void DiskCache::unpinAllForUser(const std::string& user_id) {
+    if (user_id.empty()) return;
+    const std::string user_hash = hashUserIdHex(user_id);
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        loadManifestForHashLocked(user_hash);
+        auto it = user_manifests_.find(user_hash);
+        if (it != user_manifests_.end()) {
+            for (const auto& entry : it->second.entries) {
+                adjustPinRefcountsLocked(entry, -1);
+                removed = true;
+            }
+            it->second.entries.clear();
+            (void)persistManifestLocked(user_hash, it->second.entries);
+        }
+    }
+    if (removed) {
+        pruneVolatileCache();
+    }
+}
+
+void DiskCache::purgeUserDownloads(const std::string& user_id) {
+    if (user_id.empty()) return;
+    const std::string user_hash = hashUserIdHex(user_id);
+
+    std::string offline_dir;
+    std::string keys_dir;
+    std::string tracks_dir;
+    std::vector<PinnedTrackEntry> purged_entries;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensureDirsLocked();
+        loadManifestForHashLocked(user_hash);
+        offline_dir = offline_dir_;
+        keys_dir = keys_dir_;
+        tracks_dir = tracks_dir_;
+
+        auto it = user_manifests_.find(user_hash);
+        if (it != user_manifests_.end()) {
+            purged_entries = std::move(it->second.entries);
+            for (const auto& entry : purged_entries) {
+                adjustPinRefcountsLocked(entry, -1);
+            }
+            user_manifests_.erase(it);
+        }
+    }
+
+    if (!offline_dir.empty()) {
+        const std::string user_dir = offline_dir + "/" + user_hash;
+        (void)std::remove((user_dir + "/pins.bin").c_str());
+        (void)std::remove((user_dir + "/queue.bin").c_str());
+        (void)::rmdir(user_dir.c_str());
+    }
+
+    std::unordered_set<std::string> seen_fids;
+    std::unordered_set<std::string> seen_uris;
+    for (const auto& entry : purged_entries) {
+        if (seen_fids.insert(entry.file_id_hex).second) {
+            if (!isLockedStream(entry.file_id_hex)) {
+                invalidateStream(entry.file_id_hex);
+            }
+            if (!isLockedKey(entry.file_id_hex) && !keys_dir.empty()) {
+                (void)std::remove((keys_dir + "/" + entry.file_id_hex + ".ppk").c_str());
+            }
+        }
+        if (seen_uris.insert(entry.track_uri).second) {
+            if (!isLockedTrackInfo(entry.track_uri) && !tracks_dir.empty()) {
+                (void)std::remove(
+                    (tracks_dir + "/" + hashEntityUriHex(entry.track_uri) + ".tinfo").c_str());
+            }
+        }
+    }
+}
+
+bool DiskCache::isLockedStream(const std::string& file_id_hex) const {
+    if (file_id_hex.empty()) return false;
+    const std::string key = canonicalStreamKey(file_id_hex);
+    std::lock_guard<std::mutex> lock(mutex_);
+    return locked_stream_refs_.count(key) > 0;
+}
+
+bool DiskCache::isLockedKey(const std::string& file_id_hex) const {
+    std::string canonical;
+    if (!normalizeHexFileId(file_id_hex, canonical)) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return locked_key_refs_.count(canonical) > 0;
+}
+
+bool DiskCache::isLockedTrackInfo(const std::string& track_id) const {
+    if (track_id.empty()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (locked_track_hash_refs_.count(track_id) > 0 ||
+        locked_track_uri_refs_.count(track_id) > 0 ||
+        locked_track_id_refs_.count(track_id) > 0) {
+        return true;
+    }
+    const std::string hashed = hashEntityUriHex(track_id);
+    return locked_track_hash_refs_.count(hashed) > 0;
+}
+
+bool DiskCache::isTrackPinnedForActiveUser(const std::string& track_uri) const {
+    return findActiveUserPinForTrack(track_uri).has_value();
+}
+
+std::optional<PinnedTrackEntry> DiskCache::findActiveUserPinForTrack(
+    const std::string& track_uri) const {
+    if (track_uri.empty()) return std::nullopt;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (active_user_hash_.empty()) return std::nullopt;
+    auto it = user_manifests_.find(active_user_hash_);
+    if (it == user_manifests_.end()) return std::nullopt;
+    for (const auto& entry : it->second.entries) {
+        if (entry.track_uri == track_uri) {
+            return entry;
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<PinnedTrackEntry> DiskCache::getPinnedEntriesForUser(
+    const std::string& user_id) const {
+    if (user_id.empty()) return {};
+    const std::string user_hash = hashUserIdHex(user_id);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = user_manifests_.find(user_hash);
+    if (it == user_manifests_.end()) return {};
+    return it->second.entries;
+}
+
+std::vector<PinnedTrackEntry> DiskCache::getPinnedEntriesForActiveUser() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (active_user_hash_.empty()) return {};
+    auto it = user_manifests_.find(active_user_hash_);
+    if (it == user_manifests_.end()) return {};
+    return it->second.entries;
+}
+
+std::unordered_set<std::string> DiskCache::snapshotLockedStreams() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::unordered_set<std::string> out;
+    out.reserve(locked_stream_refs_.size());
+    for (const auto& [k, count] : locked_stream_refs_) {
+        if (count > 0) out.insert(k);
+    }
+    return out;
+}
+
+std::unordered_set<std::string> DiskCache::snapshotLockedKeys() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::unordered_set<std::string> out;
+    out.reserve(locked_key_refs_.size());
+    for (const auto& [k, count] : locked_key_refs_) {
+        if (count > 0) out.insert(k);
+    }
+    return out;
+}
+
+std::unordered_set<std::string> DiskCache::snapshotLockedTrackHashes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::unordered_set<std::string> out;
+    out.reserve(locked_track_hash_refs_.size());
+    for (const auto& [k, count] : locked_track_hash_refs_) {
+        if (count > 0) out.insert(k);
+    }
+    return out;
 }
 
 std::string DiskCache::resolveHeadPath(const std::string& file_id_hex) const {
@@ -453,7 +1024,6 @@ std::string DiskCache::extractStreamCacheKey(const std::string& url) {
         }
     }
 
-    // Fallback: deterministic 64-bit FNV-1a hash of the URL path (excluding query string).
     const size_t qpos = url.find('?');
     const size_t len = (qpos != std::string::npos) ? qpos : url.size();
     uint64_t hash = 14695981039346656037ULL;
@@ -474,7 +1044,6 @@ std::shared_ptr<DiskCache::StreamMetaEntry> DiskCache::getOrCreateMetaEntry(
         return it->second;
     }
     if (stream_meta_entries_.size() >= kMaxInMemoryMetaEntries) {
-        // Keep active entries bounded without erasing entries currently held by callers.
         for (auto map_it = stream_meta_entries_.begin(); map_it != stream_meta_entries_.end();) {
             if (map_it->second.use_count() == 1) {
                 map_it = stream_meta_entries_.erase(map_it);
@@ -513,7 +1082,6 @@ bool DiskCache::loadStreamMetaEntryLocked(
         return false;
     }
 
-    // Legacy 8-byte `.meta` migration: reconstruct completeness bitmap from existing `.blk` files.
     if (st.st_size == static_cast<off_t>(sizeof(int64_t))) {
         int64_t legacy_total = -1;
         const bool ok = readFully(fd, &legacy_total, sizeof(legacy_total));
@@ -843,7 +1411,6 @@ bool DiskCache::isStreamComplete(
         entry_block_size = entry->block_size;
     }
 
-    // Verify block files on disk match expected byte sizes; repair bitmap if any were removed externally.
     for (uint32_t b = 0; b < total_blocks; ++b) {
         const size_t exp_len = computeExpectedBlockLen(total_size, entry_block_size, b);
         const std::string blk_path =
@@ -1060,7 +1627,9 @@ void DiskCache::writeStreamBlock(
     }
 
     if (session_generation_.load(std::memory_order_acquire) != expected_gen) {
-        ::unlink(blk_path.c_str());
+        if (!isLockedStream(stream_key)) {
+            ::unlink(blk_path.c_str());
+        }
         return;
     }
 
@@ -1146,7 +1715,9 @@ void DiskCache::writePlayPlayKey(
     }
 
     if (session_generation_.load(std::memory_order_acquire) != expected_gen) {
-        ::unlink(key_path.c_str());
+        if (!isLockedKey(canonical_id)) {
+            ::unlink(key_path.c_str());
+        }
         return;
     }
 
@@ -1223,13 +1794,16 @@ void DiskCache::writeTrackInfoBlob(
         expected_gen = session_generation_.load(std::memory_order_acquire);
     }
 
-    const std::string track_path = tracks_dir + "/" + hashEntityUriHex(entity_uri) + ".tinfo";
+    const std::string track_hash = hashEntityUriHex(entity_uri);
+    const std::string track_path = tracks_dir + "/" + track_hash + ".tinfo";
     if (!writeAllBytesAtomic(track_path, data, len)) {
         return;
     }
 
     if (session_generation_.load(std::memory_order_acquire) != expected_gen) {
-        ::unlink(track_path.c_str());
+        if (!isLockedTrackInfo(track_hash)) {
+            ::unlink(track_path.c_str());
+        }
         return;
     }
 
@@ -1290,7 +1864,135 @@ uint64_t DiskCache::computeTotalCacheBytes() const {
            sumDirectoryBytesUnlocked(tracks_dir);
 }
 
-void DiskCache::clearSessionCache() {
+StorageStats DiskCache::getStorageStats() const {
+    StorageStats stats;
+    std::string base_dir;
+    std::string heads_dir;
+    std::string streams_dir;
+    std::string keys_dir;
+    std::string tracks_dir;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensureDirsLocked();
+        base_dir = base_dir_;
+        heads_dir = heads_dir_;
+        streams_dir = streams_dir_;
+        keys_dir = keys_dir_;
+        tracks_dir = tracks_dir_;
+    }
+
+    const auto locked_streams = snapshotLockedStreams();
+    const auto locked_keys = snapshotLockedKeys();
+    const auto locked_track_hashes = snapshotLockedTrackHashes();
+
+    stats.volatile_bytes += sumDirectoryBytesUnlocked(heads_dir);
+
+    if (!streams_dir.empty()) {
+        if (DIR* dir = ::opendir(streams_dir.c_str())) {
+            while (struct dirent* ent = ::readdir(dir)) {
+                if (ent->d_name[0] == '.') continue;
+                const std::string full_path = streams_dir + "/" + ent->d_name;
+                struct stat st {};
+                if (::stat(full_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+                    continue;
+                }
+                const uint64_t sz = static_cast<uint64_t>(st.st_size);
+                bool locked = false;
+                if (endsWith(ent->d_name, ".meta")) {
+                    const size_t nlen = std::strlen(ent->d_name);
+                    if (nlen > 5) {
+                        const std::string key = canonicalStreamKey(std::string(ent->d_name, nlen - 5));
+                        locked = locked_streams.count(key) > 0;
+                    }
+                } else {
+                    std::string key;
+                    size_t idx = 0;
+                    if (parseBlockFilename(ent->d_name, key, idx)) {
+                        locked = locked_streams.count(canonicalStreamKey(key)) > 0;
+                    }
+                }
+                if (locked) {
+                    stats.locked_bytes += sz;
+                } else {
+                    stats.volatile_bytes += sz;
+                }
+            }
+            ::closedir(dir);
+        }
+    }
+
+    if (!keys_dir.empty()) {
+        if (DIR* dir = ::opendir(keys_dir.c_str())) {
+            while (struct dirent* ent = ::readdir(dir)) {
+                if (ent->d_name[0] == '.') continue;
+                const std::string full_path = keys_dir + "/" + ent->d_name;
+                struct stat st {};
+                if (::stat(full_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+                    continue;
+                }
+                const uint64_t sz = static_cast<uint64_t>(st.st_size);
+                bool locked = false;
+                if (endsWith(ent->d_name, ".ppk")) {
+                    const size_t nlen = std::strlen(ent->d_name);
+                    if (nlen > 4) {
+                        std::string stem;
+                        if (normalizeHexFileId(std::string(ent->d_name, nlen - 4), stem)) {
+                            locked = locked_keys.count(stem) > 0;
+                        }
+                    }
+                }
+                if (locked) {
+                    stats.locked_bytes += sz;
+                } else {
+                    stats.volatile_bytes += sz;
+                }
+            }
+            ::closedir(dir);
+        }
+    }
+
+    if (!tracks_dir.empty()) {
+        if (DIR* dir = ::opendir(tracks_dir.c_str())) {
+            while (struct dirent* ent = ::readdir(dir)) {
+                if (ent->d_name[0] == '.') continue;
+                const std::string full_path = tracks_dir + "/" + ent->d_name;
+                struct stat st {};
+                if (::stat(full_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+                    continue;
+                }
+                const uint64_t sz = static_cast<uint64_t>(st.st_size);
+                bool locked = false;
+                if (endsWith(ent->d_name, ".tinfo")) {
+                    const size_t nlen = std::strlen(ent->d_name);
+                    if (nlen > 6) {
+                        const std::string stem(ent->d_name, nlen - 6);
+                        locked = locked_track_hashes.count(stem) > 0;
+                    }
+                }
+                if (locked) {
+                    stats.locked_bytes += sz;
+                } else {
+                    stats.volatile_bytes += sz;
+                }
+            }
+            ::closedir(dir);
+        }
+    }
+
+    const std::string& stat_target = !base_dir.empty() ? base_dir : streams_dir;
+    if (!stat_target.empty()) {
+        struct statvfs svfs {};
+        if (::statvfs(stat_target.c_str(), &svfs) == 0) {
+            const uint64_t unit = (svfs.f_frsize > 0)
+                ? static_cast<uint64_t>(svfs.f_frsize)
+                : static_cast<uint64_t>(svfs.f_bsize);
+            stats.free_bytes = static_cast<uint64_t>(svfs.f_bavail) * unit;
+        }
+    }
+    return stats;
+}
+
+void DiskCache::clearUnlockedCache() {
     std::string heads_dir;
     std::string streams_dir;
     std::string keys_dir;
@@ -1309,18 +2011,59 @@ void DiskCache::clearSessionCache() {
         tracks_dir = tracks_dir_;
     }
 
+    const auto locked_streams = snapshotLockedStreams();
     {
         std::lock_guard<std::mutex> mlock(meta_mutex_);
-        stream_meta_entries_.clear();
+        for (auto it = stream_meta_entries_.begin(); it != stream_meta_entries_.end();) {
+            if (locked_streams.count(canonicalStreamKey(it->first)) == 0) {
+                it = stream_meta_entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
-    clearDirectoryUnlocked(heads_dir, CacheTier::Heads);
-    clearDirectoryUnlocked(streams_dir, CacheTier::Streams);
-    clearDirectoryUnlocked(keys_dir, CacheTier::Keys);
-    clearDirectoryUnlocked(tracks_dir, CacheTier::Tracks);
+    clearUnlockedDirectory(heads_dir, CacheTier::Heads);
+    clearUnlockedDirectory(streams_dir, CacheTier::Streams);
+    clearUnlockedDirectory(keys_dir, CacheTier::Keys);
+    clearUnlockedDirectory(tracks_dir, CacheTier::Tracks);
 }
 
-void DiskCache::clearDirectoryUnlocked(const std::string& dir_path, CacheTier tier) {
+void DiskCache::pruneVolatileCache() {
+    std::string heads_dir;
+    std::string streams_dir;
+    std::string keys_dir;
+    std::string tracks_dir;
+    uint64_t max_head = 0;
+    uint64_t max_stream = 0;
+    uint64_t max_key = 0;
+    uint64_t max_track = 0;
+    uint64_t expected_gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensureDirsLocked();
+        heads_dir = heads_dir_;
+        streams_dir = streams_dir_;
+        keys_dir = keys_dir_;
+        tracks_dir = tracks_dir_;
+        max_head = max_head_bytes_;
+        max_stream = max_stream_bytes_;
+        max_key = max_key_bytes_;
+        max_track = max_track_bytes_;
+        expected_gen = session_generation_.load(std::memory_order_acquire);
+    }
+
+    evictSimpleDirectoryUnlocked(heads_dir, max_head, CacheTier::Heads, expected_gen);
+    evictStreamsUnlocked(streams_dir, max_stream, expected_gen);
+    evictSimpleDirectoryUnlocked(keys_dir, max_key, CacheTier::Keys, expected_gen);
+    evictSimpleDirectoryUnlocked(tracks_dir, max_track, CacheTier::Tracks, expected_gen);
+}
+
+void DiskCache::clearSessionCache() {
+    clearUnlockedCache();
+}
+
+void DiskCache::clearUnlockedDirectory(const std::string& dir_path, CacheTier tier) const {
     if (dir_path.empty()) return;
 
     DIR* dir = ::opendir(dir_path.c_str());
@@ -1331,23 +2074,49 @@ void DiskCache::clearDirectoryUnlocked(const std::string& dir_path, CacheTier ti
         if (ent->d_name[0] == '.') continue;
         const bool is_temp =
             endsWith(ent->d_name, ".part") || containsSubstring(ent->d_name, ".tmp.");
-        bool is_cache_file = false;
+        if (is_temp) {
+            to_remove.push_back(dir_path + "/" + ent->d_name);
+            continue;
+        }
+
+        const size_t nlen = std::strlen(ent->d_name);
         switch (tier) {
             case CacheTier::Heads:
-                is_cache_file = endsWith(ent->d_name, ".ogg");
+                if (endsWith(ent->d_name, ".ogg")) {
+                    to_remove.push_back(dir_path + "/" + ent->d_name);
+                }
                 break;
-            case CacheTier::Streams:
-                is_cache_file = endsWith(ent->d_name, ".blk") || endsWith(ent->d_name, ".meta");
+            case CacheTier::Streams: {
+                if (endsWith(ent->d_name, ".meta") && nlen > 5) {
+                    const std::string key(ent->d_name, nlen - 5);
+                    if (!isLockedStream(key)) {
+                        to_remove.push_back(dir_path + "/" + ent->d_name);
+                    }
+                } else {
+                    std::string key;
+                    size_t blk_idx = 0;
+                    if (parseBlockFilename(ent->d_name, key, blk_idx) && !isLockedStream(key)) {
+                        to_remove.push_back(dir_path + "/" + ent->d_name);
+                    }
+                }
                 break;
+            }
             case CacheTier::Keys:
-                is_cache_file = endsWith(ent->d_name, ".ppk");
+                if (endsWith(ent->d_name, ".ppk") && nlen > 4) {
+                    const std::string key(ent->d_name, nlen - 4);
+                    if (!isLockedKey(key)) {
+                        to_remove.push_back(dir_path + "/" + ent->d_name);
+                    }
+                }
                 break;
             case CacheTier::Tracks:
-                is_cache_file = endsWith(ent->d_name, ".tinfo");
+                if (endsWith(ent->d_name, ".tinfo") && nlen > 6) {
+                    const std::string key(ent->d_name, nlen - 6);
+                    if (!isLockedTrackInfo(key)) {
+                        to_remove.push_back(dir_path + "/" + ent->d_name);
+                    }
+                }
                 break;
-        }
-        if (is_temp || is_cache_file) {
-            to_remove.push_back(dir_path + "/" + ent->d_name);
         }
     }
     ::closedir(dir);
@@ -1364,10 +2133,18 @@ void DiskCache::evictSimpleDirectoryUnlocked(const std::string& dir_path,
     if (dir_path.empty()) return;
     if (session_generation_.load(std::memory_order_acquire) != expected_gen) return;
 
+    std::unordered_set<std::string> locked_set;
+    if (tier == CacheTier::Keys) {
+        locked_set = snapshotLockedKeys();
+    } else if (tier == CacheTier::Tracks) {
+        locked_set = snapshotLockedTrackHashes();
+    }
+
     DIR* dir = ::opendir(dir_path.c_str());
     if (!dir) return;
 
     struct FileEntry {
+        std::string key;
         std::string path;
         uint64_t size{0};
         int64_t mtime_sec{0};
@@ -1390,21 +2167,38 @@ void DiskCache::evictSimpleDirectoryUnlocked(const std::string& dir_path,
             continue;
         }
 
+        const size_t nlen = std::strlen(ent->d_name);
+        std::string key;
         bool matches_tier = false;
         switch (tier) {
             case CacheTier::Heads:
-                matches_tier = endsWith(ent->d_name, ".ogg");
+                if (endsWith(ent->d_name, ".ogg") && nlen > 4) {
+                    key.assign(ent->d_name, nlen - 4);
+                    matches_tier = true;
+                }
                 break;
             case CacheTier::Keys:
-                matches_tier = endsWith(ent->d_name, ".ppk");
+                if (endsWith(ent->d_name, ".ppk") && nlen > 4) {
+                    const std::string raw_key(ent->d_name, nlen - 4);
+                    (void)normalizeHexFileId(raw_key, key);
+                    if (key.empty()) key = raw_key;
+                    matches_tier = true;
+                }
                 break;
             case CacheTier::Tracks:
-                matches_tier = endsWith(ent->d_name, ".tinfo");
+                if (endsWith(ent->d_name, ".tinfo") && nlen > 6) {
+                    key.assign(ent->d_name, nlen - 6);
+                    matches_tier = true;
+                }
                 break;
             case CacheTier::Streams:
                 break;
         }
         if (!matches_tier) continue;
+
+        if (!locked_set.empty() && locked_set.count(key) > 0) {
+            continue;
+        }
 
         struct stat st {};
         if (::stat(full_path.c_str(), &st) != 0) continue;
@@ -1421,6 +2215,7 @@ void DiskCache::evictSimpleDirectoryUnlocked(const std::string& dir_path,
         const auto fsize = static_cast<uint64_t>(st.st_size);
         total_bytes += fsize;
         files.push_back(FileEntry{
+            std::move(key),
             full_path,
             fsize,
             static_cast<int64_t>(st.st_mtim.tv_sec),
@@ -1441,6 +2236,8 @@ void DiskCache::evictSimpleDirectoryUnlocked(const std::string& dir_path,
     for (const auto& f : files) {
         if (total_bytes <= target_bytes) break;
         if (session_generation_.load(std::memory_order_acquire) != expected_gen) break;
+        if (tier == CacheTier::Keys && isLockedKey(f.key)) continue;
+        if (tier == CacheTier::Tracks && isLockedTrackInfo(f.key)) continue;
         if (std::remove(f.path.c_str()) == 0) {
             total_bytes = (total_bytes > f.size) ? (total_bytes - f.size) : 0;
         }
@@ -1452,6 +2249,8 @@ void DiskCache::evictStreamsUnlocked(const std::string& streams_dir,
                                      uint64_t expected_gen) {
     if (streams_dir.empty()) return;
     if (session_generation_.load(std::memory_order_acquire) != expected_gen) return;
+
+    const auto locked_streams = snapshotLockedStreams();
 
     DIR* dir = ::opendir(streams_dir.c_str());
     if (!dir) return;
@@ -1501,6 +2300,9 @@ void DiskCache::evictStreamsUnlocked(const std::string& streams_dir,
             const size_t slen = std::strlen(ent->d_name);
             if (slen <= 5) continue;
             const std::string key(ent->d_name, slen - 5);
+            if (locked_streams.count(canonicalStreamKey(key)) > 0) {
+                continue;
+            }
             struct stat st {};
             if (::stat(full_path.c_str(), &st) != 0 || st.st_size <= 0) {
                 (void)std::remove(full_path.c_str());
@@ -1520,6 +2322,9 @@ void DiskCache::evictStreamsUnlocked(const std::string& streams_dir,
         std::string key;
         size_t block_idx = 0;
         if (parseBlockFilename(ent->d_name, key, block_idx)) {
+            if (locked_streams.count(canonicalStreamKey(key)) > 0) {
+                continue;
+            }
             struct stat st {};
             if (::stat(full_path.c_str(), &st) != 0 || st.st_size <= 0) {
                 (void)std::remove(full_path.c_str());
@@ -1549,9 +2354,10 @@ void DiskCache::evictStreamsUnlocked(const std::string& streams_dir,
     uint64_t total_bytes = 0;
 
     for (auto& [key, grp] : groups) {
+        if (isLockedStream(key)) {
+            continue;
+        }
         if (!grp.has_meta) {
-            // Orphan `.blk` files without a `.meta` descriptor cannot be verified or tracked.
-            // Preserve brand-new blocks (<10s) in case `.meta` write is racing right behind.
             const bool is_recent = (now_s >= grp.last_mtime_sec) && (now_s - grp.last_mtime_sec <= 10);
             if (!is_recent) {
                 for (const auto& blk : grp.blocks) {
@@ -1563,7 +2369,6 @@ void DiskCache::evictStreamsUnlocked(const std::string& streams_dir,
             continue;
         }
         if (grp.blocks.empty()) {
-            // `.meta` with zero cached blocks older than 10s is an empty orphan descriptor.
             const bool is_recent = (now_s >= grp.last_mtime_sec) && (now_s - grp.last_mtime_sec <= 10);
             if (!is_recent) {
                 (void)std::remove(grp.meta_path.c_str());
@@ -1591,18 +2396,20 @@ void DiskCache::evictStreamsUnlocked(const std::string& streams_dir,
 
     const uint64_t target_bytes = (max_bytes * 9ULL) / 10ULL;
     size_t group_idx = 0;
-    // Evict whole LRU streams coherently (`.meta` + all `.blk`) while keeping at least the newest
-    // stream intact unless that single stream alone exceeds `max_bytes`.
     while (group_idx < valid_groups.size() && total_bytes > target_bytes) {
         if (session_generation_.load(std::memory_order_acquire) != expected_gen) return;
+        const auto& grp = valid_groups[group_idx];
+        if (isLockedStream(grp.key)) {
+            ++group_idx;
+            continue;
+        }
+
         const bool is_last_stream = (group_idx + 1 == valid_groups.size());
         if (is_last_stream && total_bytes <= max_bytes) {
             break;
         }
 
-        const auto& grp = valid_groups[group_idx];
         if (is_last_stream && grp.blocks.size() > 1) {
-            // Single oversized stream: trim oldest non-header blocks coherently while updating bitmap.
             auto blocks = grp.blocks;
             std::sort(blocks.begin(), blocks.end(), [](const StreamBlockFile& a, const StreamBlockFile& b) {
                 const bool a_pin = a.block_index < 4;
@@ -1613,6 +2420,9 @@ void DiskCache::evictStreamsUnlocked(const std::string& streams_dir,
             });
             auto entry = getOrCreateMetaEntry(grp.key);
             std::lock_guard<std::mutex> elk(entry->entry_mutex);
+            if (isLockedStream(grp.key)) {
+                break;
+            }
             if (!entry->loaded) {
                 (void)loadStreamMetaEntryLocked(*entry, streams_dir, grp.key);
             }
@@ -1643,6 +2453,10 @@ void DiskCache::evictStreamsUnlocked(const std::string& streams_dir,
 
         auto entry = getOrCreateMetaEntry(grp.key);
         std::lock_guard<std::mutex> elk(entry->entry_mutex);
+        if (isLockedStream(grp.key)) {
+            ++group_idx;
+            continue;
+        }
         if (std::remove(grp.meta_path.c_str()) == 0) {
             total_bytes = (total_bytes > grp.meta_size) ? (total_bytes - grp.meta_size) : 0;
         }

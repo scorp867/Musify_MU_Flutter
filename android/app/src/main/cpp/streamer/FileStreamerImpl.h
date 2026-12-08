@@ -168,8 +168,18 @@ public:
     /// (`DiskCache::isStreamComplete`) and its obfuscated PlayPlay key cached.
     [[nodiscard]] bool hasCachedFullTrackStream(const metadata::TrackInfo& info) const;
 
-    /// Returns true if any candidate (complete or contiguous prefix + key + head) is playable offline.
+    /// Returns true ONLY if an Ogg candidate has ALL stream blocks complete on disk
+    /// (`allow_partial=false`: complete `isStreamComplete` + valid `.ppk` + `TrackInfo`).
+    /// Partial-prefix and head-only tracks strictly return false.
     [[nodiscard]] bool hasCachedOfflinePlayableStream(const metadata::TrackInfo& info) const;
+
+    /// Returns offline playability status for `track_uri`:
+    /// `0` = Unavailable (uncached, head-only, partial, or missing key/TrackInfo)
+    /// `1` = CachedComplete (volatile complete stream + `.ppk` + `TrackInfo`, unpinned)
+    /// `2` = Downloaded (explicitly pinned in active user manifest + complete + `.ppk` + `TrackInfo`)
+    [[nodiscard]] int32_t getTrackPlayability(
+        const metadata::TrackInfoProvider& track_info_provider,
+        const std::string& track_uri) const;
 
     /// Resolves signed CDN URLs and obfuscated PlayPlay `f1` payload concurrently for
     /// `(format_code, file_id_hex)` without blocking on PlayPlay when storage-resolve fails.

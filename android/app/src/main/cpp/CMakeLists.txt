@@ -130,6 +130,7 @@ add_library(musify_audio SHARED
     crypto/keymachine/StageOperators.cpp
     streamer/UserAudioQualityPolicy.cpp
     streamer/FileStreamerImpl.cpp
+    offline/OfflineDownloadManager.cpp
     rendering/CoreAudioTrackPlayer.cpp
     rendering/AudioTrackPlayer.cpp
     rendering/CosmosTrackPlayer.cpp
