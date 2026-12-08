@@ -1,6 +1,7 @@
 import 'package:musify_mu/core/kodiak/statement/data_requirement.dart';
 import 'package:musify_mu/core/kodiak/statement/data_statement.dart';
 import 'package:musify_mu/core/media/extended_metadata_service.dart';
+import 'package:musify_mu/core/offline/domain/repositories/offline_availability_repository.dart';
 import 'package:musify_mu/features/home_feed/domain/models/traits.dart';
 import 'package:musify_mu/features/playlist/domain/models/playlist_entity.dart';
 import 'package:musify_mu/features/playlist/domain/models/playlist_item.dart';
@@ -35,28 +36,29 @@ const playlistTrackDataStatement = DataStatement([
   ),
 ]);
 
-/// Decorates playlist items with `TrackV4` and `EpisodeV4` metadata in a single flight request.
-///
-/// `is19Plus`, `isPlayable`, and `offlineState` originate from the playlist service row
-/// (cosmos `TrackMetadata`) and are never derived from Kodiak traits.
+/// Decorates playlist items with `TrackV4` and `EpisodeV4` metadata in a single flight request
+/// and stamps live offline download states when an [OfflineAvailabilityRepository] is attached.
 class PlaylistKodiakDecorator {
   static const CoverImage _emptyCover = CoverImage();
 
   final ExtendedMetadataService _metadataService;
   final void Function(List<String> trackUris)? _onPrefetchTrackHeads;
+  final OfflineAvailabilityRepository? _offlineRepository;
 
   const PlaylistKodiakDecorator({
     required ExtendedMetadataService metadataService,
     void Function(List<String> trackUris)? onPrefetchTrackHeads,
+    OfflineAvailabilityRepository? offlineRepository,
   })  : _metadataService = metadataService,
-        _onPrefetchTrackHeads = onPrefetchTrackHeads;
+        _onPrefetchTrackHeads = onPrefetchTrackHeads,
+        _offlineRepository = offlineRepository;
 
   /// Enriches [playlist] purely from the local `DataPool` / `KodiakDiskCache`
   /// without performing any network I/O. Ideal for instant offline rendering
   /// and zero-latency playback startup.
   Future<PlaylistEntity> decorateFromCache(PlaylistEntity playlist) async {
     if (playlist.items.isEmpty) {
-      return playlist;
+      return applyOfflineStates(playlist);
     }
 
     await _metadataService.ensureLoaded();
@@ -79,16 +81,16 @@ class PlaylistKodiakDecorator {
     }
 
     if (tracks.isEmpty && episodes.isEmpty) {
-      return playlist;
+      return applyOfflineStates(playlist);
     }
 
     _triggerHeadPrefetch(playlist);
-    return _applyResolved(playlist, tracks, episodes);
+    return applyOfflineStates(_applyResolved(playlist, tracks, episodes));
   }
 
   Future<PlaylistEntity> decorate(PlaylistEntity playlist) async {
     if (playlist.items.isEmpty) {
-      return playlist;
+      return applyOfflineStates(playlist);
     }
 
     final uris = playlist.items
@@ -97,16 +99,82 @@ class PlaylistKodiakDecorator {
         .toList(growable: false);
 
     if (uris.isEmpty) {
-      return playlist;
+      return applyOfflineStates(playlist);
     }
 
     final resolved = await _metadataService.fetchEntitiesSingleRequest(uris);
     if (resolved.tracks.isEmpty && resolved.episodes.isEmpty) {
-      return playlist;
+      return applyOfflineStates(playlist);
     }
 
     _triggerHeadPrefetch(playlist);
-    return _applyResolved(playlist, resolved.tracks, resolved.episodes);
+    return applyOfflineStates(
+      _applyResolved(playlist, resolved.tracks, resolved.episodes),
+    );
+  }
+
+  /// Stamps live [OfflineContextState], [OfflineItemState], and [OfflinePlayability]
+  /// from [OfflineAvailabilityRepository] onto [playlist].
+  PlaylistEntity applyOfflineStates(
+    PlaylistEntity playlist, {
+    OfflineAvailabilitySnapshot? snapshotOverride,
+  }) {
+    final snapshot = switch (snapshotOverride) {
+      final provided? => provided,
+      null => _offlineRepository?.currentSnapshot,
+    };
+    if (snapshot == null) {
+      return playlist;
+    }
+    return applyOfflineSnapshot(playlist, snapshot);
+  }
+
+  /// Pure function applying [snapshot] offline availability & download states
+  /// onto [playlist] and all its items.
+  static PlaylistEntity applyOfflineSnapshot(
+    PlaylistEntity playlist,
+    OfflineAvailabilitySnapshot snapshot,
+  ) {
+    final contextState = snapshot.contextStateFor(playlist.uri);
+    final isContextDownloaded = contextState is OfflineContextDownloaded;
+
+    var itemsChanged = false;
+    final updatedItems = List<PlaylistItem>.generate(
+      playlist.items.length,
+      (index) {
+        final item = playlist.items[index];
+        final itemState = snapshot.itemStateFor(item.uri);
+        final playability = snapshot.playabilityFor(item.uri);
+        final isDownloaded = itemState.isDownloaded;
+        final nativeCode = itemState.nativeCode;
+        if (item.offlineItemState == itemState &&
+            item.offlinePlayability == playability &&
+            item.isDownloaded == isDownloaded &&
+            item.offlineState == nativeCode) {
+          return item;
+        }
+        itemsChanged = true;
+        return item.copyWith(
+          offlineItemState: itemState,
+          offlinePlayability: playability,
+          isDownloaded: isDownloaded,
+          offlineState: nativeCode,
+        );
+      },
+      growable: false,
+    );
+
+    if (!itemsChanged &&
+        playlist.offlineContextState == contextState &&
+        playlist.isDownloaded == isContextDownloaded) {
+      return playlist;
+    }
+
+    return playlist.copyWith(
+      offlineContextState: contextState,
+      isDownloaded: isContextDownloaded,
+      items: itemsChanged ? List<PlaylistItem>.unmodifiable(updatedItems) : null,
+    );
   }
 
   void _triggerHeadPrefetch(PlaylistEntity playlist) {
@@ -177,7 +245,7 @@ class PlaylistKodiakDecorator {
 
     return playlist.copyWith(
       metadata: updatedMetadata,
-      items: enrichedItems,
+      items: List<PlaylistItem>.unmodifiable(enrichedItems),
     );
   }
 
@@ -222,7 +290,7 @@ class PlaylistKodiakDecorator {
       artistUris: artistUris.isNotEmpty
           ? List<String>.unmodifiable(artistUris)
           : (existing != null ? existing.artistUris : const <String>[]),
-      offlineState: existing != null ? existing.offlineState : 0,
+      offlineState: item.offlineItemState.nativeCode,
       canonicalUri: track.id.isNotEmpty
           ? 'spotify:track:${track.id}'
           : (existing != null ? existing.canonicalUri : ''),
@@ -261,7 +329,7 @@ class PlaylistKodiakDecorator {
           ? episode.duration
           : (existing != null ? existing.durationMs : 0),
       albumCoverImage: existing != null ? existing.albumCoverImage : _emptyCover,
-      offlineState: existing != null ? existing.offlineState : 0,
+      offlineState: item.offlineItemState.nativeCode,
       canonicalUri: episode.uri.isNotEmpty ? episode.uri : item.uri,
       isEpisode: true,
       description: episode.description.isNotEmpty

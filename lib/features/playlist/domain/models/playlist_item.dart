@@ -1,4 +1,6 @@
 import 'package:flutter/foundation.dart';
+
+import 'package:musify_mu/core/offline/domain/entities/offline_states.dart';
 import 'package:musify_mu/features/home_feed/domain/models/traits/image_size.dart';
 import 'package:musify_mu/features/playlist/domain/models/playlist_item_type.dart';
 import 'package:musify_mu/features/playlist/domain/models/playlist_section_type.dart';
@@ -19,6 +21,8 @@ final class PlaylistItem {
   final bool isHearted;
   final bool isDownloaded;
   final int offlineState;
+  final OfflineItemState offlineItemState;
+  final OfflinePlayability offlinePlayability;
   final PlaylistSectionType sectionType;
 
   const PlaylistItem({
@@ -31,6 +35,8 @@ final class PlaylistItem {
     this.isHearted = false,
     this.isDownloaded = false,
     this.offlineState = 0,
+    this.offlineItemState = const OfflineItemNotDownloaded(),
+    this.offlinePlayability = OfflinePlayability.unavailable,
     this.sectionType = PlaylistSectionType.standard,
   });
 
@@ -43,11 +49,12 @@ final class PlaylistItem {
 
   /// Entity type matching Spotify URI scheme and metadata (`qcb0.java`).
   PlaylistItemType get itemType {
+    final meta = trackMetadata;
     if (uri.startsWith('spotify:episode:') ||
-        (trackMetadata?.isEpisode ?? false)) {
+        (meta != null && meta.isEpisode)) {
       return PlaylistItemType.episode;
     }
-    if (uri.startsWith('spotify:show:') || (trackMetadata?.isShow ?? false)) {
+    if (uri.startsWith('spotify:show:') || (meta != null && meta.isShow)) {
       return PlaylistItemType.show;
     }
     return PlaylistItemType.track;
@@ -56,7 +63,11 @@ final class PlaylistItem {
   bool get isEpisode => itemType == PlaylistItemType.episode;
   bool get isShow => itemType == PlaylistItemType.show;
   bool get isTrack => itemType == PlaylistItemType.track;
-  bool get isPlayable => trackMetadata?.isPlayable ?? true;
+  bool get isPlayable => switch (trackMetadata) {
+        final meta? => meta.isPlayable,
+        null => true,
+      };
+  bool get isOfflineAvailable => offlinePlayability.isPlayableOffline;
 
   PlaylistItem copyWith({
     String? uri,
@@ -68,19 +79,59 @@ final class PlaylistItem {
     bool? isHearted,
     bool? isDownloaded,
     int? offlineState,
+    OfflineItemState? offlineItemState,
+    OfflinePlayability? offlinePlayability,
     PlaylistSectionType? sectionType,
   }) {
     return PlaylistItem(
-      uri: uri ?? this.uri,
-      uid: uid ?? this.uid,
-      rowPosition: rowPosition ?? this.rowPosition,
-      addedBy: addedBy ?? this.addedBy,
-      addedAt: addedAt ?? this.addedAt,
-      trackMetadata: trackMetadata ?? this.trackMetadata,
-      isHearted: isHearted ?? this.isHearted,
-      isDownloaded: isDownloaded ?? this.isDownloaded,
-      offlineState: offlineState ?? this.offlineState,
-      sectionType: sectionType ?? this.sectionType,
+      uri: switch (uri) {
+        final value? => value,
+        null => this.uri,
+      },
+      uid: switch (uid) {
+        final value? => value,
+        null => this.uid,
+      },
+      rowPosition: switch (rowPosition) {
+        final value? => value,
+        null => this.rowPosition,
+      },
+      addedBy: switch (addedBy) {
+        final value? => value,
+        null => this.addedBy,
+      },
+      addedAt: switch (addedAt) {
+        final value? => value,
+        null => this.addedAt,
+      },
+      trackMetadata: switch (trackMetadata) {
+        final value? => value,
+        null => this.trackMetadata,
+      },
+      isHearted: switch (isHearted) {
+        final value? => value,
+        null => this.isHearted,
+      },
+      isDownloaded: switch (isDownloaded) {
+        final value? => value,
+        null => this.isDownloaded,
+      },
+      offlineState: switch (offlineState) {
+        final value? => value,
+        null => this.offlineState,
+      },
+      offlineItemState: switch (offlineItemState) {
+        final value? => value,
+        null => this.offlineItemState,
+      },
+      offlinePlayability: switch (offlinePlayability) {
+        final value? => value,
+        null => this.offlinePlayability,
+      },
+      sectionType: switch (sectionType) {
+        final value? => value,
+        null => this.sectionType,
+      },
     );
   }
 
@@ -97,19 +148,23 @@ final class PlaylistItem {
           isHearted == other.isHearted &&
           isDownloaded == other.isDownloaded &&
           offlineState == other.offlineState &&
+          offlineItemState == other.offlineItemState &&
+          offlinePlayability == other.offlinePlayability &&
           sectionType == other.sectionType);
 
   @override
   int get hashCode => Object.hash(
-    uri,
-    uid,
-    rowPosition,
-    addedBy,
-    addedAt,
-    trackMetadata,
-    isHearted,
-    isDownloaded,
-    offlineState,
-    sectionType,
-  );
+        uri,
+        uid,
+        rowPosition,
+        addedBy,
+        addedAt,
+        trackMetadata,
+        isHearted,
+        isDownloaded,
+        offlineState,
+        offlineItemState,
+        offlinePlayability,
+        sectionType,
+      );
 }

@@ -67,6 +67,136 @@ final class _BridgeFakeFfiBindings extends Fake implements MusifyFfiBindings {
   int nativeCacheBytes = 4096;
   int clearCacheCalls = 0;
 
+  int offlinePort = 0;
+  final List<String> offlineSetUsers = <String>[];
+  final List<String> offlinePurgedUsers = <String>[];
+  final List<(int, bool)> offlinePolicies = <(int, bool)>[];
+  final List<(String, List<String>)> offlineAddedContexts =
+      <(String, List<String>)>[];
+  final List<String> offlineRemovedContexts = <String>[];
+  int offlineRemoveAllCalls = 0;
+  final Map<String, int> playabilityByUri = <String, int>{};
+  String snapshotJsonResponse = '{"type":"snapshot","userId":"u1","contexts":[],"items":[],"total":{"downloading":false,"percent":0,"downloadedTracks":0,"totalTracks":0,"downloadedBytes":0,"totalBytes":0},"storage":{"volatileBytes":1024,"lockedBytes":2048,"freeBytes":99999}}';
+  int volatileBytes = 1024;
+  int lockedBytes = 2048;
+  int freeStorageBytes = 99999;
+  int clearUnlockedCalls = 0;
+  String preflightJsonResponse = '{"hasSufficientStorage":true,"totalDownloadBytes":500000,"totalTracks":3,"downloadsInProgress":false}';
+  final List<int> bulkRedownloadStartTiers = <int>[];
+  int bulkRedownloadCancelCalls = 0;
+  int nextAddContextResult = 0;
+  int nextRemoveContextResult = 0;
+  int nextBulkStartResult = 0;
+  final Set<int> freedStringAddresses = <int>{};
+  final List<Pointer<Utf8>> allocatedNativeStrings = <Pointer<Utf8>>[];
+
+  @override
+  void freeString(Pointer<Utf8> str) {
+    freedStringAddresses.add(str.address);
+    calloc.free(str);
+  }
+
+  @override
+  int offlineRegisterPort(int dartPort) {
+    offlinePort = dartPort;
+    callOrder.add('offlineRegisterPort:$dartPort');
+    return 0;
+  }
+
+  @override
+  void offlineSetUser(Pointer<Utf8> userId) {
+    final value = userId.toDartString();
+    offlineSetUsers.add(value);
+    callOrder.add('offlineSetUser:$value');
+  }
+
+  @override
+  void offlinePurgeUser(Pointer<Utf8> userId) {
+    final value = userId.toDartString();
+    offlinePurgedUsers.add(value);
+    callOrder.add('offlinePurgeUser:$value');
+  }
+
+  @override
+  void offlineSetPolicy({
+    required int downloadTier,
+    required bool allowCellular,
+  }) {
+    offlinePolicies.add((downloadTier, allowCellular));
+  }
+
+  @override
+  int offlineAddContext(
+    Pointer<Utf8> contextUri,
+    Pointer<Pointer<Utf8>> trackUris,
+    int count,
+  ) {
+    final tracks = <String>[];
+    for (var i = 0; i < count; i++) {
+      tracks.add(trackUris[i].toDartString());
+    }
+    offlineAddedContexts.add((contextUri.toDartString(), tracks));
+    return nextAddContextResult;
+  }
+
+  @override
+  int offlineRemoveContext(Pointer<Utf8> contextUri) {
+    offlineRemovedContexts.add(contextUri.toDartString());
+    return nextRemoveContextResult;
+  }
+
+  @override
+  void offlineRemoveAll() {
+    offlineRemoveAllCalls += 1;
+    lockedBytes = 0;
+  }
+
+  @override
+  int offlineGetTrackPlayability(Pointer<Utf8> trackUri) =>
+      playabilityByUri[trackUri.toDartString()] ?? 0;
+
+  @override
+  Pointer<Utf8> offlineGetSnapshotJson() {
+    final ptr = snapshotJsonResponse.toNativeUtf8();
+    allocatedNativeStrings.add(ptr);
+    return ptr;
+  }
+
+  @override
+  void offlineGetStorageStats(
+    Pointer<Uint64> outVolatileBytes,
+    Pointer<Uint64> outLockedBytes,
+    Pointer<Uint64> outFreeBytes,
+  ) {
+    outVolatileBytes.value = volatileBytes;
+    outLockedBytes.value = lockedBytes;
+    outFreeBytes.value = freeStorageBytes;
+  }
+
+  @override
+  void clearUnlockedAudioCache() {
+    clearUnlockedCalls += 1;
+    volatileBytes = 0;
+  }
+
+  @override
+  Pointer<Utf8> offlineBulkRedownloadPreflight(int targetTier) {
+    final ptr = preflightJsonResponse.toNativeUtf8();
+    allocatedNativeStrings.add(ptr);
+    return ptr;
+  }
+
+  @override
+  int offlineBulkRedownloadStart(int targetTier) {
+    bulkRedownloadStartTiers.add(targetTier);
+    return nextBulkStartResult;
+  }
+
+  @override
+  void offlineBulkRedownloadCancel() {
+    bulkRedownloadCancelCalls += 1;
+  }
+
   @override
   void setAudioQualitySettings({
     required int wifiTier,
@@ -225,8 +355,9 @@ final class _FakeTokenStore implements SpotifyTokenStore {
         String username,
       })?> getCachedProfile() async => null;
 
+  String? username;
   @override
-  Future<String?> getUsername() async => null;
+  Future<String?> getUsername() async => username;
 
   @override
   Future<bool> hasSpDc() async => spDc != null;
@@ -729,6 +860,116 @@ void main() {
       bridge.clearNativeAudioCache();
       expect(ffi.clearCacheCalls, equals(1));
       expect(bridge.getNativeAudioCacheBytes(), equals(0));
+    });
+
+    test('wraps all 14 offline FFI symbols, syncs active user without purging on account switch, and cleans up ReceivePort', () async {
+      final ffi = _BridgeFakeFfiBindings();
+      final tokenStore = _FakeTokenStore()..username = 'alice_id';
+      final authProvider = _FakeAuthSessionProvider(tokenStore);
+      final bridge = NativePlaybackSessionBridge(
+        authSessionProvider: authProvider,
+        tokenStore: tokenStore,
+        runtimeContext: RuntimeContext(),
+        refreshMutex: TokenRefreshMutex(),
+        dataPool: _NoopDataPool(),
+        ffi: ffi,
+        cacheDirResolver: () async => '/tmp/musify_test_cache',
+      );
+      addTearDown(bridge.dispose);
+
+      await bridge.init();
+      expect(ffi.offlineSetUsers, equals(<String>['alice_id']));
+      expect(ffi.offlinePurgedUsers, isEmpty);
+
+      // Register offline ReceivePort and deliver JSON event
+      expect(bridge.startOfflineEventPort(), isTrue);
+      expect(ffi.offlinePort, isNonZero);
+
+      final receivedEvents = <String>[];
+      final sub = bridge.offlineEventStrings.listen(receivedEvents.add);
+      addTearDown(sub.cancel);
+
+      final sendPort = bridge.offlineEventSendPort;
+      expect(sendPort, isNotNull);
+      sendPort!.send('{"type":"storage","volatileBytes":10,"lockedBytes":20,"freeBytes":30}');
+      await pumpEventQueue();
+      expect(
+        receivedEvents,
+        equals(<String>[
+          '{"type":"storage","volatileBytes":10,"lockedBytes":20,"freeBytes":30}',
+        ]),
+      );
+
+      // Forward policy, add/remove context, playability, snapshot, storage stats, clear unlocked, preflight/start/cancel
+      bridge.setOfflinePolicy(
+        downloadQuality: StreamQualityTier.veryHigh,
+        allowCellular: true,
+      );
+      expect(ffi.offlinePolicies, equals(<(int, bool)>[(4, true)]));
+
+      expect(
+        bridge.offlineAddContext('spotify:playlist:p1', <String>[
+          'spotify:track:t1',
+          'spotify:track:t2',
+        ]),
+        equals(0),
+      );
+      expect(ffi.offlineAddedContexts.single.$1, equals('spotify:playlist:p1'));
+      expect(
+        ffi.offlineAddedContexts.single.$2,
+        equals(<String>['spotify:track:t1', 'spotify:track:t2']),
+      );
+
+      ffi.playabilityByUri['spotify:track:t1'] = 2;
+      expect(bridge.offlineGetTrackPlayability('spotify:track:t1'), equals(2));
+
+      final snapshotJson = bridge.getOfflineSnapshotJson();
+      expect(snapshotJson, contains('"userId":"u1"'));
+      expect(
+        ffi.freedStringAddresses.contains(ffi.allocatedNativeStrings.first.address),
+        isTrue,
+      );
+
+      final stats = bridge.getOfflineStorageStats();
+      expect(stats.volatileBytes, equals(1024));
+      expect(stats.lockedBytes, equals(2048));
+      expect(stats.freeBytes, equals(99999));
+
+      bridge.clearUnlockedAudioCache();
+      expect(ffi.clearUnlockedCalls, equals(1));
+      expect(bridge.getOfflineStorageStats().volatileBytes, equals(0));
+      expect(bridge.getOfflineStorageStats().lockedBytes, equals(2048));
+
+      final preflightJson = bridge.offlineBulkRedownloadPreflight(
+        StreamQualityTier.veryHigh,
+      );
+      expect(preflightJson, contains('"totalTracks":3'));
+      expect(
+        ffi.freedStringAddresses.contains(ffi.allocatedNativeStrings.last.address),
+        isTrue,
+      );
+
+      expect(bridge.offlineBulkRedownloadStart(StreamQualityTier.veryHigh), equals(0));
+      expect(ffi.bulkRedownloadStartTiers, equals(<int>[4]));
+      bridge.offlineBulkRedownloadCancel();
+      expect(ffi.bulkRedownloadCancelCalls, equals(1));
+
+      expect(bridge.offlineRemoveContext('spotify:playlist:p1'), equals(0));
+      expect(ffi.offlineRemovedContexts, equals(<String>['spotify:playlist:p1']));
+      bridge.offlineRemoveAll();
+      expect(ffi.offlineRemoveAllCalls, equals(1));
+
+      // Account switch detaches native user without purging downloads
+      await bridge.clearNativeAuthSession();
+      expect(ffi.offlineSetUsers, equals(<String>['alice_id', '']));
+      expect(ffi.offlinePurgedUsers, isEmpty);
+
+      // Explicit purgeUserDownloads purges only target user
+      await bridge.purgeUserDownloads('alice_id');
+      expect(ffi.offlinePurgedUsers, equals(<String>['alice_id']));
+
+      bridge.dispose();
+      expect(ffi.offlinePort, equals(0));
     });
   });
 }

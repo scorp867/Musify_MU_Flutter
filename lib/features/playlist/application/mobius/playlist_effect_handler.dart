@@ -1,3 +1,7 @@
+import 'dart:async';
+import 'dart:developer' as dev;
+
+import 'package:musify_mu/core/offline/domain/services/offline_download_manager.dart';
 import 'package:musify_mu/features/player/application/queue/mobius/mobius_types.dart';
 import 'package:musify_mu/features/player/data/esperanto/context_player_control_client.dart';
 import 'package:musify_mu/features/player/data/esperanto/context_player_options_client.dart';
@@ -5,6 +9,7 @@ import 'package:musify_mu/features/player/domain/commands/pause_command.dart';
 import 'package:musify_mu/features/player/domain/commands/play_as_next_in_queue_command.dart';
 import 'package:musify_mu/features/player/domain/commands/set_shuffling_context_command.dart';
 import 'package:musify_mu/features/player/domain/models/context_track.dart';
+import 'package:musify_mu/features/playlist/data/repositories/playlist_repository_impl.dart';
 import 'package:musify_mu/features/playlist/domain/repositories/playlist_repository.dart';
 import 'package:musify_mu/features/playlist/presentation/extensions/track_item_metadata_presentation.dart';
 import 'playlist_mobius_types.dart';
@@ -15,14 +20,18 @@ class PlaylistMobiusEffectHandler
   final PlaylistRepository _repository;
   final ContextPlayerOptionsClient _optionsClient;
   final ContextPlayerControlClient _controlClient;
+  final OfflineDownloadManager? _downloadManager;
+  Future<void> _downloadTail = Future<void>.value();
 
-  const PlaylistMobiusEffectHandler({
+  PlaylistMobiusEffectHandler({
     required PlaylistRepository repository,
     required ContextPlayerOptionsClient optionsClient,
     required ContextPlayerControlClient controlClient,
-  }) : _repository = repository,
-       _optionsClient = optionsClient,
-       _controlClient = controlClient;
+    OfflineDownloadManager? downloadManager,
+  })  : _repository = repository,
+        _optionsClient = optionsClient,
+        _controlClient = controlClient,
+        _downloadManager = downloadManager;
 
   @override
   Future<PlaylistEvent?> handleEffect(PlaylistEffect effect) async {
@@ -36,11 +45,11 @@ class PlaylistMobiusEffectHandler
           return PlaylistLoadedEvent(playlist);
 
         case PlayContextEffect(
-          :final playlistUri,
-          :final trackUri,
-          :final shuffle,
-          :final loggingParams,
-        ):
+            :final playlistUri,
+            :final trackUri,
+            :final shuffle,
+            :final loggingParams,
+          ):
           await _repository.playPlaylist(
             playlistUri: playlistUri,
             skipToUri: trackUri,
@@ -67,13 +76,13 @@ class PlaylistMobiusEffectHandler
           return null;
 
         case ToggleDownloadEffect():
-          return null;
+          return await _enqueueToggleDownload(effect);
 
         case ModifyTracksEffect(
-          :final playlistUri,
-          :final addUris,
-          :final removeUris,
-        ):
+            :final playlistUri,
+            :final addUris,
+            :final removeUris,
+          ):
           await _repository.modifyPlaylist(
             playlistUri: playlistUri,
             addUris: addUris,
@@ -99,9 +108,8 @@ class PlaylistMobiusEffectHandler
                   ContextTrackMetadata.keyImageSmallUrl: item.imageSmallUrl,
                 if (item.durationMs > 0)
                   ContextTrackMetadata.keyDuration: item.durationMs.toString(),
-                ContextTrackMetadata.keyIsExplicit: item.isExplicit
-                    ? 'true'
-                    : 'false',
+                ContextTrackMetadata.keyIsExplicit:
+                    item.isExplicit ? 'true' : 'false',
                 ContextTrackMetadata.keyEntityUri: item.uri,
                 ContextTrackMetadata.keyIsQueued: 'true',
               })
@@ -115,6 +123,105 @@ class PlaylistMobiusEffectHandler
       }
     } catch (e) {
       return PlaylistErrorEvent(e.toString());
+    }
+  }
+
+  Future<PlaylistEvent?> _enqueueToggleDownload(ToggleDownloadEffect effect) {
+    final previous = _downloadTail;
+    final tailCompleter = Completer<void>();
+    final resultCompleter = Completer<PlaylistEvent?>();
+    _downloadTail = tailCompleter.future;
+
+    () async {
+      await previous;
+      try {
+        await _executeToggleDownload(effect);
+        if (!resultCompleter.isCompleted) {
+          resultCompleter.complete(null);
+        }
+      } catch (error, stackTrace) {
+        dev.log(
+          'PlaylistMobiusEffectHandler: ToggleDownloadEffect failed for ${effect.playlistUri}: $error',
+          name: 'PlaylistMobiusEffectHandler',
+          error: error,
+          stackTrace: stackTrace,
+        );
+        if (!resultCompleter.isCompleted) {
+          resultCompleter.complete(null);
+        }
+      }
+    }()
+        .whenComplete(() {
+      if (!tailCompleter.isCompleted) {
+        tailCompleter.complete();
+      }
+    });
+
+    return resultCompleter.future;
+  }
+
+  Future<void> _executeToggleDownload(ToggleDownloadEffect effect) async {
+    final repo = _repository;
+    final manager = _downloadManager;
+
+    if (!effect.download) {
+      if (manager != null) {
+        await manager.removeContextDownload(effect.playlistUri);
+      } else if (repo is PlaylistRepositoryImpl) {
+        await repo.setDownloaded(
+          playlistUri: effect.playlistUri,
+          download: false,
+        );
+      }
+      return;
+    }
+
+    if (repo is PlaylistRepositoryImpl) {
+      if (manager != null) {
+        final persistedUris = await repo.ensurePlaylistCachedForOffline(
+          effect.playlistUri,
+        );
+        final effectiveUris =
+            effect.trackUris.isNotEmpty ? effect.trackUris : persistedUris;
+        final result = await manager.downloadContext(
+          effect.playlistUri,
+          trackUris: effectiveUris,
+        );
+        if (result is ResultFailure<void, OfflineErrorCode>) {
+          dev.log(
+            'PlaylistMobiusEffectHandler: downloadContext(${effect.playlistUri}) failed: ${result.error.name}',
+            name: 'PlaylistMobiusEffectHandler',
+          );
+        }
+      } else {
+        await repo.setDownloaded(
+          playlistUri: effect.playlistUri,
+          download: true,
+          trackUris: effect.trackUris,
+        );
+      }
+      return;
+    }
+
+    if (manager != null) {
+      final List<String> effectiveUris;
+      if (effect.trackUris.isNotEmpty) {
+        effectiveUris = effect.trackUris;
+      } else {
+        final playlist = await repo.getPlaylist(effect.playlistUri);
+        effectiveUris =
+            playlist.items.map((i) => i.uri).toList(growable: false);
+      }
+      final result = await manager.downloadContext(
+        effect.playlistUri,
+        trackUris: effectiveUris,
+      );
+      if (result is ResultFailure<void, OfflineErrorCode>) {
+        dev.log(
+          'PlaylistMobiusEffectHandler: downloadContext(${effect.playlistUri}) failed: ${result.error.name}',
+          name: 'PlaylistMobiusEffectHandler',
+        );
+      }
     }
   }
 }

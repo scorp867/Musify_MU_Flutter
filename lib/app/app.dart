@@ -16,6 +16,9 @@ import 'package:musify_mu/core/color/color_extraction_service.dart';
 import 'package:musify_mu/core/config/runtime_context.dart';
 import 'package:musify_mu/core/kodiak/dataloader/data_pool.dart';
 import 'package:musify_mu/core/network/status/bloc/network_status_bloc.dart';
+import 'package:musify_mu/core/offline/application/offline_availability_cubit.dart';
+import 'package:musify_mu/core/offline/domain/repositories/offline_availability_repository.dart';
+import 'package:musify_mu/core/offline/domain/services/offline_download_manager.dart';
 import 'package:musify_mu/core/ubi/data/lifecycle/page_instance_id_holder.dart';
 import 'package:musify_mu/core/ubi/domain/logging/ubi_logger.dart';
 import 'package:musify_mu/core/ui/scroll/app_scroll_behavior.dart';
@@ -833,6 +836,14 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
           RepositoryProvider<NativePlaybackSessionBridge>.value(
             value: getIt<NativePlaybackSessionBridge>(),
           ),
+        if (getIt.isRegistered<OfflineAvailabilityRepository>())
+          RepositoryProvider<OfflineAvailabilityRepository>.value(
+            value: getIt<OfflineAvailabilityRepository>(),
+          ),
+        if (getIt.isRegistered<OfflineDownloadManager>())
+          RepositoryProvider<OfflineDownloadManager>.value(
+            value: getIt<OfflineDownloadManager>(),
+          ),
         if (getIt.isRegistered<RuntimeContext>())
           RepositoryProvider<RuntimeContext>.value(
             value: getIt<RuntimeContext>(),
@@ -960,6 +971,10 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
           BlocProvider<PlayerQueueBloc>.value(
             value: getIt<PlayerQueueBloc>(),
           ),
+          if (getIt.isRegistered<OfflineAvailabilityCubit>())
+            BlocProvider<OfflineAvailabilityCubit>.value(
+              value: getIt<OfflineAvailabilityCubit>(),
+            ),
           if (getIt.isRegistered<VaultSessionBloc>())
             BlocProvider<VaultSessionBloc>.value(
               value: getIt<VaultSessionBloc>(),

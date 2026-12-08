@@ -157,11 +157,15 @@ class NativePlaybackSessionBridge {
   final TokenRefreshMutex _refreshMutex;
   final DataPool _dataPool;
   final Future<String> Function()? _cacheDirResolver;
+  final String? Function()? _userIdProvider;
 
   MusifyFfiBindings? _ffi;
   ReceivePort? _authRefreshPort;
   StreamSubscription<Object?>? _authRefreshSub;
+  ReceivePort? _offlineEventPort;
+  StreamSubscription<Object?>? _offlineEventSub;
   String _resolvedCacheDir = '';
+  String _lastPushedOfflineUserId = '';
   _BridgeLifecycle _lifecycle = _BridgeLifecycle.uninitialized;
 
   Future<void> _syncTail = Future<void>.value();
@@ -174,6 +178,10 @@ class NativePlaybackSessionBridge {
 
   final StreamController<NativeAuthRefreshFailure> _refreshFailureController =
       StreamController<NativeAuthRefreshFailure>.broadcast();
+  final StreamController<String> _offlineEventController =
+      StreamController<String>.broadcast();
+  final StreamController<String> _offlineUserController =
+      StreamController<String>.broadcast();
 
   NativePlaybackSessionBridge({
     required AuthSessionProvider authSessionProvider,
@@ -183,22 +191,42 @@ class NativePlaybackSessionBridge {
     required DataPool dataPool,
     MusifyFfiBindings? ffi,
     Future<String> Function()? cacheDirResolver,
+    String? Function()? userIdProvider,
   })  : _authSessionProvider = authSessionProvider,
         _tokenStore = tokenStore,
         _runtimeContext = runtimeContext,
         _refreshMutex = refreshMutex,
         _dataPool = dataPool,
         _ffi = ffi,
-        _cacheDirResolver = cacheDirResolver;
+        _cacheDirResolver = cacheDirResolver,
+        _userIdProvider = userIdProvider;
 
   /// Broadcast stream of typed failures raised while servicing native auth
   /// refresh requests on `auth_refresh_port_`.
   Stream<NativeAuthRefreshFailure> get refreshFailures =>
       _refreshFailureController.stream;
 
+  /// Whether the native bridge has completed [init] and is active.
+  bool get isBridgeActive => _lifecycle == _BridgeLifecycle.active;
+
+  /// Broadcast stream of JSON event payloads posted from native `OfflineDownloadManager`.
+  Stream<String> get offlineEventStrings => _offlineEventController.stream;
+
+  /// Broadcast stream emitting the normalized active user ID whenever the native
+  /// offline user scope changes (or `''` when cleared on teardown).
+  Stream<String> get activeOfflineUserChanges => _offlineUserController.stream;
+
   @visibleForTesting
   SendPort? get authRefreshSendPort {
     if (_authRefreshPort case final port?) {
+      return port.sendPort;
+    }
+    return null;
+  }
+
+  @visibleForTesting
+  SendPort? get offlineEventSendPort {
+    if (_offlineEventPort case final port?) {
       return port.sendPort;
     }
     return null;
@@ -447,6 +475,227 @@ class NativePlaybackSessionBridge {
     ffi.clearNativeAudioCache();
   }
 
+  /// Registers the Dart `ReceivePort` for native offline delta/snapshot JSON events.
+  ///
+  /// Idempotent while active; returns `false` if the bridge is not active.
+  bool startOfflineEventPort() {
+    if (_lifecycle != _BridgeLifecycle.active) return false;
+    final ffi = _ffi;
+    if (ffi == null) return false;
+    if (_offlineEventPort != null) return true;
+
+    final port = ReceivePort('musify_offline_events');
+    _offlineEventPort = port;
+    _offlineEventSub = port.listen(_onNativeOfflineEventReceived);
+    ffi.offlineRegisterPort(port.sendPort.nativePort);
+    return true;
+  }
+
+  /// Updates the active user ID for native offline pin manifests in FIFO order.
+  Future<void> setOfflineUser(String userId) {
+    if (_lifecycle != _BridgeLifecycle.active) {
+      return Future<void>.value();
+    }
+    final normalized = userId.trim();
+    return _enqueueSync(() async {
+      final ffi = _ffi;
+      if (ffi == null || _lifecycle != _BridgeLifecycle.active) return;
+      if (normalized == _lastPushedOfflineUserId) return;
+      _pushOfflineSetUser(ffi, normalized);
+    });
+  }
+
+  /// Permanently purges pinned offline download manifests & locked tracks for [userId].
+  ///
+  /// Invoked strictly on user-initiated logout, permanent auth failure, or LRU eviction.
+  Future<void> purgeUserDownloads(String userId) {
+    if (_lifecycle != _BridgeLifecycle.active) {
+      return Future<void>.value();
+    }
+    final normalized = userId.trim();
+    if (normalized.isEmpty) {
+      return Future<void>.value();
+    }
+    return _enqueueSync(() async {
+      final ffi = _ffi;
+      if (ffi == null || _lifecycle != _BridgeLifecycle.active) return;
+      _pushOfflinePurgeUser(ffi, normalized);
+    });
+  }
+
+  /// Pushes offline download quality tier & cellular download policy to native C++.
+  void setOfflinePolicy({
+    required StreamQualityTier downloadQuality,
+    required bool allowCellular,
+  }) {
+    if (_lifecycle != _BridgeLifecycle.active) return;
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.offlineSetPolicy(
+      downloadTier: downloadQuality.nativeCode,
+      allowCellular: allowCellular,
+    );
+  }
+
+  /// Registers or reconciles an offline context download in native C++.
+  ///
+  /// Returns native error code (`0` on success).
+  int offlineAddContext(String contextUri, List<String> trackUris) {
+    if (_lifecycle != _BridgeLifecycle.active || contextUri.trim().isEmpty) {
+      return -1;
+    }
+    final ffi = _ffi;
+    if (ffi == null) return -1;
+
+    final itemPtrs = <Pointer<Utf8>>[];
+    Pointer<Utf8> contextPtr = nullptr;
+    Pointer<Pointer<Utf8>> arrayPtr = nullptr;
+    try {
+      contextPtr = contextUri.toNativeUtf8();
+      if (trackUris.isNotEmpty) {
+        arrayPtr = calloc<Pointer<Utf8>>(trackUris.length);
+        for (var i = 0; i < trackUris.length; i++) {
+          final itemPtr = trackUris[i].toNativeUtf8();
+          itemPtrs.add(itemPtr);
+          arrayPtr[i] = itemPtr;
+        }
+      }
+      return ffi.offlineAddContext(contextPtr, arrayPtr, trackUris.length);
+    } finally {
+      for (final ptr in itemPtrs) {
+        calloc.free(ptr);
+      }
+      if (arrayPtr != nullptr) calloc.free(arrayPtr);
+      if (contextPtr != nullptr) calloc.free(contextPtr);
+    }
+  }
+
+  /// Removes an offline context download from the active user's pin manifest.
+  ///
+  /// Returns native error code (`0` on success).
+  int offlineRemoveContext(String contextUri) {
+    if (_lifecycle != _BridgeLifecycle.active || contextUri.trim().isEmpty) {
+      return -1;
+    }
+    final ffi = _ffi;
+    if (ffi == null) return -1;
+
+    Pointer<Utf8> contextPtr = nullptr;
+    try {
+      contextPtr = contextUri.toNativeUtf8();
+      return ffi.offlineRemoveContext(contextPtr);
+    } finally {
+      if (contextPtr != nullptr) calloc.free(contextPtr);
+    }
+  }
+
+  /// Removes all offline downloads for the active user.
+  void offlineRemoveAll() {
+    if (_lifecycle != _BridgeLifecycle.active) return;
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.offlineRemoveAll();
+  }
+
+  /// Queries immediate native playability code (`0=Unavailable`, `1=CachedComplete`, `2=Downloaded`).
+  int offlineGetTrackPlayability(String trackUri) {
+    if (_lifecycle != _BridgeLifecycle.active || trackUri.trim().isEmpty) {
+      return 0;
+    }
+    final ffi = _ffi;
+    if (ffi == null) return 0;
+
+    Pointer<Utf8> uriPtr = nullptr;
+    try {
+      uriPtr = trackUri.toNativeUtf8();
+      return ffi.offlineGetTrackPlayability(uriPtr);
+    } finally {
+      if (uriPtr != nullptr) calloc.free(uriPtr);
+    }
+  }
+
+  /// Queries the full current offline snapshot JSON from native C++ and frees the native string.
+  String? getOfflineSnapshotJson() {
+    if (_lifecycle != _BridgeLifecycle.active) return null;
+    final ffi = _ffi;
+    if (ffi == null) return null;
+
+    final strPtr = ffi.offlineGetSnapshotJson();
+    if (strPtr == nullptr) return null;
+    try {
+      return strPtr.toDartString();
+    } finally {
+      ffi.freeString(strPtr);
+    }
+  }
+
+  /// Reads native storage telemetry (`volatileBytes`, `lockedBytes`, `freeBytes`).
+  ({int volatileBytes, int lockedBytes, int freeBytes})
+      getOfflineStorageStats() {
+    if (_lifecycle != _BridgeLifecycle.active) {
+      return (volatileBytes: 0, lockedBytes: 0, freeBytes: 0);
+    }
+    final ffi = _ffi;
+    if (ffi == null) {
+      return (volatileBytes: 0, lockedBytes: 0, freeBytes: 0);
+    }
+
+    final volatilePtr = calloc<Uint64>();
+    final lockedPtr = calloc<Uint64>();
+    final freePtr = calloc<Uint64>();
+    try {
+      ffi.offlineGetStorageStats(volatilePtr, lockedPtr, freePtr);
+      return (
+        volatileBytes: volatilePtr.value,
+        lockedBytes: lockedPtr.value,
+        freeBytes: freePtr.value,
+      );
+    } finally {
+      calloc.free(freePtr);
+      calloc.free(lockedPtr);
+      calloc.free(volatilePtr);
+    }
+  }
+
+  /// Deletes ONLY volatile/unlocked audio cache files while preserving pinned offline downloads.
+  void clearUnlockedAudioCache() {
+    if (_lifecycle != _BridgeLifecycle.active) return;
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.clearUnlockedAudioCache();
+  }
+
+  /// Queries estimated bulk redownload storage requirements JSON for [targetTier].
+  String? offlineBulkRedownloadPreflight(StreamQualityTier targetTier) {
+    if (_lifecycle != _BridgeLifecycle.active) return null;
+    final ffi = _ffi;
+    if (ffi == null) return null;
+
+    final strPtr = ffi.offlineBulkRedownloadPreflight(targetTier.nativeCode);
+    if (strPtr == nullptr) return null;
+    try {
+      return strPtr.toDartString();
+    } finally {
+      ffi.freeString(strPtr);
+    }
+  }
+
+  /// Starts bulk redownload of existing pinned tracks at [targetTier].
+  int offlineBulkRedownloadStart(StreamQualityTier targetTier) {
+    if (_lifecycle != _BridgeLifecycle.active) return -1;
+    final ffi = _ffi;
+    if (ffi == null) return -1;
+    return ffi.offlineBulkRedownloadStart(targetTier.nativeCode);
+  }
+
+  /// Cancels any in-progress bulk redownload job.
+  void offlineBulkRedownloadCancel() {
+    if (_lifecycle != _BridgeLifecycle.active) return;
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.offlineBulkRedownloadCancel();
+  }
+
   Future<void> resetUserCaches() {
     if (_lifecycle != _BridgeLifecycle.active) {
       return Future<void>.value();
@@ -531,6 +780,9 @@ class NativePlaybackSessionBridge {
       catalogue = '';
     }
 
+    final resolvedUserId = await _resolveActiveOfflineUserId();
+    if (_lifecycle != _BridgeLifecycle.active) return;
+
     final snapshot = _NativeSessionSnapshot(
       profileConfig: profileConfig,
       accessToken: accessToken,
@@ -542,23 +794,49 @@ class NativePlaybackSessionBridge {
       timezone: _runtimeContext.timezone,
       cacheDir: _resolvedCacheDir,
     );
-    if (!force && _lastPushedSnapshot == snapshot) {
+    if (!force &&
+        _lastPushedSnapshot == snapshot &&
+        resolvedUserId == _lastPushedOfflineUserId) {
       return;
     }
 
     // Push client profile and device timezone strictly BEFORE auth session so any
     // native listener woken by `musify_set_auth_session` observes coherent state.
-    _pushRuntimeTimezoneToNative(ffi);
-    _pushClientProfileToNative(ffi, profileConfig);
-    _pushAuthSessionToNative(
-      ffi: ffi,
-      accessToken: accessToken,
-      clientToken: clientToken,
-      spDc: spDc,
-      country: country,
-      catalogue: catalogue,
-    );
-    _lastPushedSnapshot = snapshot;
+    if (_lastPushedSnapshot != snapshot || force) {
+      _pushRuntimeTimezoneToNative(ffi);
+      _pushClientProfileToNative(ffi, profileConfig);
+      _pushAuthSessionToNative(
+        ffi: ffi,
+        accessToken: accessToken,
+        clientToken: clientToken,
+        spDc: spDc,
+        country: country,
+        catalogue: catalogue,
+      );
+      _lastPushedSnapshot = snapshot;
+    }
+
+    if (resolvedUserId != _lastPushedOfflineUserId) {
+      _pushOfflineSetUser(ffi, resolvedUserId);
+    }
+  }
+
+  Future<String> _resolveActiveOfflineUserId() async {
+    if (_userIdProvider case final provider?) {
+      final raw = provider();
+      if (raw != null && raw.trim().isNotEmpty) {
+        return raw.trim();
+      }
+    }
+    final storedUsername = await _tokenStore.getUsername();
+    if (storedUsername != null && storedUsername.trim().isNotEmpty) {
+      return storedUsername.trim();
+    }
+    final cachedProfile = await _tokenStore.getCachedProfile();
+    if (cachedProfile != null && cachedProfile.username.trim().isNotEmpty) {
+      return cachedProfile.username.trim();
+    }
+    return '';
   }
 
   Future<void> _executeClearNativeAuthSession() async {
@@ -590,6 +868,51 @@ class NativePlaybackSessionBridge {
       catalogue: '',
     );
     _lastPushedSnapshot = clearedSnapshot;
+
+    if (_lastPushedOfflineUserId.isNotEmpty) {
+      _pushOfflineSetUser(ffi, '');
+    }
+  }
+
+  void _pushOfflineSetUser(MusifyFfiBindings ffi, String userId) {
+    Pointer<Utf8> userPtr = nullptr;
+    try {
+      userPtr = userId.toNativeUtf8();
+      ffi.offlineSetUser(userPtr);
+      _lastPushedOfflineUserId = userId;
+      if (!_offlineUserController.isClosed) {
+        _offlineUserController.add(userId);
+      }
+    } finally {
+      if (userPtr != nullptr) calloc.free(userPtr);
+    }
+  }
+
+  void _pushOfflinePurgeUser(MusifyFfiBindings ffi, String userId) {
+    Pointer<Utf8> userPtr = nullptr;
+    try {
+      userPtr = userId.toNativeUtf8();
+      ffi.offlinePurgeUser(userPtr);
+      if (_lastPushedOfflineUserId == userId) {
+        _lastPushedOfflineUserId = '';
+      }
+    } finally {
+      if (userPtr != nullptr) calloc.free(userPtr);
+    }
+  }
+
+  void _onNativeOfflineEventReceived(Object? message) {
+    if (_lifecycle != _BridgeLifecycle.active) return;
+    if (message case final String jsonPayload when jsonPayload.isNotEmpty) {
+      if (!_offlineEventController.isClosed) {
+        _offlineEventController.add(jsonPayload);
+      }
+    } else {
+      dev.log(
+        'NativePlaybackSessionBridge: ignoring invalid offline event payload: $message',
+        name: 'NativePlaybackSessionBridge',
+      );
+    }
   }
 
   Future<void> _executeResetUserCaches() async {
@@ -965,8 +1288,12 @@ class NativePlaybackSessionBridge {
 
       if (_ffi case final ffi?) {
         ffi.setAuthRefreshPort(0);
+        if (_offlineEventPort != null) {
+          ffi.offlineRegisterPort(0);
+        }
       }
     }
+    _lastPushedOfflineUserId = '';
 
     if (_authRefreshSub case final sub?) {
       _authRefreshSub = null;
@@ -976,8 +1303,22 @@ class NativePlaybackSessionBridge {
       _authRefreshPort = null;
       port.close();
     }
+    if (_offlineEventSub case final sub?) {
+      _offlineEventSub = null;
+      unawaited(sub.cancel());
+    }
+    if (_offlineEventPort case final port?) {
+      _offlineEventPort = null;
+      port.close();
+    }
     if (!_refreshFailureController.isClosed) {
       unawaited(_refreshFailureController.close());
+    }
+    if (!_offlineEventController.isClosed) {
+      unawaited(_offlineEventController.close());
+    }
+    if (!_offlineUserController.isClosed) {
+      unawaited(_offlineUserController.close());
     }
   }
 }

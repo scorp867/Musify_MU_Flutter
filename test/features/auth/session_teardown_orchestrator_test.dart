@@ -149,6 +149,7 @@ final class _SpyDataPool implements DataPool {
 final class _SpyNativeBridge extends Fake
     implements NativePlaybackSessionBridge {
   final List<String> log;
+  final List<String> purgedDownloadUsers = <String>[];
 
   _SpyNativeBridge(this.log);
 
@@ -160,6 +161,12 @@ final class _SpyNativeBridge extends Fake
   @override
   Future<void> clearNativeAuthSession() async {
     log.add('nativeBridge.clearNativeAuthSession');
+  }
+
+  @override
+  Future<void> purgeUserDownloads(String userId) async {
+    log.add('nativeBridge.purgeUserDownloads:$userId');
+    purgedDownloadUsers.add(userId);
   }
 }
 
@@ -241,8 +248,10 @@ void main() {
           'userProfile.clearMemoryCache',
           'cacheManager.clearUser',
           'cacheManager.purgeUser:alice',
+          'nativeBridge.purgeUserDownloads:alice',
         ]),
       );
+      expect(nativeBridge.purgedDownloadUsers, equals(<String>['alice']));
 
       // Silent active token clear never triggered spurious double-sync listener!
       expect(tokenStoreNotifyCount, equals(0));
@@ -316,6 +325,7 @@ void main() {
       expect(log, contains('lyrics.clearCache'));
       expect(log, contains('cacheManager.clearUser'));
       expect(cacheManager.purgedUsers, isEmpty);
+      expect(nativeBridge.purgedDownloadUsers, isEmpty);
 
       // BOTH alice and bob remain in encrypted vault!
       expect(await accountVault.getRecord('alice'), isNotNull);
@@ -405,6 +415,44 @@ void main() {
       expect(log, equals(<String>['cookieService.clearWebSession']));
       expect(await tokenStore.getAccessToken(), equals('TOKEN_A'));
       expect(await accountVault.getRecord('alice'), isNotNull);
+    });
+
+    test('permanentAuthFailure purges outgoing user downloads while addingAccount preserves them', () async {
+      final log = <String>[];
+      final storage = _InMemorySecureStorage();
+      final tokenStore = SpotifyTokenStore(storage: storage);
+      final accountVault = AccountVaultRepository(storage: storage);
+      final cacheManager = _SpyCacheManager(log);
+      final runtimeContext = RuntimeContext();
+      final dataPool = _SpyDataPool(log);
+      final nativeBridge = _SpyNativeBridge(log);
+      final cookieService = _SpyCookieService(log);
+
+      await accountVault.upsertAccount(_makeAccount('alice', 'Alice', 2000));
+      final orchestrator = SessionTeardownOrchestrator(
+        cookieService: cookieService,
+        tokenStore: tokenStore,
+        accountVault: accountVault,
+        cacheManager: cacheManager,
+        runtimeContext: runtimeContext,
+        dataPool: dataPool,
+        nativePlaybackSessionBridge: nativeBridge,
+        clearPendingNetworkRequests: () {},
+      );
+
+      await orchestrator.teardown(
+        reason: SessionEndReason.addingAccount,
+        outgoingUserId: 'alice',
+      );
+      expect(nativeBridge.purgedDownloadUsers, isEmpty);
+      expect(await accountVault.getRecord('alice'), isNotNull);
+
+      await orchestrator.teardown(
+        reason: SessionEndReason.permanentAuthFailure,
+        outgoingUserId: 'alice',
+      );
+      expect(nativeBridge.purgedDownloadUsers, equals(<String>['alice']));
+      expect(await accountVault.getRecord('alice'), isNull);
     });
   });
 }

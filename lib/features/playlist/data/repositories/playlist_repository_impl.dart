@@ -5,7 +5,11 @@ import 'dart:developer' as dev;
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show listEquals;
+
 import 'package:musify_mu/core/navigation/spotify_uri_navigator.dart';
+import 'package:musify_mu/core/offline/domain/repositories/offline_availability_repository.dart';
+import 'package:musify_mu/core/offline/domain/services/offline_download_manager.dart';
 import 'package:musify_mu/core/profile/domain/entities/resolved_user_profile.dart';
 import 'package:musify_mu/core/profile/domain/repositories/user_profile_resolver.dart';
 import 'package:musify_mu/features/library/data/cache/library_cache.dart';
@@ -54,6 +58,8 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
   final LibraryCache? _libraryCache;
   final PlaylistKodiakDecorator? _kodiakDecorator;
   final UserProfileResolver? _userProfileResolver;
+  final OfflineAvailabilityRepository? _offlineRepository;
+  final OfflineDownloadManager? _offlineDownloadManager;
   final String _staticUsername;
   final String Function()? _currentUsernameProvider;
 
@@ -70,6 +76,8 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
     LibraryCache? libraryCache,
     PlaylistKodiakDecorator? kodiakDecorator,
     UserProfileResolver? userProfileResolver,
+    OfflineAvailabilityRepository? offlineRepository,
+    OfflineDownloadManager? offlineDownloadManager,
     String currentUsername = '',
     String Function()? currentUsernameProvider,
   })  : _dataClient = dataClient,
@@ -81,6 +89,8 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
         _libraryCache = libraryCache,
         _kodiakDecorator = kodiakDecorator,
         _userProfileResolver = userProfileResolver,
+        _offlineRepository = offlineRepository,
+        _offlineDownloadManager = offlineDownloadManager,
         _staticUsername = currentUsername,
         _currentUsernameProvider = currentUsernameProvider;
 
@@ -164,8 +174,246 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
     );
   }
 
+  PlaylistEntity _withCurrentOfflineState(PlaylistEntity entity) {
+    final offlineRepo = _offlineRepository;
+    if (offlineRepo == null) return entity;
+    return PlaylistKodiakDecorator.applyOfflineSnapshot(
+      entity,
+      offlineRepo.currentSnapshot,
+    );
+  }
+
+  static bool _isContextDownloadActive(OfflineContextState state) {
+    return switch (state) {
+      OfflineContextRequested() ||
+      OfflineContextWaiting() ||
+      OfflineContextDownloading() ||
+      OfflineContextDownloaded() =>
+        true,
+      OfflineContextNotDownloaded() || OfflineContextError() => false,
+    };
+  }
+
+  /// Ensures the playlist structure (protobuf bytes when fetchable, plus track
+  /// URIs & cover URL) is persisted in [PlaylistDetailCache] before starting an
+  /// explicit offline download so the playlist remains browseable offline.
+  Future<List<String>> ensurePlaylistCachedForOffline(String playlistUri) async {
+    final playlistId = _extractPlaylistId(playlistUri);
+    final isLiked = SpotifyUriNavigator.isLikedSongsUri(playlistUri);
+
+    if (_cache case final cache?) {
+      final existingBytes = await cache.getRawBytes(playlistId);
+      if (existingBytes != null && existingBytes.isNotEmpty) {
+        final rawEntity = PlaylistProtoMappers.fromBytes(
+          existingBytes,
+          playlistUri: playlistUri,
+          currentUsername: _currentUsername,
+        );
+        return rawEntity.items.map((i) => i.uri).toList(growable: false);
+      }
+
+      if (_remoteSource case final remote?) {
+        try {
+          final remoteBytes = await remote.fetchFull(playlistId);
+          if (remoteBytes != null && remoteBytes.isNotEmpty) {
+            final rawEntity = PlaylistProtoMappers.fromBytes(
+              remoteBytes,
+              playlistUri: playlistUri,
+              currentUsername: _currentUsername,
+            );
+            final uris =
+                rawEntity.items.map((i) => i.uri).toList(growable: false);
+            await cache.put(
+              playlistId: playlistId,
+              revision: '',
+              trackUris: uris,
+              coverUrl: rawEntity.pictureUrl,
+              rawBytes: remoteBytes,
+            );
+            final decorated = _kodiakDecorator != null
+                ? await _kodiakDecorator.decorate(rawEntity)
+                : rawEntity;
+            final enriched = await _enrichProfilesAsync(decorated);
+            _memoryCache[playlistId] = enriched;
+            _memoryCache[playlistUri] = enriched;
+            return uris;
+          }
+        } catch (e, stack) {
+          dev.log(
+            'PlaylistRepository: remote persist for offline skipped ($playlistUri): $e',
+            name: 'PlaylistRepository',
+            error: e,
+            stackTrace: stack,
+          );
+        }
+      }
+
+      if (isLiked && _libraryCache != null) {
+        final colBytes = await _libraryCache.getStructureBytes('col_collection');
+        if (colBytes != null && colBytes.isNotEmpty) {
+          final rawEntity = PlaylistProtoMappers.fromCollectionBytes(
+            colBytes,
+            playlistUri: playlistUri,
+            currentUsername: _currentUsername,
+          );
+          final uris =
+              rawEntity.items.map((i) => i.uri).toList(growable: false);
+          await cache.put(
+            playlistId: playlistId,
+            revision: '',
+            trackUris: uris,
+            coverUrl: rawEntity.pictureUrl,
+          );
+          return uris;
+        }
+      }
+    }
+
+    final cachedInMem = switch (_memoryCache[playlistUri]) {
+      final byUri? => byUri,
+      null => _memoryCache[playlistId],
+    };
+    if (cachedInMem != null && cachedInMem.items.isNotEmpty) {
+      final uris = cachedInMem.items.map((i) => i.uri).toList(growable: false);
+      await _cache?.put(
+        playlistId: playlistId,
+        revision: '',
+        trackUris: uris,
+        coverUrl: cachedInMem.pictureUrl,
+      );
+      return uris;
+    }
+
+    final loaded = await getPlaylist(playlistUri);
+    final uris = loaded.items.map((i) => i.uri).toList(growable: false);
+    if (uris.isNotEmpty) {
+      await _cache?.put(
+        playlistId: playlistId,
+        revision: '',
+        trackUris: uris,
+        coverUrl: loaded.pictureUrl,
+      );
+    }
+    return uris;
+  }
+
+  /// Toggles explicit offline download for [playlistUri], persisting its
+  /// structure in [PlaylistDetailCache] before queuing in [OfflineDownloadManager].
+  Future<Result<void, OfflineErrorCode>> setDownloaded({
+    required String playlistUri,
+    required bool download,
+    List<String> trackUris = const [],
+  }) async {
+    final manager = _offlineDownloadManager;
+    if (manager == null) {
+      return const Result<void, OfflineErrorCode>.failure(
+        OfflineErrorCode.notAllowed,
+      );
+    }
+    if (!download) {
+      return manager.removeContextDownload(playlistUri);
+    }
+    final cachedUris = await ensurePlaylistCachedForOffline(playlistUri);
+    final effectiveUris = trackUris.isNotEmpty ? trackUris : cachedUris;
+    return manager.downloadContext(playlistUri, trackUris: effectiveUris);
+  }
+
   @override
   Stream<PlaylistEntity> subscribe(
+    String playlistUri, {
+    ProvidedSortOrder sortOrder = ProvidedSortOrder.custom,
+  }) {
+    final offlineRepo = _offlineRepository;
+    if (offlineRepo == null) {
+      return _subscribeStructure(playlistUri, sortOrder: sortOrder);
+    }
+
+    return Stream<PlaylistEntity>.multi((controller) {
+      StreamSubscription<PlaylistEntity>? structureSub;
+      StreamSubscription<OfflineAvailabilitySnapshot>? offlineSub;
+
+      PlaylistEntity? latestStructure;
+      PlaylistEntity? lastEmitted;
+      List<String>? lastReconciledUris;
+      var hasEmitted = false;
+
+      void emitCombined(
+        PlaylistEntity structure,
+        OfflineAvailabilitySnapshot snapshot,
+      ) {
+        if (controller.isClosed) return;
+        final combined = PlaylistKodiakDecorator.applyOfflineSnapshot(
+          structure,
+          snapshot,
+        );
+        if (hasEmitted && combined == lastEmitted) {
+          return;
+        }
+        hasEmitted = true;
+        lastEmitted = combined;
+        final playlistId = _extractPlaylistId(playlistUri);
+        _memoryCache[playlistId] = combined;
+        _memoryCache[playlistUri] = combined;
+        controller.add(combined);
+      }
+
+      structureSub = _subscribeStructure(
+        playlistUri,
+        sortOrder: sortOrder,
+      ).listen(
+        (entity) {
+          latestStructure = entity;
+          final snapshot = offlineRepo.currentSnapshot;
+          final ctxState = snapshot.contextStateFor(playlistUri);
+          if (_isContextDownloadActive(ctxState) && entity.items.isNotEmpty) {
+            final nextUris =
+                entity.items.map((i) => i.uri).toList(growable: false);
+            if (lastReconciledUris == null) {
+              lastReconciledUris = nextUris;
+            } else if (!listEquals(lastReconciledUris, nextUris)) {
+              lastReconciledUris = nextUris;
+              if (_offlineDownloadManager case final mgr?) {
+                unawaited(
+                  mgr.downloadContext(playlistUri, trackUris: nextUris),
+                );
+              }
+            }
+          } else {
+            lastReconciledUris = null;
+          }
+          emitCombined(entity, snapshot);
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          if (!hasEmitted && !controller.isClosed) {
+            controller.addError(error, stackTrace);
+            unawaited(controller.close());
+          } else {
+            dev.log(
+              'PlaylistRepository: structure stream error after data ($playlistUri): $error',
+              name: 'PlaylistRepository',
+              error: error,
+              stackTrace: stackTrace,
+            );
+          }
+        },
+      );
+
+      offlineSub = offlineRepo.watchSnapshot().listen((snapshot) {
+        if (latestStructure case final structure?) {
+          emitCombined(structure, snapshot);
+        }
+      });
+
+      controller.onCancel = () async {
+        await structureSub?.cancel();
+        structureSub = null;
+        await offlineSub?.cancel();
+        offlineSub = null;
+      };
+    });
+  }
+
+  Stream<PlaylistEntity> _subscribeStructure(
     String playlistUri, {
     ProvidedSortOrder sortOrder = ProvidedSortOrder.custom,
   }) async* {
@@ -444,7 +692,9 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
           final decorated = _kodiakDecorator != null
               ? await _kodiakDecorator.decorate(rawEntity)
               : rawEntity;
-          final result = await _enrichProfilesAsync(decorated);
+          final result = _withCurrentOfflineState(
+            await _enrichProfilesAsync(decorated),
+          );
           _memoryCache[playlistId] = result;
           _memoryCache[playlistUri] = result;
           return result;
@@ -472,7 +722,9 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
         final decorated = _kodiakDecorator != null
             ? await _kodiakDecorator.decorateFromCache(rawEntity)
             : rawEntity;
-        final result = await _enrichProfilesAsync(decorated);
+        final result = _withCurrentOfflineState(
+          await _enrichProfilesAsync(decorated),
+        );
         _memoryCache[playlistId] = result;
         _memoryCache[playlistUri] = result;
         return result;
@@ -492,27 +744,31 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
         final decorated = _kodiakDecorator != null
             ? await _kodiakDecorator.decorateFromCache(rawEntity)
             : rawEntity;
-        final result = await _enrichProfilesAsync(decorated);
+        final result = _withCurrentOfflineState(
+          await _enrichProfilesAsync(decorated),
+        );
         _memoryCache[playlistId] = result;
         _memoryCache[playlistUri] = result;
         return result;
       }
     }
 
-    final fallback = await _enrichProfilesAsync(
-      PlaylistEntity(
-        metadata: PlaylistMetadata(
-          uri: playlistUri,
-          name: isLiked ? 'Liked Songs' : 'Playlist',
-          ownerUsername: isLiked ? _currentUsername : '',
-          picture: isLiked
-              ? 'https://misc.scdn.co/liked-songs/liked-songs-300.png'
-              : '',
+    final fallback = _withCurrentOfflineState(
+      await _enrichProfilesAsync(
+        PlaylistEntity(
+          metadata: PlaylistMetadata(
+            uri: playlistUri,
+            name: isLiked ? 'Liked Songs' : 'Playlist',
+            ownerUsername: isLiked ? _currentUsername : '',
+            picture: isLiked
+                ? 'https://misc.scdn.co/liked-songs/liked-songs-300.png'
+                : '',
+          ),
+          items: const [],
+          isLoaded: false,
         ),
-        items: const [],
-        isLoaded: false,
+        allowNetwork: false,
       ),
-      allowNetwork: false,
     );
     _memoryCache[playlistId] = fallback;
     _memoryCache[playlistUri] = fallback;
@@ -533,6 +789,20 @@ class PlaylistRepositoryImpl implements PlaylistRepository {
       insertPosition: insertPosition,
     );
     await _modificationClient.modify(request);
+
+    final offlineRepo = _offlineRepository;
+    final downloadMgr = _offlineDownloadManager;
+    if (offlineRepo != null &&
+        downloadMgr != null &&
+        _isContextDownloadActive(
+          offlineRepo.currentSnapshot.contextStateFor(playlistUri),
+        )) {
+      final refreshed = await getPlaylist(playlistUri);
+      await downloadMgr.downloadContext(
+        playlistUri,
+        trackUris: refreshed.items.map((i) => i.uri).toList(growable: false),
+      );
+    }
   }
 
   @override

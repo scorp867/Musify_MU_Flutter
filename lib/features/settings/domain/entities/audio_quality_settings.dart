@@ -39,6 +39,13 @@ enum StreamQualityTier {
     required this.subtitle,
   });
 
+  static const List<StreamQualityTier> downloadOptions = <StreamQualityTier>[
+    StreamQualityTier.low,
+    StreamQualityTier.normal,
+    StreamQualityTier.high,
+    StreamQualityTier.veryHigh,
+  ];
+
   static StreamQualityTier fromNativeCode(int? code) {
     return switch (code) {
       0 => StreamQualityTier.auto,
@@ -47,6 +54,16 @@ enum StreamQualityTier {
       3 => StreamQualityTier.high,
       4 => StreamQualityTier.veryHigh,
       _ => StreamQualityTier.auto,
+    };
+  }
+
+  static StreamQualityTier fromDownloadNativeCode(int? code) {
+    return switch (code) {
+      1 => StreamQualityTier.low,
+      2 => StreamQualityTier.normal,
+      3 => StreamQualityTier.high,
+      4 => StreamQualityTier.veryHigh,
+      _ => StreamQualityTier.high,
     };
   }
 }
@@ -64,16 +81,20 @@ enum NativeNetworkTransportKind {
   const NativeNetworkTransportKind(this.nativeCode);
 }
 
-/// Immutable user preferences governing audio bitrate selection and active caching.
+/// Immutable user preferences governing audio bitrate selection and offline downloads.
 class AudioQualitySettings extends Equatable {
   final StreamQualityTier wifiQuality;
   final StreamQualityTier cellularQuality;
+  final StreamQualityTier downloadQuality;
+  final bool downloadOverCellular;
   final bool allowAutoAdjust;
   final bool backgroundCompleteActiveTrack;
 
   const AudioQualitySettings({
     this.wifiQuality = StreamQualityTier.auto,
     this.cellularQuality = StreamQualityTier.auto,
+    this.downloadQuality = StreamQualityTier.high,
+    this.downloadOverCellular = false,
     this.allowAutoAdjust = true,
     this.backgroundCompleteActiveTrack = true,
   });
@@ -81,15 +102,36 @@ class AudioQualitySettings extends Equatable {
   AudioQualitySettings copyWith({
     StreamQualityTier? wifiQuality,
     StreamQualityTier? cellularQuality,
+    StreamQualityTier? downloadQuality,
+    bool? downloadOverCellular,
     bool? allowAutoAdjust,
     bool? backgroundCompleteActiveTrack,
   }) {
     return AudioQualitySettings(
-      wifiQuality: wifiQuality ?? this.wifiQuality,
-      cellularQuality: cellularQuality ?? this.cellularQuality,
-      allowAutoAdjust: allowAutoAdjust ?? this.allowAutoAdjust,
-      backgroundCompleteActiveTrack:
-          backgroundCompleteActiveTrack ?? this.backgroundCompleteActiveTrack,
+      wifiQuality: switch (wifiQuality) {
+        final value? => value,
+        null => this.wifiQuality,
+      },
+      cellularQuality: switch (cellularQuality) {
+        final value? => value,
+        null => this.cellularQuality,
+      },
+      downloadQuality: switch (downloadQuality) {
+        final value? => value,
+        null => this.downloadQuality,
+      },
+      downloadOverCellular: switch (downloadOverCellular) {
+        final value? => value,
+        null => this.downloadOverCellular,
+      },
+      allowAutoAdjust: switch (allowAutoAdjust) {
+        final value? => value,
+        null => this.allowAutoAdjust,
+      },
+      backgroundCompleteActiveTrack: switch (backgroundCompleteActiveTrack) {
+        final value? => value,
+        null => this.backgroundCompleteActiveTrack,
+      },
     );
   }
 
@@ -109,6 +151,8 @@ class AudioQualitySettings extends Equatable {
   List<Object?> get props => [
         wifiQuality,
         cellularQuality,
+        downloadQuality,
+        downloadOverCellular,
         allowAutoAdjust,
         backgroundCompleteActiveTrack,
       ];

@@ -1,6 +1,7 @@
 library;
 
 import 'package:flutter/foundation.dart';
+import 'package:musify_mu/core/offline/domain/entities/offline_states.dart';
 import 'package:musify_mu/features/player/application/queue/mobius/mobius_types.dart';
 import 'package:musify_mu/features/player/domain/commands/options/logging_params.dart';
 import '../../domain/models/playlist_entity.dart';
@@ -133,7 +134,12 @@ final class ToggleFollowEffect extends PlaylistEffect {
 final class ToggleDownloadEffect extends PlaylistEffect {
   final String playlistUri;
   final bool download;
-  const ToggleDownloadEffect(this.playlistUri, this.download);
+  final List<String> trackUris;
+  const ToggleDownloadEffect(
+    this.playlistUri,
+    this.download, {
+    this.trackUris = const <String>[],
+  });
 }
 
 final class ModifyTracksEffect extends PlaylistEffect {
@@ -160,7 +166,8 @@ Next<PlaylistScreenState, PlaylistEffect> playlistMobiusUpdate(
 ) {
   switch (event) {
     case PlaylistLoadedEvent(:final playlist):
-      final items = _filterItems(playlist.items, '');
+      final currentQuery = state is PlaylistLoadedState ? state.searchQuery : '';
+      final items = _filterItems(playlist.items, currentQuery);
       final currentSort = state is PlaylistLoadedState ? state.sortOrder : playlist.sortOrder;
       final currentAlpha = state is PlaylistLoadedState ? state.headerAlpha : 0.0;
       final activeTrack = switch (state) {
@@ -184,6 +191,7 @@ Next<PlaylistScreenState, PlaylistEffect> playlistMobiusUpdate(
           playlist: playlist,
           displayItems: items,
           sortOrder: currentSort,
+          searchQuery: currentQuery,
           headerAlpha: currentAlpha,
           activeTrackUri: activeTrack,
           isPlaying: isPlaying,
@@ -266,12 +274,22 @@ Next<PlaylistScreenState, PlaylistEffect> playlistMobiusUpdate(
 
     case PlaylistDownloadTappedEvent():
       if (state is PlaylistLoadedState) {
-        final nextDownload = !state.playlist.isDownloaded;
-        final updatedPlaylist = state.playlist.copyWith(isDownloaded: nextDownload);
-        return Next.next(
-          state.copyWith(playlist: updatedPlaylist),
-          {ToggleDownloadEffect(state.playlist.uri, nextDownload)},
-        );
+        final ctxState = state.playlist.offlineContextState;
+        final isCurrentlyActive = state.playlist.isDownloaded ||
+            ctxState is OfflineContextRequested ||
+            ctxState is OfflineContextWaiting ||
+            ctxState is OfflineContextDownloading ||
+            ctxState is OfflineContextDownloaded;
+        final nextDownload = !isCurrentlyActive;
+        return Next.dispatch({
+          ToggleDownloadEffect(
+            state.playlist.uri,
+            nextDownload,
+            trackUris: state.playlist.items
+                .map((item) => item.uri)
+                .toList(growable: false),
+          ),
+        });
       }
       return Next.noChange();
 

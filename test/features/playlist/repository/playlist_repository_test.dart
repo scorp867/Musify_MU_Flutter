@@ -1,6 +1,10 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:musify_mu/core/offline/domain/repositories/offline_availability_repository.dart';
+import 'package:musify_mu/core/offline/domain/services/offline_download_manager.dart';
 import 'package:musify_mu/core/protocol/generated/spotify/playlist/playlist_detail.pb.dart'
     as detail_pb;
 import 'package:musify_mu/core/protocol/generated/spotify/playlist/rootlist.pb.dart'
@@ -102,7 +106,63 @@ class _MockKodiakDecorator implements PlaylistKodiakDecorator {
   }
 
   @override
+  Future<PlaylistEntity> decorateFromCache(PlaylistEntity entity) async {
+    return entity;
+  }
+
+  @override
+  PlaylistEntity applyOfflineStates(
+    PlaylistEntity playlist, {
+    OfflineAvailabilitySnapshot? snapshotOverride,
+  }) =>
+      playlist;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeOfflineRepoAndManager extends Fake
+    implements OfflineAvailabilityRepository, OfflineDownloadManager {
+  final StreamController<OfflineAvailabilitySnapshot> _controller =
+      StreamController<OfflineAvailabilitySnapshot>.broadcast();
+  OfflineAvailabilitySnapshot _snapshot = OfflineAvailabilitySnapshot.empty;
+
+  final List<(String contextUri, List<String> trackUris)> downloadCalls =
+      <(String, List<String>)>[];
+  final List<String> removedContexts = <String>[];
+
+  @override
+  OfflineAvailabilitySnapshot get currentSnapshot => _snapshot;
+
+  @override
+  Stream<OfflineAvailabilitySnapshot> watchSnapshot() => _controller.stream;
+
+  void emitSnapshot(OfflineAvailabilitySnapshot snapshot) {
+    _snapshot = snapshot;
+    _controller.add(snapshot);
+  }
+
+  @override
+  Future<Result<void, OfflineErrorCode>> downloadContext(
+    String contextUri, {
+    required List<String> trackUris,
+  }) async {
+    downloadCalls.add((contextUri, List<String>.unmodifiable(trackUris)));
+    return const Result<void, OfflineErrorCode>.success(null);
+  }
+
+  @override
+  Future<Result<void, OfflineErrorCode>> removeContextDownload(
+    String contextUri,
+  ) async {
+    removedContexts.add(contextUri);
+    return const Result<void, OfflineErrorCode>.success(null);
+  }
+
+  @override
+  Future<void> dispose() async {
+    await _controller.close();
+  }
 }
 
 Uint8List _createSamplePlaylistBytes(String title) {
@@ -315,6 +375,94 @@ void main() {
           equals('User B Mix'),
         );
       }
+    });
+
+    test('setDownloaded persists structure in PlaylistDetailCache and subscribe combines live offline states', () async {
+      final offline = _FakeOfflineRepoAndManager();
+      addTearDown(offline.dispose);
+
+      const playlistId = '37i9dQZF1DXcBWIGoYBM5M';
+      const playlistUri = 'spotify:playlist:$playlistId';
+      remoteSource.nextResponseBytes = _createSamplePlaylistBytes('Offline Mix');
+
+      final offlineRepoImpl = PlaylistRepositoryImpl(
+        dataClient: dataClient,
+        modificationClient: modificationClient,
+        playClient: playClient,
+        contextPlayerPlayClient: contextPlayerPlayClient,
+        cache: cache,
+        remoteSource: remoteSource,
+        kodiakDecorator: decorator,
+        offlineRepository: offline,
+        offlineDownloadManager: offline,
+        currentUsername: 'testuser',
+      );
+
+      final result = await offlineRepoImpl.setDownloaded(
+        playlistUri: playlistUri,
+        download: true,
+      );
+      expect(result.isSuccess, isTrue);
+      expect(cache.memoryCache[playlistId], isNotNull);
+      expect(offline.downloadCalls, hasLength(1));
+      expect(offline.downloadCalls.single.$1, equals(playlistUri));
+      expect(
+        offline.downloadCalls.single.$2,
+        equals(<String>['spotify:track:track1']),
+      );
+
+      final emissions = <PlaylistEntity>[];
+      final sub = offlineRepoImpl.subscribe(playlistUri).listen(emissions.add);
+      addTearDown(sub.cancel);
+      await pumpEventQueue();
+
+      expect(emissions, isNotEmpty);
+      expect(emissions.last.isDownloaded, isFalse);
+
+      offline.emitSnapshot(
+        OfflineAvailabilitySnapshot(
+          activeUserId: 'testuser',
+          contexts: UnmodifiableMapView<String, OfflineContextState>(
+            const <String, OfflineContextState>{
+              playlistUri: OfflineContextDownloaded(1, 2048000),
+            },
+          ),
+          items: UnmodifiableMapView<String, OfflineItemState>(
+            const <String, OfflineItemState>{
+              'spotify:track:track1': OfflineItemDownloaded(
+                2048000,
+                StreamQualityTier.high,
+              ),
+            },
+          ),
+          playabilities: UnmodifiableMapView<String, OfflinePlayability>(
+            const <String, OfflinePlayability>{
+              'spotify:track:track1': OfflinePlayability.downloaded,
+            },
+          ),
+          totalProgress: OfflineTotalProgress.idle,
+          storageStats: NativeStorageStats.empty,
+        ),
+      );
+      await pumpEventQueue();
+
+      expect(emissions.last.isDownloaded, isTrue);
+      expect(
+        emissions.last.offlineContextState,
+        equals(const OfflineContextDownloaded(1, 2048000)),
+      );
+      expect(emissions.last.items.single.isDownloaded, isTrue);
+      expect(
+        emissions.last.items.single.offlinePlayability,
+        equals(OfflinePlayability.downloaded),
+      );
+
+      final removeRes = await offlineRepoImpl.setDownloaded(
+        playlistUri: playlistUri,
+        download: false,
+      );
+      expect(removeRes.isSuccess, isTrue);
+      expect(offline.removedContexts, equals(<String>[playlistUri]));
     });
   });
 }

@@ -43,6 +43,10 @@ import 'package:musify_mu/core/network/spotify/transport/web_player_transport.da
 import 'package:musify_mu/core/network/status/bloc/network_status_bloc.dart';
 import 'package:musify_mu/core/network/status/network_monitor_service.dart';
 import 'package:musify_mu/core/network/status/network_status.dart';
+import 'package:musify_mu/core/offline/application/offline_availability_cubit.dart';
+import 'package:musify_mu/core/offline/data/repositories/native_offline_availability_repository.dart';
+import 'package:musify_mu/core/offline/domain/repositories/offline_availability_repository.dart';
+import 'package:musify_mu/core/offline/domain/services/offline_download_manager.dart';
 import 'package:musify_mu/core/profile/data/active_user_profile_holder.dart';
 import 'package:musify_mu/core/profile/data/cache/user_profile_cache.dart';
 import 'package:musify_mu/core/profile/data/repositories/user_profile_resolver_impl.dart';
@@ -328,6 +332,7 @@ Future<void> setupInjection() async {
     runtimeContext: getIt<RuntimeContext>(),
     refreshMutex: getIt<TokenRefreshMutex>(),
     dataPool: getIt<DataPool>(),
+    userIdProvider: () => cacheManager.currentUserId,
   );
   await nativePlaybackSessionBridge.init();
   getIt.registerSingleton<NativePlaybackSessionBridge>(
@@ -344,6 +349,26 @@ Future<void> setupInjection() async {
   getIt.registerSingleton<AudioQualityRepository>(
     audioQualityRepository,
     dispose: (repo) => repo.dispose(),
+  );
+
+  // --- Offline Availability & Download Management Subsystem ---
+  final offlineAvailabilityRepository = NativeOfflineAvailabilityRepository(
+    sessionBridge: nativePlaybackSessionBridge,
+  );
+  await offlineAvailabilityRepository.init();
+  getIt.registerSingleton<NativeOfflineAvailabilityRepository>(
+    offlineAvailabilityRepository,
+    dispose: (repo) => repo.dispose(),
+  );
+  getIt.registerSingleton<OfflineAvailabilityRepository>(
+    offlineAvailabilityRepository,
+  );
+  getIt.registerSingleton<OfflineDownloadManager>(
+    offlineAvailabilityRepository,
+  );
+  getIt.registerSingleton<OfflineAvailabilityCubit>(
+    OfflineAvailabilityCubit(repository: offlineAvailabilityRepository),
+    dispose: (cubit) => cubit.close(),
   );
 
   // --- Online Services ---
@@ -858,6 +883,7 @@ Future<void> setupInjection() async {
   getIt.registerLazySingleton<PlaylistKodiakDecorator>(
     () => PlaylistKodiakDecorator(
       metadataService: getIt<ExtendedMetadataService>(),
+      offlineRepository: getIt<OfflineAvailabilityRepository>(),
       onPrefetchTrackHeads: (List<String> uris) {
         if (!appModeController.isOnlineMode) return;
         for (final uri in uris.take(10)) {
@@ -883,6 +909,8 @@ Future<void> setupInjection() async {
           : null,
       kodiakDecorator: getIt<PlaylistKodiakDecorator>(),
       userProfileResolver: getIt<UserProfileResolver>(),
+      offlineRepository: getIt<OfflineAvailabilityRepository>(),
+      offlineDownloadManager: getIt<OfflineDownloadManager>(),
       currentUsernameProvider: () =>
           switch (getIt<AppCacheManager>().currentUserId) {
         final String userId => userId,

@@ -566,6 +566,84 @@ class MusifyFfiBindings {
                       Pointer<Utf8>,
                       Int32,
                     )>>('musify_cpi_set_video_config')
+            .asFunction(),
+        _offlineRegisterPort = lib
+            .lookup<NativeFunction<Int32 Function(Int64)>>(
+              'musify_offline_register_port',
+            )
+            .asFunction(),
+        _offlineSetUser = lib
+            .lookup<NativeFunction<Void Function(Pointer<Utf8>)>>(
+              'musify_offline_set_user',
+            )
+            .asFunction(),
+        _offlinePurgeUser = lib
+            .lookup<NativeFunction<Void Function(Pointer<Utf8>)>>(
+              'musify_offline_purge_user',
+            )
+            .asFunction(),
+        _offlineSetPolicy = lib
+            .lookup<NativeFunction<Void Function(Int32, Int32)>>(
+              'musify_offline_set_policy',
+            )
+            .asFunction(),
+        _offlineAddContext = lib
+            .lookup<
+                NativeFunction<
+                    Int32 Function(
+                      Pointer<Utf8>,
+                      Pointer<Pointer<Utf8>>,
+                      Int32,
+                    )>>('musify_offline_add_context')
+            .asFunction(),
+        _offlineRemoveContext = lib
+            .lookup<NativeFunction<Int32 Function(Pointer<Utf8>)>>(
+              'musify_offline_remove_context',
+            )
+            .asFunction(),
+        _offlineRemoveAll = lib
+            .lookup<NativeFunction<Void Function()>>(
+              'musify_offline_remove_all',
+            )
+            .asFunction(),
+        _offlineGetTrackPlayability = lib
+            .lookup<NativeFunction<Int32 Function(Pointer<Utf8>)>>(
+              'musify_offline_get_track_playability',
+            )
+            .asFunction(),
+        _offlineGetSnapshotJson = lib
+            .lookup<NativeFunction<Pointer<Utf8> Function()>>(
+              'musify_offline_get_snapshot_json',
+            )
+            .asFunction(),
+        _offlineGetStorageStats = lib
+            .lookup<
+                NativeFunction<
+                    Void Function(
+                      Pointer<Uint64>,
+                      Pointer<Uint64>,
+                      Pointer<Uint64>,
+                    )>>('musify_offline_get_storage_stats')
+            .asFunction(),
+        _clearUnlockedAudioCache = lib
+            .lookup<NativeFunction<Void Function()>>(
+              'musify_clear_unlocked_audio_cache',
+            )
+            .asFunction(),
+        _offlineBulkRedownloadPreflight = lib
+            .lookup<NativeFunction<Pointer<Utf8> Function(Int32)>>(
+              'musify_offline_bulk_redownload_preflight',
+            )
+            .asFunction(),
+        _offlineBulkRedownloadStart = lib
+            .lookup<NativeFunction<Int32 Function(Int32)>>(
+              'musify_offline_bulk_redownload_start',
+            )
+            .asFunction(),
+        _offlineBulkRedownloadCancel = lib
+            .lookup<NativeFunction<Void Function()>>(
+              'musify_offline_bulk_redownload_cancel',
+            )
             .asFunction();
 
   static const String _libName = 'libmusify_audio.so';
@@ -746,6 +824,23 @@ class MusifyFfiBindings {
   final void Function(Pointer<Void>, int, int) _cpiSetVideoPolicy;
   final void Function(Pointer<Void>, double, Pointer<Utf8>, int)
       _cpiSetVideoConfig;
+
+  final int Function(int) _offlineRegisterPort;
+  final void Function(Pointer<Utf8>) _offlineSetUser;
+  final void Function(Pointer<Utf8>) _offlinePurgeUser;
+  final void Function(int, int) _offlineSetPolicy;
+  final int Function(Pointer<Utf8>, Pointer<Pointer<Utf8>>, int)
+      _offlineAddContext;
+  final int Function(Pointer<Utf8>) _offlineRemoveContext;
+  final void Function() _offlineRemoveAll;
+  final int Function(Pointer<Utf8>) _offlineGetTrackPlayability;
+  final Pointer<Utf8> Function() _offlineGetSnapshotJson;
+  final void Function(Pointer<Uint64>, Pointer<Uint64>, Pointer<Uint64>)
+      _offlineGetStorageStats;
+  final void Function() _clearUnlockedAudioCache;
+  final Pointer<Utf8> Function(int) _offlineBulkRedownloadPreflight;
+  final int Function(int) _offlineBulkRedownloadStart;
+  final void Function() _offlineBulkRedownloadCancel;
 
   // --- Public API ---
 
@@ -1089,4 +1184,37 @@ class MusifyFfiBindings {
         subtitleLang,
         closedCaptions,
       );
+
+  int offlineRegisterPort(int dartPort) => _offlineRegisterPort(dartPort);
+  void offlineSetUser(Pointer<Utf8> userId) => _offlineSetUser(userId);
+  void offlinePurgeUser(Pointer<Utf8> userId) => _offlinePurgeUser(userId);
+  void offlineSetPolicy({
+    required int downloadTier,
+    required bool allowCellular,
+  }) =>
+      _offlineSetPolicy(downloadTier, allowCellular ? 1 : 0);
+  int offlineAddContext(
+    Pointer<Utf8> contextUri,
+    Pointer<Pointer<Utf8>> trackUris,
+    int count,
+  ) =>
+      _offlineAddContext(contextUri, trackUris, count);
+  int offlineRemoveContext(Pointer<Utf8> contextUri) =>
+      _offlineRemoveContext(contextUri);
+  void offlineRemoveAll() => _offlineRemoveAll();
+  int offlineGetTrackPlayability(Pointer<Utf8> trackUri) =>
+      _offlineGetTrackPlayability(trackUri);
+  Pointer<Utf8> offlineGetSnapshotJson() => _offlineGetSnapshotJson();
+  void offlineGetStorageStats(
+    Pointer<Uint64> outVolatileBytes,
+    Pointer<Uint64> outLockedBytes,
+    Pointer<Uint64> outFreeBytes,
+  ) =>
+      _offlineGetStorageStats(outVolatileBytes, outLockedBytes, outFreeBytes);
+  void clearUnlockedAudioCache() => _clearUnlockedAudioCache();
+  Pointer<Utf8> offlineBulkRedownloadPreflight(int targetTier) =>
+      _offlineBulkRedownloadPreflight(targetTier);
+  int offlineBulkRedownloadStart(int targetTier) =>
+      _offlineBulkRedownloadStart(targetTier);
+  void offlineBulkRedownloadCancel() => _offlineBulkRedownloadCancel();
 }

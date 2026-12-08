@@ -5,6 +5,9 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:musify_mu/app/di/mode_persistence.dart';
 import 'package:musify_mu/core/audio/native_playback_session_bridge.dart';
+import 'package:musify_mu/core/offline/data/dtos/offline_native_event_dto.dart';
+import 'package:musify_mu/core/offline/domain/repositories/offline_availability_repository.dart';
+import 'package:musify_mu/core/offline/domain/services/offline_download_manager.dart';
 import 'package:musify_mu/features/auth/application/auth_bloc.dart';
 import 'package:musify_mu/features/auth/domain/entities/auth_state.dart';
 import 'package:musify_mu/features/settings/domain/entities/audio_quality_settings.dart';
@@ -26,33 +29,100 @@ final class SettingsLoaded extends SettingsState {
   final bool isOnlineMode;
   final bool isPremiumAccount;
   final String accountCatalogue;
-  final int nativeCacheBytes;
+  final int volatileCacheBytes;
+  final int downloadedBytes;
+  final int freeStorageBytes;
   final bool isClearingCache;
+  final bool isRemovingAllDownloads;
+  final BulkRedownloadPreflight? pendingRedownloadPreflight;
+  final StreamQualityTier? pendingRedownloadTier;
+  final bool isStartingRedownload;
 
   const SettingsLoaded({
     required this.qualitySettings,
     required this.isOnlineMode,
     required this.isPremiumAccount,
     required this.accountCatalogue,
-    required this.nativeCacheBytes,
+    this.volatileCacheBytes = 0,
+    this.downloadedBytes = 0,
+    this.freeStorageBytes = 0,
     this.isClearingCache = false,
+    this.isRemovingAllDownloads = false,
+    this.pendingRedownloadPreflight,
+    this.pendingRedownloadTier,
+    this.isStartingRedownload = false,
   });
+
+  int get nativeCacheBytes => volatileCacheBytes;
 
   SettingsLoaded copyWith({
     AudioQualitySettings? qualitySettings,
     bool? isOnlineMode,
     bool? isPremiumAccount,
     String? accountCatalogue,
-    int? nativeCacheBytes,
+    int? volatileCacheBytes,
+    int? downloadedBytes,
+    int? freeStorageBytes,
     bool? isClearingCache,
+    bool? isRemovingAllDownloads,
+    BulkRedownloadPreflight? pendingRedownloadPreflight,
+    StreamQualityTier? pendingRedownloadTier,
+    bool clearPendingRedownload = false,
+    bool? isStartingRedownload,
   }) {
     return SettingsLoaded(
-      qualitySettings: qualitySettings ?? this.qualitySettings,
-      isOnlineMode: isOnlineMode ?? this.isOnlineMode,
-      isPremiumAccount: isPremiumAccount ?? this.isPremiumAccount,
-      accountCatalogue: accountCatalogue ?? this.accountCatalogue,
-      nativeCacheBytes: nativeCacheBytes ?? this.nativeCacheBytes,
-      isClearingCache: isClearingCache ?? this.isClearingCache,
+      qualitySettings: switch (qualitySettings) {
+        final value? => value,
+        null => this.qualitySettings,
+      },
+      isOnlineMode: switch (isOnlineMode) {
+        final value? => value,
+        null => this.isOnlineMode,
+      },
+      isPremiumAccount: switch (isPremiumAccount) {
+        final value? => value,
+        null => this.isPremiumAccount,
+      },
+      accountCatalogue: switch (accountCatalogue) {
+        final value? => value,
+        null => this.accountCatalogue,
+      },
+      volatileCacheBytes: switch (volatileCacheBytes) {
+        final value? => value,
+        null => this.volatileCacheBytes,
+      },
+      downloadedBytes: switch (downloadedBytes) {
+        final value? => value,
+        null => this.downloadedBytes,
+      },
+      freeStorageBytes: switch (freeStorageBytes) {
+        final value? => value,
+        null => this.freeStorageBytes,
+      },
+      isClearingCache: switch (isClearingCache) {
+        final value? => value,
+        null => this.isClearingCache,
+      },
+      isRemovingAllDownloads: switch (isRemovingAllDownloads) {
+        final value? => value,
+        null => this.isRemovingAllDownloads,
+      },
+      pendingRedownloadPreflight: clearPendingRedownload
+          ? null
+          : switch (pendingRedownloadPreflight) {
+              final value? => value,
+              null => this.pendingRedownloadPreflight,
+            },
+      pendingRedownloadTier: clearPendingRedownload
+          ? null
+          : switch (pendingRedownloadTier) {
+              final value? => value,
+              null => this.pendingRedownloadTier,
+            },
+      isStartingRedownload: switch (isStartingRedownload) {
+        final value? => value,
+        null => this.isStartingRedownload,
+      },
     );
   }
 
@@ -62,8 +132,14 @@ final class SettingsLoaded extends SettingsState {
         isOnlineMode,
         isPremiumAccount,
         accountCatalogue,
-        nativeCacheBytes,
+        volatileCacheBytes,
+        downloadedBytes,
+        freeStorageBytes,
         isClearingCache,
+        isRemovingAllDownloads,
+        pendingRedownloadPreflight,
+        pendingRedownloadTier,
+        isStartingRedownload,
       ];
 }
 
@@ -72,26 +148,36 @@ class SettingsCubit extends Cubit<SettingsState> {
   final AppModeController _modeController;
   final AuthBloc? _authBloc;
   final NativePlaybackSessionBridge? _sessionBridge;
+  final OfflineAvailabilityRepository? _offlineRepository;
+  final OfflineDownloadManager? _downloadManager;
   final String _fallbackCatalogue;
 
   StreamSubscription<AudioQualitySettings>? _qualitySub;
   StreamSubscription<AuthState>? _authSub;
+  StreamSubscription<NativeStorageStats>? _storageSub;
 
   SettingsCubit({
     required AudioQualityRepository qualityRepository,
     required AppModeController modeController,
     AuthBloc? authBloc,
     NativePlaybackSessionBridge? sessionBridge,
+    OfflineAvailabilityRepository? offlineRepository,
+    OfflineDownloadManager? downloadManager,
     String fallbackCatalogue = 'free',
   })  : _qualityRepository = qualityRepository,
         _modeController = modeController,
         _authBloc = authBloc,
         _sessionBridge = sessionBridge,
+        _offlineRepository = offlineRepository,
+        _downloadManager = downloadManager,
         _fallbackCatalogue = fallbackCatalogue,
         super(const SettingsLoading()) {
     _modeController.addListener(_onModeChanged);
     _qualitySub = _qualityRepository.stream.listen(_onQualityChanged);
     _authSub = _authBloc?.stream.listen((_) => _onAuthChanged());
+    _storageSub = _offlineRepository
+        ?.watchStorageStats()
+        .listen(_onStorageStatsChanged);
   }
 
   Future<void> init() async {
@@ -122,6 +208,44 @@ class SettingsCubit extends Cubit<SettingsState> {
     );
   }
 
+  Future<void> setDownloadQuality(StreamQualityTier tier) async {
+    final current = state;
+    if (current is! SettingsLoaded) return;
+    if (tier == StreamQualityTier.auto) return;
+    if (tier == StreamQualityTier.veryHigh && !current.isPremiumAccount) {
+      return;
+    }
+
+    final previousTier = current.qualitySettings.downloadQuality;
+    await _qualityRepository.update(
+      current.qualitySettings.copyWith(downloadQuality: tier),
+    );
+    if (isClosed) return;
+
+    if (tier.nativeCode > previousTier.nativeCode &&
+        current.downloadedBytes > 0) {
+      final preflight = await _runRedownloadPreflight(tier);
+      if (isClosed || preflight == null || preflight.totalTracks == 0) return;
+      final latest = state;
+      if (latest is SettingsLoaded) {
+        emit(
+          latest.copyWith(
+            pendingRedownloadPreflight: preflight,
+            pendingRedownloadTier: tier,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> setDownloadOverCellular(bool enabled) async {
+    final current = state;
+    if (current is! SettingsLoaded) return;
+    await _qualityRepository.update(
+      current.qualitySettings.copyWith(downloadOverCellular: enabled),
+    );
+  }
+
   Future<void> setAllowAutoAdjust(bool enabled) async {
     final current = state;
     if (current is! SettingsLoaded) return;
@@ -145,17 +269,115 @@ class SettingsCubit extends Cubit<SettingsState> {
   void refreshCacheSize() {
     final current = state;
     if (current is! SettingsLoaded) return;
-    emit(current.copyWith(nativeCacheBytes: _readCacheBytes()));
+    final stats = _readStorageStats();
+    emit(
+      current.copyWith(
+        volatileCacheBytes: stats.volatileBytes,
+        downloadedBytes: stats.lockedBytes,
+        freeStorageBytes: stats.freeBytes,
+      ),
+    );
   }
 
   Future<void> clearAudioCache() async {
     final current = state;
     if (current is! SettingsLoaded || current.isClearingCache) return;
     emit(current.copyWith(isClearingCache: true));
-    _sessionBridge?.clearNativeAudioCache();
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final NativeStorageStats updatedStats;
+    if (_downloadManager case final manager?) {
+      updatedStats = await manager.clearVolatileAudioCache();
+    } else {
+      _sessionBridge?.clearUnlockedAudioCache();
+      updatedStats = _readStorageStats();
+    }
+
     if (isClosed) return;
-    _emitLoaded(quality: current.qualitySettings);
+    final latest = state;
+    if (latest is SettingsLoaded) {
+      emit(
+        latest.copyWith(
+          volatileCacheBytes: updatedStats.volatileBytes,
+          downloadedBytes: updatedStats.lockedBytes,
+          freeStorageBytes: updatedStats.freeBytes,
+          isClearingCache: false,
+        ),
+      );
+    }
+  }
+
+  Future<void> removeAllDownloads() async {
+    final current = state;
+    if (current is! SettingsLoaded || current.isRemovingAllDownloads) return;
+    emit(current.copyWith(isRemovingAllDownloads: true));
+
+    if (_downloadManager case final manager?) {
+      await manager.removeAllDownloads();
+    } else {
+      _sessionBridge?.offlineRemoveAll();
+    }
+
+    if (isClosed) return;
+    final stats = _readStorageStats();
+    final latest = state;
+    if (latest is SettingsLoaded) {
+      emit(
+        latest.copyWith(
+          volatileCacheBytes: stats.volatileBytes,
+          downloadedBytes: stats.lockedBytes,
+          freeStorageBytes: stats.freeBytes,
+          isRemovingAllDownloads: false,
+        ),
+      );
+    }
+  }
+
+  Future<void> confirmBulkRedownload() async {
+    if (isClosed) return;
+    final current = state;
+    if (current is! SettingsLoaded) return;
+    final targetTier = current.pendingRedownloadTier;
+    if (targetTier == null) return;
+
+    emit(
+      current.copyWith(
+        clearPendingRedownload: true,
+        isStartingRedownload: true,
+      ),
+    );
+
+    if (_downloadManager case final manager?) {
+      await manager.startBulkRedownload(targetTier);
+    } else {
+      _sessionBridge?.offlineBulkRedownloadStart(targetTier);
+    }
+
+    if (isClosed) return;
+    final latest = state;
+    if (latest is SettingsLoaded) {
+      emit(latest.copyWith(isStartingRedownload: false));
+    }
+  }
+
+  void dismissBulkRedownload() {
+    if (isClosed) return;
+    final current = state;
+    if (current is! SettingsLoaded) return;
+    emit(current.copyWith(clearPendingRedownload: true));
+  }
+
+  Future<BulkRedownloadPreflight?> _runRedownloadPreflight(
+    StreamQualityTier targetTier,
+  ) async {
+    if (_downloadManager case final manager?) {
+      return manager.preflightBulkRedownload(targetTier);
+    }
+    if (_sessionBridge case final bridge? when bridge.isBridgeActive) {
+      final raw = bridge.offlineBulkRedownloadPreflight(targetTier);
+      if (raw == null || raw.trim().isEmpty) return null;
+      return OfflineNativeEventDto.parsePreflightJson(raw);
+    }
+    return null;
   }
 
   (String catalogue, bool isPremium) _resolveEntitlement() {
@@ -169,21 +391,37 @@ class SettingsCubit extends Cubit<SettingsState> {
     return (resolved, AudioQualitySettings.isPremiumCatalogue(resolved));
   }
 
-  int _readCacheBytes() {
-    return _sessionBridge?.getNativeAudioCacheBytes() ?? 0;
+  NativeStorageStats _readStorageStats() {
+    if (_offlineRepository case final repo?) {
+      return repo.currentSnapshot.storageStats;
+    }
+    if (_sessionBridge case final bridge?) {
+      final stats = bridge.getOfflineStorageStats();
+      return NativeStorageStats(
+        volatileBytes: stats.volatileBytes,
+        lockedBytes: stats.lockedBytes,
+        freeBytes: stats.freeBytes,
+      );
+    }
+    return NativeStorageStats.empty;
   }
 
   void _emitLoaded({AudioQualitySettings? quality}) {
     final (catalogue, isPremium) = _resolveEntitlement();
-    final effectiveSettings = quality ?? _qualityRepository.current;
+    final effectiveSettings = switch (quality) {
+      final q? => q,
+      null => _qualityRepository.current,
+    };
+    final stats = _readStorageStats();
     emit(
       SettingsLoaded(
         qualitySettings: effectiveSettings,
         isOnlineMode: _modeController.isOnlineMode,
         isPremiumAccount: isPremium,
         accountCatalogue: catalogue,
-        nativeCacheBytes: _readCacheBytes(),
-        isClearingCache: false,
+        volatileCacheBytes: stats.volatileBytes,
+        downloadedBytes: stats.lockedBytes,
+        freeStorageBytes: stats.freeBytes,
       ),
     );
   }
@@ -217,11 +455,25 @@ class SettingsCubit extends Cubit<SettingsState> {
     }
   }
 
+  void _onStorageStatsChanged(NativeStorageStats stats) {
+    final current = state;
+    if (current is SettingsLoaded) {
+      emit(
+        current.copyWith(
+          volatileCacheBytes: stats.volatileBytes,
+          downloadedBytes: stats.lockedBytes,
+          freeStorageBytes: stats.freeBytes,
+        ),
+      );
+    }
+  }
+
   @override
   Future<void> close() async {
     _modeController.removeListener(_onModeChanged);
     await _qualitySub?.cancel();
     await _authSub?.cancel();
+    await _storageSub?.cancel();
     return super.close();
   }
 }

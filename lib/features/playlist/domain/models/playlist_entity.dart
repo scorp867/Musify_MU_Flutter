@@ -1,6 +1,9 @@
 library;
 
 import 'package:flutter/foundation.dart';
+
+import 'package:musify_mu/core/offline/domain/entities/offline_states.dart';
+
 import 'playlist_item.dart';
 import 'playlist_metadata.dart';
 import 'sort_order.dart';
@@ -17,6 +20,7 @@ class PlaylistEntity {
   final ProvidedSortOrder sortOrder;
   final bool isShuffled;
   final bool isDownloaded;
+  final OfflineContextState offlineContextState;
 
   const PlaylistEntity({
     required this.metadata,
@@ -28,12 +32,14 @@ class PlaylistEntity {
     this.sortOrder = ProvidedSortOrder.custom,
     this.isShuffled = false,
     this.isDownloaded = false,
+    this.offlineContextState = const OfflineContextNotDownloaded(),
   });
 
   String get uri => metadata.uri;
   String get name => metadata.name;
   String get description => metadata.description;
-  String get ownerName => metadata.ownerName.isNotEmpty ? metadata.ownerName : metadata.ownerUsername;
+  String get ownerName =>
+      metadata.ownerName.isNotEmpty ? metadata.ownerName : metadata.ownerUsername;
   String get ownerAvatarUrl => metadata.ownerAvatarUrl;
   String get pictureUrl => metadata.picture;
   int get followersCount => metadata.followersCount;
@@ -52,17 +58,49 @@ class PlaylistEntity {
     ProvidedSortOrder? sortOrder,
     bool? isShuffled,
     bool? isDownloaded,
+    OfflineContextState? offlineContextState,
   }) {
     return PlaylistEntity(
-      metadata: metadata ?? this.metadata,
-      items: items ?? this.items,
-      totalLength: totalLength ?? this.totalLength,
-      unfilteredLength: unfilteredLength ?? this.unfilteredLength,
-      isLoaded: isLoaded ?? this.isLoaded,
-      hasMore: hasMore ?? this.hasMore,
-      sortOrder: sortOrder ?? this.sortOrder,
-      isShuffled: isShuffled ?? this.isShuffled,
-      isDownloaded: isDownloaded ?? this.isDownloaded,
+      metadata: switch (metadata) {
+        final value? => value,
+        null => this.metadata,
+      },
+      items: switch (items) {
+        final value? => value,
+        null => this.items,
+      },
+      totalLength: switch (totalLength) {
+        final value? => value,
+        null => this.totalLength,
+      },
+      unfilteredLength: switch (unfilteredLength) {
+        final value? => value,
+        null => this.unfilteredLength,
+      },
+      isLoaded: switch (isLoaded) {
+        final value? => value,
+        null => this.isLoaded,
+      },
+      hasMore: switch (hasMore) {
+        final value? => value,
+        null => this.hasMore,
+      },
+      sortOrder: switch (sortOrder) {
+        final value? => value,
+        null => this.sortOrder,
+      },
+      isShuffled: switch (isShuffled) {
+        final value? => value,
+        null => this.isShuffled,
+      },
+      isDownloaded: switch (isDownloaded) {
+        final value? => value,
+        null => this.isDownloaded,
+      },
+      offlineContextState: switch (offlineContextState) {
+        final value? => value,
+        null => this.offlineContextState,
+      },
     );
   }
 
@@ -79,7 +117,8 @@ class PlaylistEntity {
           hasMore == other.hasMore &&
           sortOrder == other.sortOrder &&
           isShuffled == other.isShuffled &&
-          isDownloaded == other.isDownloaded);
+          isDownloaded == other.isDownloaded &&
+          offlineContextState == other.offlineContextState);
 
   @override
   int get hashCode => Object.hash(
@@ -92,6 +131,7 @@ class PlaylistEntity {
         sortOrder,
         isShuffled,
         isDownloaded,
+        offlineContextState,
       );
 
   @override

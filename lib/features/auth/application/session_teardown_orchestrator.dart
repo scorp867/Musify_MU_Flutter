@@ -170,11 +170,16 @@ class SessionTeardownOrchestrator implements SessionTeardownService {
             'purgeOutgoingUserDiskCache',
             () => _cacheManager.purgeUser(normalizedId),
           );
+          await _runStep(
+            'purgeOutgoingUserDownloads',
+            () => _nativePlaybackSessionBridge.purgeUserDownloads(normalizedId),
+          );
         }
       case SessionEndReason.accountSwitching:
       case SessionEndReason.addingAccount:
-        // Intentionally preserve outgoing account in AccountVaultRepository
-        // and keep cache/v2/{outgoingUserId} intact for instant switch-back.
+        // Intentionally preserve outgoing account in AccountVaultRepository,
+        // keep cache/v2/{outgoingUserId}, and preserve native offline download
+        // pins intact for instant switch-back.
         break;
     }
 
@@ -194,6 +199,10 @@ class SessionTeardownOrchestrator implements SessionTeardownService {
     await _runStep(
       'purgeUserDiskCache($trimmed)',
       () => _cacheManager.purgeUser(trimmed),
+    );
+    await _runStep(
+      'purgeUserDownloads($trimmed)',
+      () => _nativePlaybackSessionBridge.purgeUserDownloads(trimmed),
     );
   }
 
