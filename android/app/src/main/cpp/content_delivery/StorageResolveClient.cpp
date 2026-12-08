@@ -1,25 +1,56 @@
 #include "StorageResolveClient.h"
 
 #include "../ProtobufWireHelper.h"
+#include "../network/NativeLog.h"
 
-#include <android/log.h>
 #include <cstdio>
-#include <thread>
+#include <curl/curl.h>
 
 #define SR_LOG_TAG "MusifyStorageResolve"
-#define SR_LOGI(...) __android_log_print(ANDROID_LOG_INFO, SR_LOG_TAG, __VA_ARGS__)
-#define SR_LOGW(...) __android_log_print(ANDROID_LOG_WARN, SR_LOG_TAG, __VA_ARGS__)
+#define SR_LOGI(...) \
+    ::spotify::network::native_log_print(ANDROID_LOG_INFO, SR_LOG_TAG, "[STORAGE-RESOLVE] ", __VA_ARGS__)
+#define SR_LOGW(...) \
+    ::spotify::network::native_log_print(ANDROID_LOG_WARN, SR_LOG_TAG, "[STORAGE-RESOLVE] ", __VA_ARGS__)
 
 namespace spotify::content_delivery {
 
 namespace {
+
 constexpr const char* kPrimarySpclient = "https://gae2-spclient.spotify.com";
 constexpr const char* kFallbackSpclient = "https://spclient.wg.spotify.com";
 constexpr auto kCdnUrlTtl = std::chrono::minutes(45);
+
+bool isCurlTlsCode(int32_t curl_code) noexcept {
+    switch (curl_code) {
+        case CURLE_SSL_CONNECT_ERROR:
+        case CURLE_PEER_FAILED_VERIFICATION:
+        case CURLE_SSL_CERTPROBLEM:
+        case CURLE_SSL_CIPHER:
+        case CURLE_SSL_CACERT_BADFILE:
+        case CURLE_SSL_PINNEDPUBKEYNOTMATCH:
+        case CURLE_SSL_INVALIDCERTSTATUS:
+        case CURLE_SSL_ISSUER_ERROR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::string makeCacheKey(int32_t format_code, const std::string& file_id_hex) {
+    return std::to_string(format_code) + ":" + file_id_hex;
+}
+
 } // namespace
 
-StorageResolveClient::StorageResolveClient(network::NativeHttpClient& http_client)
-    : http_client_(http_client) {}
+StorageResolveClient::StorageResolveClient(
+    network::NativeHttpClient& http_client,
+    std::vector<std::string> base_urls)
+    : http_client_(http_client),
+      base_urls_(std::move(base_urls)) {
+    if (base_urls_.empty()) {
+        base_urls_ = {kPrimarySpclient, kFallbackSpclient};
+    }
+}
 
 void StorageResolveClient::clearCache() {
     size_t evicted = 0;
@@ -27,10 +58,41 @@ void StorageResolveClient::clearCache() {
         std::lock_guard<std::mutex> lock(mutex_);
         evicted = cache_.size();
         cache_.clear();
+        key_invalidation_gen_.clear();
         cache_generation_.fetch_add(1, std::memory_order_acq_rel);
     }
+    retry_cv_.notify_all();
     network::NativeTrafficController::instance().cancelByTagPrefix("storage:");
     SR_LOGI("Cleared StorageResolveClient RAM cache (%zu entries evicted)", evicted);
+}
+
+void StorageResolveClient::invalidate(int32_t format_code, const std::string& file_id_hex) {
+    if (file_id_hex.empty() || format_code < 0) return;
+    const std::string cache_key = makeCacheKey(format_code, file_id_hex);
+    bool erased = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        erased = cache_.erase(cache_key) > 0;
+        key_invalidation_gen_[cache_key] += 1;
+    }
+    if (erased) {
+        SR_LOGI("Invalidated cached CDN URLs for key=%s", cache_key.c_str());
+    }
+}
+
+void StorageResolveClient::invalidateFileId(const std::string& file_id_hex) {
+    if (file_id_hex.empty()) return;
+    const std::string suffix = ":" + file_id_hex;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = cache_.begin(); it != cache_.end();) {
+        if (it->first.size() >= suffix.size() &&
+            it->first.compare(it->first.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            key_invalidation_gen_[it->first] += 1;
+            it = cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 StorageResolveResult StorageResolveClient::tryGetCached(
@@ -41,7 +103,7 @@ StorageResolveResult StorageResolveClient::tryGetCached(
         return result;
     }
 
-    const std::string cache_key = std::to_string(format_code) + ":" + file_id_hex;
+    const std::string cache_key = makeCacheKey(format_code, file_id_hex);
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = cache_.find(cache_key);
@@ -60,13 +122,32 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
     int32_t format_code,
     const std::string& file_id_hex,
     network::AcquisitionIntent intent,
-    const network::CancelPredicate& cancel_pred) {
-    StorageResolveResult result = tryGetCached(format_code, file_id_hex);
-    if (result.isResolved() || file_id_hex.empty() || format_code < 0) {
+    const network::CancelPredicate& cancel_pred,
+    bool force_refresh) {
+    StorageResolveResult result;
+    if (file_id_hex.empty() || format_code < 0) {
         return result;
     }
 
-    const std::string cache_key = std::to_string(format_code) + ":" + file_id_hex;
+    if (force_refresh) {
+        invalidate(format_code, file_id_hex);
+    } else {
+        result = tryGetCached(format_code, file_id_hex);
+        if (result.isResolved()) {
+            return result;
+        }
+    }
+
+    const std::string cache_key = makeCacheKey(format_code, file_id_hex);
+    uint64_t start_key_inval_gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = key_invalidation_gen_.find(cache_key);
+        if (it != key_invalidation_gen_.end()) {
+            start_key_inval_gen = it->second;
+        }
+    }
+
     const char* mode = (intent == network::AcquisitionIntent::BackgroundPrefetch)
         ? "interactive_prefetch"
         : "interactive";
@@ -83,10 +164,7 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
         (intent == network::AcquisitionIntent::BackgroundPrefetch)
             ? network::RequestPriority::P3_BackgroundBatch
             : network::RequestPriority::P1_PlaybackSetup;
-    const network::OfflinePolicy offline_policy =
-        (intent == network::AcquisitionIntent::InteractivePlayback)
-            ? network::OfflinePolicy::WaitForOnline
-            : network::OfflinePolicy::FailFastOffline;
+    const network::OfflinePolicy offline_policy = network::OfflinePolicy::FailFastOffline;
     const std::string tag = "storage:" + file_id_hex;
 
     const uint64_t start_generation = cache_generation_.load(std::memory_order_acquire);
@@ -96,7 +174,7 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
                    (cancel_pred && cancel_pred());
         };
 
-    constexpr int kMaxInteractiveAttempts = 3;
+    constexpr int kMaxInteractiveAttempts = 2;
     int interactive_attempts = 0;
 
     while (!effective_cancel_pred()) {
@@ -107,27 +185,54 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
             nullptr,
             effective_cancel_pred);
         if (!permit) {
+            if (effective_cancel_pred()) {
+                result.status = StorageResolveStatus::Canceled;
+                result.error_message = "Storage resolve canceled";
+            } else if (!network::NativeTrafficController::instance().isOnline()) {
+                result.status = StorageResolveStatus::Offline;
+                result.error_message = "Device is offline";
+            }
             return result;
         }
 
-        // Re-check RAM cache in case a concurrent caller resolved the same fileId while waiting.
-        result = tryGetCached(format_code, file_id_hex);
-        if (result.isResolved()) {
-            permit.complete(network::TransferOutcome::Success);
-            return result;
+        // Re-check RAM cache in case a concurrent caller resolved the same fileId while waiting
+        // (and after any force_refresh invalidation).
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            uint64_t cur_key_gen = 0;
+            if (auto git = key_invalidation_gen_.find(cache_key); git != key_invalidation_gen_.end()) {
+                cur_key_gen = git->second;
+            }
+            if (cur_key_gen == start_key_inval_gen) {
+                auto it = cache_.find(cache_key);
+                if (it != cache_.end() &&
+                    it->second.expires_at > std::chrono::steady_clock::now() &&
+                    !it->second.cdn_urls.empty()) {
+                    permit.complete(network::TransferOutcome::Success);
+                    result.status = StorageResolveStatus::Resolved;
+                    result.cdn_urls = it->second.cdn_urls;
+                    return result;
+                }
+            } else {
+                start_key_inval_gen = cur_key_gen;
+            }
         }
 
         network::TransferOutcome batch_outcome = network::TransferOutcome::TransportFailure;
         bool saw_unrecoverable_http = false;
         bool saw_rate_limited = false;
-        const char* hosts[2] = {kPrimarySpclient, kFallbackSpclient};
+        StorageResolveResult last_err;
 
-        for (const char* host : hosts) {
+        for (const std::string& host : base_urls_) {
             if (effective_cancel_pred()) {
-                permit.complete(network::TransferOutcome::TransportFailure);
+                permit.complete(network::TransferOutcome::Canceled);
+                result.status = StorageResolveStatus::Canceled;
+                result.error_message = "Storage resolve canceled";
                 return result;
             }
             if (!network::NativeHttpClient::hasActiveNetworkRoute()) {
+                last_err.status = StorageResolveStatus::Offline;
+                last_err.error_message = "No active network route";
                 break;
             }
 
@@ -135,13 +240,41 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
             const auto resp = http_client_.get(
                 url,
                 {{"Accept", "application/x-protobuf"}},
+                3500,
                 6000,
-                10000,
                 true,
                 effective_cancel_pred);
 
+            if (effective_cancel_pred()) {
+                permit.complete(network::TransferOutcome::Canceled);
+                result.status = StorageResolveStatus::Canceled;
+                result.error_message = "Storage resolve canceled";
+                return result;
+            }
+
             if (resp.transport_ok) {
                 batch_outcome = network::TransferOutcome::Success;
+            }
+
+            if (!resp.transport_ok) {
+                last_err.http_status = resp.status_code;
+                last_err.curl_code = resp.curl_code;
+                last_err.error_message = resp.error_message;
+                if (isCurlTlsCode(resp.curl_code)) {
+                    last_err.status = StorageResolveStatus::TlsError;
+                    saw_unrecoverable_http = true;
+                    break;
+                }
+                if (resp.curl_code == CURLE_OPERATION_TIMEDOUT) {
+                    last_err.status = StorageResolveStatus::Timeout;
+                    batch_outcome = network::TransferOutcome::TimedOut;
+                } else if (!network::NativeHttpClient::hasActiveNetworkRoute()) {
+                    last_err.status = StorageResolveStatus::Offline;
+                    break;
+                } else {
+                    last_err.status = StorageResolveStatus::NetworkError;
+                }
+                continue;
             }
 
             if (!resp.isSuccess() || resp.body.empty()) {
@@ -149,19 +282,36 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
                 SR_LOGW("storage-resolve HTTP %d (retry_after=%s) from %s for %s",
                         resp.status_code,
                         retry_after.empty() ? "-" : retry_after.c_str(),
-                        host,
+                        host.c_str(),
                         file_id_hex.c_str());
+                last_err.http_status = resp.status_code;
+                last_err.error_message = "storage-resolve HTTP " + std::to_string(resp.status_code);
                 if (resp.status_code == 429) {
                     saw_rate_limited = true;
+                    last_err.status = StorageResolveStatus::RateLimited;
                     break;
                 }
-                if (resp.status_code == 400 ||
-                    resp.status_code == 401 ||
-                    resp.status_code == 403 ||
-                    resp.status_code == 404) {
+                if (resp.status_code == 403) {
                     saw_unrecoverable_http = true;
+                    last_err.status = StorageResolveStatus::Restricted;
                     break;
                 }
+                if (resp.status_code == 404 || resp.status_code == 410) {
+                    saw_unrecoverable_http = true;
+                    last_err.status = StorageResolveStatus::NotFound;
+                    break;
+                }
+                if (resp.status_code == 401) {
+                    saw_unrecoverable_http = true;
+                    last_err.status = StorageResolveStatus::AuthError;
+                    break;
+                }
+                if (resp.status_code == 400) {
+                    saw_unrecoverable_http = true;
+                    last_err.status = StorageResolveStatus::Unresolved;
+                    break;
+                }
+                last_err.status = StorageResolveStatus::Unresolved;
                 continue;
             }
 
@@ -175,6 +325,8 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
             }
 
             if (parsed.isRestricted()) {
+                parsed.http_status = resp.status_code;
+                parsed.error_message = "Spotify storage-resolve restricted";
                 permit.complete(network::TransferOutcome::Success);
                 return parsed;
             }
@@ -183,9 +335,14 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
                 bool stale_after_reset = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
+                    uint64_t cur_key_gen = 0;
+                    if (auto git = key_invalidation_gen_.find(cache_key);
+                        git != key_invalidation_gen_.end()) {
+                        cur_key_gen = git->second;
+                    }
                     if (cache_generation_.load(std::memory_order_acquire) != start_generation) {
                         stale_after_reset = true;
-                    } else {
+                    } else if (cur_key_gen == start_key_inval_gen) {
                         if (cache_.size() > 512) {
                             cache_.clear();
                         }
@@ -197,8 +354,11 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
                 }
                 permit.complete(network::TransferOutcome::Success);
                 if (stale_after_reset) {
-                    return StorageResolveResult{};
+                    StorageResolveResult canceled;
+                    canceled.status = StorageResolveStatus::Canceled;
+                    return canceled;
                 }
+                parsed.http_status = resp.status_code;
                 SR_LOGI("Resolved %zu CDN URLs for fileId=%s (format=%d)",
                         parsed.cdn_urls.size(),
                         file_id_hex.c_str(),
@@ -208,6 +368,7 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
         }
 
         permit.complete(batch_outcome);
+        result = last_err;
 
         if (saw_rate_limited) {
             result.status = StorageResolveStatus::RateLimited;
@@ -217,28 +378,31 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
             break;
         }
         if (effective_cancel_pred()) {
-            break;
+            result.status = StorageResolveStatus::Canceled;
+            return result;
         }
 
         if (!network::NativeHttpClient::hasActiveNetworkRoute()) {
-            if (!network::NativeTrafficController::instance().waitForOnline(nullptr, effective_cancel_pred)) {
-                break;
+            result.status = StorageResolveStatus::Offline;
+            if (result.error_message.empty()) {
+                result.error_message = "No active network route";
             }
-            continue;
+            break;
         }
 
         if (++interactive_attempts >= kMaxInteractiveAttempts) {
             break;
         }
 
-        for (int slice = 0; slice < 6; ++slice) {
-            if (effective_cancel_pred()) {
-                return result;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
-        }
+        std::unique_lock<std::mutex> lock(mutex_);
+        retry_cv_.wait_for(lock, std::chrono::milliseconds(150), [&]() {
+            return effective_cancel_pred();
+        });
     }
 
+    if (effective_cancel_pred() && !result.isResolved()) {
+        result.status = StorageResolveStatus::Canceled;
+    }
     return result;
 }
 
@@ -295,6 +459,38 @@ bool StorageResolveClient::parseJsonFallback(
         return false;
     }
 
+    auto parseHex4 = [](const char* p, uint32_t& code_out) -> bool {
+        uint32_t val = 0;
+        for (int k = 0; k < 4; ++k) {
+            const char c = p[k];
+            uint32_t nib = 0;
+            if (c >= '0' && c <= '9') nib = static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') nib = static_cast<uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') nib = static_cast<uint32_t>(c - 'A' + 10);
+            else return false;
+            val = (val << 4) | nib;
+        }
+        code_out = val;
+        return true;
+    };
+    auto appendUtf8 = [](std::string& dst, uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            dst.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            dst.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            dst.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            dst.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            dst.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    };
+
     size_t pos = bracket_start + 1;
     while (pos < bracket_end) {
         const size_t q1 = text.find('"', pos);
@@ -303,7 +499,37 @@ bool StorageResolveClient::parseJsonFallback(
         size_t i = q1 + 1;
         while (i < bracket_end) {
             if (text[i] == '\\' && i + 1 < bracket_end) {
-                url.push_back(text[i + 1]);
+                const char esc = text[i + 1];
+                if (esc == 'u' && i + 5 < bracket_end) {
+                    uint32_t u1 = 0;
+                    if (parseHex4(&text[i + 2], u1)) {
+                        i += 6;
+                        if (u1 >= 0xD800u && u1 <= 0xDBFFu &&
+                            i + 5 < bracket_end && text[i] == '\\' && text[i + 1] == 'u') {
+                            uint32_t u2 = 0;
+                            if (parseHex4(&text[i + 2], u2) && u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                                const uint32_t cp =
+                                    0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                                appendUtf8(url, cp);
+                                i += 6;
+                                continue;
+                            }
+                        }
+                        appendUtf8(url, u1);
+                        continue;
+                    }
+                }
+                switch (esc) {
+                    case '"':  url.push_back('"'); break;
+                    case '\\': url.push_back('\\'); break;
+                    case '/':  url.push_back('/'); break;
+                    case 'b':  url.push_back('\b'); break;
+                    case 'f':  url.push_back('\f'); break;
+                    case 'n':  url.push_back('\n'); break;
+                    case 'r':  url.push_back('\r'); break;
+                    case 't':  url.push_back('\t'); break;
+                    default:   url.push_back(esc); break;
+                }
                 i += 2;
                 continue;
             }

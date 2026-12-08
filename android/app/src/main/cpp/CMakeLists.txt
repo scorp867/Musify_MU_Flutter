@@ -62,7 +62,33 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(curl)
 
-foreach(_third_party_target IN ITEMS mbedtls mbedx509 mbedcrypto libcurl libcurl_object libcurl_static curlu)
+# -----------------------------------------------------------------------------
+# Third-party Ogg + Vorbis codec stack (libogg 1.3.5 + libvorbis 1.3.7, static)
+# -----------------------------------------------------------------------------
+set(INSTALL_DOCS OFF CACHE BOOL "" FORCE)
+set(INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(INSTALL_CMAKE_PACKAGE_MODULE OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    ogg
+    URL https://github.com/xiph/ogg/releases/download/v1.3.5/libogg-1.3.5.tar.xz
+)
+FetchContent_MakeAvailable(ogg)
+
+set(OGG_INCLUDE_DIR "${ogg_SOURCE_DIR}/include" CACHE PATH "" FORCE)
+set(OGG_LIBRARY ogg CACHE STRING "" FORCE)
+set(OGG_FOUND TRUE CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    vorbis
+    URL https://github.com/xiph/vorbis/releases/download/v1.3.7/libvorbis-1.3.7.tar.xz
+)
+FetchContent_MakeAvailable(vorbis)
+
+foreach(_third_party_target IN ITEMS
+    mbedtls mbedx509 mbedcrypto
+    libcurl libcurl_object libcurl_static curlu
+    ogg vorbis vorbisenc vorbisfile)
     if(TARGET ${_third_party_target})
         get_target_property(_aliased_target ${_third_party_target} ALIASED_TARGET)
         get_target_property(_target_type ${_third_party_target} TYPE)
@@ -76,6 +102,9 @@ set(DART_SDK_INCLUDE "$ENV{HOME}/development/flutter/bin/cache/dart-sdk/include"
 
 add_library(musify_audio SHARED
     DataSource.cpp
+    OggVorbisDecoder.cpp
+    AudioResampler.cpp
+    SonicTimeStretcher.cpp
     NativeDecoder.cpp
     AudioEngine.cpp
     ContextProcessor.cpp
@@ -99,6 +128,7 @@ add_library(musify_audio SHARED
     crypto/keymachine/NamedOperators.cpp
     crypto/keymachine/Operator.cpp
     crypto/keymachine/StageOperators.cpp
+    streamer/UserAudioQualityPolicy.cpp
     streamer/FileStreamerImpl.cpp
     rendering/CoreAudioTrackPlayer.cpp
     rendering/AudioTrackPlayer.cpp
@@ -151,6 +181,8 @@ target_link_libraries(musify_audio PRIVATE
     mbedtls
     mbedx509
     mbedcrypto
+    vorbis
+    ogg
     ZLIB::ZLIB
     oboe::oboe
     ${LOG_LIB}

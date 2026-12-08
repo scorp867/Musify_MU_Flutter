@@ -30,6 +30,10 @@
 #include <utility>
 #include <vector>
 
+namespace spotify::cache {
+class DiskCache;
+}
+
 namespace spotify::metadata {
 
 struct AudioFileDescriptor {
@@ -107,6 +111,8 @@ public:
     using MetadataChangedCallback = std::function<void(const std::string& uri, const TrackInfo& info)>;
     using MetadataBatchChangedCallback =
         std::function<void(const std::vector<std::pair<std::string, TrackInfo>>& updates)>;
+    using ResolutionFailedCallback =
+        std::function<void(const std::string& uri, int32_t error_code, const std::string& message)>;
     using PostTransportFn = std::function<network::HttpResponse(
         const std::string& url,
         const std::vector<uint8_t>& body,
@@ -114,9 +120,11 @@ public:
         const std::vector<std::pair<std::string, std::string>>& extra_headers)>;
 
     TrackInfoProvider(network::AuthSessionStore& auth_store,
-                      network::NativeHttpClient& http_client);
+                      network::NativeHttpClient& http_client,
+                      cache::DiskCache* disk_cache = nullptr);
     TrackInfoProvider(network::AuthSessionStore& auth_store,
-                      PostTransportFn post_transport_fn);
+                      PostTransportFn post_transport_fn,
+                      cache::DiskCache* disk_cache = nullptr);
     ~TrackInfoProvider();
 
     TrackInfoProvider(const TrackInfoProvider&) = delete;
@@ -157,6 +165,9 @@ public:
     int32_t addBatchListener(MetadataBatchChangedCallback callback);
     void removeBatchListener(int32_t listener_id);
 
+    int32_t addFailureListener(ResolutionFailedCallback callback);
+    void removeFailureListener(int32_t listener_id);
+
 private:
     enum class BatchFetchResult : uint8_t {
         Completed = 0,
@@ -181,6 +192,8 @@ private:
                               size_t payload_len,
                               TrackInfo& out_snapshot);
     void notifyBatch(const std::vector<std::pair<std::string, TrackInfo>>& updates);
+    void notifyFailure(const std::string& uri, int32_t error_code, const std::string& message);
+    void persistTrackInfo(const TrackInfo& info) const;
 
     static bool parseTrackV4Wire(const uint8_t* data, size_t len, TrackInfo& target);
     static bool parseEpisodeV4Wire(const uint8_t* data, size_t len, TrackInfo& target);
@@ -193,14 +206,16 @@ private:
     network::AuthSessionStore& auth_store_;
     network::NativeHttpClient* http_client_{nullptr};
     PostTransportFn post_transport_fn_;
+    cache::DiskCache* disk_cache_{nullptr};
 
     mutable std::mutex mutex_;
     std::string spclient_base_url_{kDefaultSpclientBaseUrl};
-    std::unordered_map<std::string, TrackInfo> store_;
+    mutable std::unordered_map<std::string, TrackInfo> store_;
     std::deque<std::string> interactive_queue_;
     std::deque<std::string> prefetch_queue_;
     std::unordered_set<std::string> queued_or_inflight_;
     std::unordered_set<std::string> promoted_while_inflight_;
+    std::unordered_map<std::string, int> interactive_retry_counts_;
     std::condition_variable worker_cv_;
     std::atomic<uint64_t> cache_generation_{0};
     std::atomic<bool> stop_worker_{false};
@@ -210,6 +225,7 @@ private:
     int32_t next_listener_id_{1};
     std::unordered_map<int32_t, MetadataChangedCallback> listeners_;
     std::unordered_map<int32_t, MetadataBatchChangedCallback> batch_listeners_;
+    std::unordered_map<int32_t, ResolutionFailedCallback> failure_listeners_;
 };
 
 } // namespace spotify::metadata

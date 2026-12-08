@@ -24,13 +24,15 @@ export 'kodiak_disk_cache_data.dart';
 class KodiakDiskCache {
   static const _fileName = 'kodiak_extensions.bin';
   static const _legacyJsonFileName = 'kodiak_traits.json';
-  static const _policy = CachePolicy.standard;
+  static const _policy = CachePolicy.durable;
 
   final AppCacheManager _cacheManager;
   Timer? _saveDebounceTimer;
 
   KodiakDiskCache({required AppCacheManager cacheManager})
     : _cacheManager = cacheManager;
+
+  bool get hasActiveUser => _cacheManager.hasUser;
 
   Future<File?> _getCacheFile() async {
     if (!_cacheManager.hasUser) return null;
@@ -186,7 +188,7 @@ class KodiakDiskCache {
     final resolvedSnapshot = <String, Set<int>>{
       for (final e in resolvedKinds.entries) e.key: Set<int>.of(e.value),
     };
-    _saveDebounceTimer = Timer(const Duration(seconds: 2), () {
+    _saveDebounceTimer = Timer(const Duration(milliseconds: 500), () {
       save(rawPayloads: rawSnapshot, resolvedKinds: resolvedSnapshot);
     });
   }

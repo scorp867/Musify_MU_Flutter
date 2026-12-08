@@ -1225,15 +1225,28 @@ PlayerState ConnectSubsystem::build_connect_player_state(
 
     // 1:1 with liborbit `0x10d7f00..0x10d8078` (`playback_quality` tag 32) & `0xdc1770` (`suppressions` tag 18):
     ps.suppressions = Suppressions{};
-    ps.playback_quality = PlaybackQuality{
-        .bitrate_level = BitrateLevel::BITRATE_LEVEL_VERY_HIGH,
-        .strategy = BitrateStrategy::BITRATE_STRATEGY_BEST_MATCHING,
-        .target_bitrate_level = BitrateLevel::BITRATE_LEVEL_VERY_HIGH,
-        .target_bitrate_available = true,
-        .hifi_status = HiFiStatus::HIFI_STATUS_NONE,
-        .highest_available_quality = BitrateLevel::BITRATE_LEVEL_VERY_HIGH,
-        .file_origin = FileOrigin::FILE_ORIGIN_INTERNAL,
-    };
+    if (snapshot.playback_quality.present) {
+        ps.playback_quality = PlaybackQuality{
+            .bitrate_level = static_cast<BitrateLevel>(snapshot.playback_quality.bitrate_level),
+            .strategy = static_cast<BitrateStrategy>(snapshot.playback_quality.strategy),
+            .target_bitrate_level = static_cast<BitrateLevel>(snapshot.playback_quality.target_bitrate_level),
+            .target_bitrate_available = snapshot.playback_quality.target_bitrate_available,
+            .hifi_status = static_cast<HiFiStatus>(snapshot.playback_quality.hifi_status),
+            .highest_available_quality =
+                static_cast<BitrateLevel>(snapshot.playback_quality.highest_available_quality),
+            .file_origin = static_cast<FileOrigin>(snapshot.playback_quality.file_origin),
+        };
+    } else {
+        ps.playback_quality = PlaybackQuality{
+            .bitrate_level = BitrateLevel::BITRATE_LEVEL_HIGH,
+            .strategy = BitrateStrategy::BITRATE_STRATEGY_BEST_MATCHING,
+            .target_bitrate_level = BitrateLevel::BITRATE_LEVEL_HIGH,
+            .target_bitrate_available = true,
+            .hifi_status = HiFiStatus::HIFI_STATUS_NONE,
+            .highest_available_quality = BitrateLevel::BITRATE_LEVEL_HIGH,
+            .file_origin = FileOrigin::FILE_ORIGIN_INTERNAL,
+        };
+    }
 
     if (snapshot.sleep_timer.mode ==
             player::ContextPlayerImpl::SleepTimerMode::kDuration &&

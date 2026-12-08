@@ -2,6 +2,7 @@
 
 #include "TrackPlayer.h"
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -15,7 +16,7 @@ class RoutingTrackPlayer final : public TrackPlayer {
 public:
     RoutingTrackPlayer(std::vector<std::shared_ptr<TrackPlayer>> players,
                        std::shared_ptr<TrackPlayer> fallback_player);
-    ~RoutingTrackPlayer() override = default;
+    ~RoutingTrackPlayer() override;
 
     RoutingTrackPlayer(const RoutingTrackPlayer&) = delete;
     RoutingTrackPlayer& operator=(const RoutingTrackPlayer&) = delete;
@@ -45,16 +46,30 @@ public:
     [[nodiscard]] bool isPlaying() const override;
     [[nodiscard]] StartReason getLastStartReason() const override;
     void injectLastStartReason(StartReason reason) override;
+    void setCommandSequence(uint64_t command_seq) override;
+    void invalidateNext() override;
 
 private:
+    struct CallbackDispatcher {
+        std::mutex mutex;
+        bool alive{true};
+        TrackPlayerCallbacks callbacks;
+        const TrackPlayer* active_player{nullptr};
+        const TrackPlayer* stopping_player{nullptr};
+        uint64_t command_seq{0};
+    };
+
+    [[nodiscard]] TrackPlayerCallbacks makeChildCallbacks(const TrackPlayer* child) const;
     [[nodiscard]] std::shared_ptr<TrackPlayer> selectPlayer(const context_view::Entry& track) const;
     [[nodiscard]] std::shared_ptr<TrackPlayer> activePlayer() const;
 
     std::vector<std::shared_ptr<TrackPlayer>> players_;
     std::shared_ptr<TrackPlayer> fallback_player_;
+    std::shared_ptr<CallbackDispatcher> dispatcher_;
     mutable std::mutex mutex_;
     std::shared_ptr<TrackPlayer> active_player_;
     StartReason last_start_reason_{StartReason::PlayCommand};
+    uint64_t pending_command_seq_{0};
 };
 
 } // namespace spotify::player::rendering

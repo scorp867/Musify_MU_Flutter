@@ -152,8 +152,8 @@ class _PlayerSeekBarState extends State<PlayerSeekBar>
                 },
                 onChangeEnd: (val) {
                   final target = Duration(milliseconds: val.round());
-                  widget.onDragPositionChanged(null);
                   widget.onSeek?.call(target);
+                  widget.onDragPositionChanged(null);
                 },
               ),
             );

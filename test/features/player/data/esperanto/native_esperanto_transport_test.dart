@@ -14,6 +14,8 @@ import 'package:musify_mu/features/connect/data/proto/es_connect_messages.pb.dar
 import 'package:musify_mu/features/connect/data/proto/es_dodos_messages.pb.dart';
 import 'package:musify_mu/features/connect/data/proto/es_volume_messages.pb.dart';
 import 'package:musify_mu/features/player/data/esperanto/native_esperanto_transport.dart';
+import 'package:musify_mu/features/player/data/esperanto/proto/es_response_with_reasons.pb.dart';
+import 'package:musify_mu/features/player/data/esperanto/proto/es_session_response.pb.dart';
 
 class _FakeEngine extends Fake implements MusifyNativeAudioEngine {
   _FakeEngine(this._handle);
@@ -66,6 +68,8 @@ class _FakeFfiBindings extends Fake implements MusifyFfiBindings {
   int connectStopCalls = 0;
 
   SendPort? rpcReplySendPort;
+  SendPort? cpiRpcReplySendPort;
+  int cpiBecomingNoisyCalls = 0;
 
   final Pointer<Void> cpiHandle = Pointer<Void>.fromAddress(0x11110);
   final Pointer<Void> connectHandle = Pointer<Void>.fromAddress(0x22220);
@@ -225,6 +229,48 @@ class _FakeFfiBindings extends Fake implements MusifyFfiBindings {
   }
 
   @override
+  int cpiHandleCommandAsync(
+    Pointer<Void> h,
+    Pointer<Utf8> method,
+    Pointer<Uint8> payload,
+    int payloadLen,
+    int requestId,
+    int replyPort,
+  ) {
+    expect(h, equals(cpiHandle));
+    expect(replyPort, isNonZero);
+    final methodName = method.toDartString();
+    final copied = payload != nullptr && payloadLen > 0
+        ? Uint8List.fromList(payload.asTypedList(payloadLen))
+        : Uint8List(0);
+    serviceCalls.add(_RecordedCall('ContextPlayer', methodName, copied));
+
+    final fn = handler;
+    final res = fn != null
+        ? fn('ContextPlayer', methodName, copied)
+        : _MockNativeResponse(
+            0,
+            methodName == 'PreparePlay'
+                ? (SessionResponse()..sessionId = 'sess-default').writeToBuffer()
+                : (ResponseWithReasons()..error = ResponseWithReasons_Error.OK)
+                    .writeToBuffer(),
+          );
+    final port = cpiRpcReplySendPort;
+    if (port != null) {
+      scheduleMicrotask(() {
+        port.send(<Object?>[requestId, res.status, res.bytes]);
+      });
+    }
+    return 0;
+  }
+
+  @override
+  void cpiNotifyBecomingNoisy(Pointer<Void> h) {
+    expect(h, equals(cpiHandle));
+    cpiBecomingNoisyCalls++;
+  }
+
+  @override
   int connectCallAsync(
     Pointer<Void> h,
     int serviceId,
@@ -363,6 +409,7 @@ NativeEsperantoTransport _createTransport(
 ) {
   final transport = NativeEsperantoTransport(engine, ffi: ffi);
   ffi.rpcReplySendPort = transport.connectRpcReplySendPort;
+  ffi.cpiRpcReplySendPort = transport.cpiRpcReplySendPort;
   return transport;
 }
 
@@ -438,6 +485,13 @@ void main() {
             StatusResponse(status: Status.OK).writeToBuffer(),
           );
         }
+        if (service == 'ContextPlayer' && method == 'Pause') {
+          return _MockNativeResponse(
+            0,
+            (ResponseWithReasons()..error = ResponseWithReasons_Error.OK)
+                .writeToBuffer(),
+          );
+        }
         return _MockNativeResponse(5, Uint8List(0));
       };
 
@@ -479,10 +533,14 @@ void main() {
       );
       expect(StatusResponse.fromBuffer(dodoOut).status, equals(Status.OK));
 
-      await transport.callSingle(
+      final pauseBytes = await transport.callSingle(
         NativeEsperantoTransport.contextPlayerService,
         'Pause',
         Uint8List.fromList([1, 2, 3]),
+      );
+      expect(
+        ResponseWithReasons.fromBuffer(pauseBytes).error,
+        equals(ResponseWithReasons_Error.OK),
       );
       expect(
         ffi.serviceCalls.any(
@@ -1289,6 +1347,78 @@ void main() {
         equals(-1),
       );
       expect(ffi.freedAddresses, equals(ffi.allocatedAddresses));
+    });
+
+    test('dispatches ContextPlayer commands asynchronously with real protobuf payloads and aborts cleanly on destroy/invalidate', () async {
+      final engine = getEngine();
+      final ffi = getFfi();
+      ffi.handler = (service, method, payload) {
+        if (service == 'ContextPlayer' && method == 'PreparePlay') {
+          return _MockNativeResponse(
+            0,
+            (SessionResponse()..sessionId = 'async-sess-42').writeToBuffer(),
+          );
+        }
+        if (service == 'ContextPlayer' && method == 'SetQueue') {
+          return _MockNativeResponse(
+            0,
+            (ResponseWithReasons()
+                  ..error = ResponseWithReasons_Error.FAILED
+                  ..reasons = 'QUEUE_REVISION_MISMATCH')
+                .writeToBuffer(),
+          );
+        }
+        if (service == 'ContextPlayer' && method == 'Resume') {
+          return _MockNativeResponse(
+            0,
+            (ResponseWithReasons()
+                  ..error = ResponseWithReasons_Error.RESTRICTED
+                  ..reasons = 'RESTRICTED_NO_PAUSE')
+                .writeToBuffer(),
+          );
+        }
+        return _MockNativeResponse(0, Uint8List(0));
+      };
+
+      final transport = _createTransport(engine, ffi);
+      addTearDown(transport.destroy);
+
+      final sessionBytes = await transport.callSingle(
+        NativeEsperantoTransport.contextPlayerService,
+        'PreparePlay',
+        Uint8List(0),
+      );
+      expect(SessionResponse.fromBuffer(sessionBytes).sessionId, equals('async-sess-42'));
+
+      final setQueueBytes = await transport.callSingle(
+        NativeEsperantoTransport.contextPlayerService,
+        'SetQueue',
+        Uint8List.fromList([7, 8]),
+      );
+      final setQueueResp = ResponseWithReasons.fromBuffer(setQueueBytes);
+      expect(setQueueResp.error, equals(ResponseWithReasons_Error.FAILED));
+      expect(setQueueResp.reasons, equals('QUEUE_REVISION_MISMATCH'));
+
+      final resumeBytes = await transport.callSingle(
+        NativeEsperantoTransport.contextPlayerService,
+        'Resume',
+        Uint8List(0),
+      );
+      final resumeResp = ResponseWithReasons.fromBuffer(resumeBytes);
+      expect(resumeResp.error, equals(ResponseWithReasons_Error.RESTRICTED));
+
+      transport.notifyBecomingNoisy();
+      expect(ffi.cpiBecomingNoisyCalls, equals(1));
+
+      // Verify pending async ContextPlayer calls fail with StateError when invalidated.
+      ffi.cpiRpcReplySendPort = null;
+      final inflight = transport.callSingle(
+        NativeEsperantoTransport.contextPlayerService,
+        'Pause',
+        Uint8List(0),
+      );
+      transport.invalidate();
+      await expectLater(inflight, throwsStateError);
     });
   });
 }

@@ -21,6 +21,7 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import um.musify.mu.musify_mu.media.MediaSessionArbiter
 import kotlin.math.roundToInt
 
 /**
@@ -391,6 +392,7 @@ class SystemVolumeBridge(private val context: Context) :
                     Log.w(TAG, "Error reverting MediaSessionCompat to local playback: ${e.message}")
                 }
             }
+            MediaSessionArbiter.setRemoteVolumeActive(false)
             return true
         }
 
@@ -467,6 +469,7 @@ class SystemVolumeBridge(private val context: Context) :
             )
             .build()
 
+        MediaSessionArbiter.setRemoteVolumeActive(true)
         session.setPlaybackState(activePlaybackState)
         session.setPlaybackToRemote(provider)
         session.isActive = true
@@ -511,5 +514,6 @@ class SystemVolumeBridge(private val context: Context) :
             }
         }
         mediaSession = null
+        MediaSessionArbiter.setRemoteVolumeActive(false)
     }
 }

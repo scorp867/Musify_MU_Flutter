@@ -20,6 +20,7 @@ import 'package:musify_mu/features/shell/presentation/widgets/drawer_menu.dart';
 /// - Scrim: `#B3000000` (`70.2%` black at full reveal).
 class HiddenDrawerScaffold extends StatefulWidget {
   final ModePersistence modePersistence;
+  final AppModeController? appModeController;
   final HomeFeedBloc Function() createHomeFeedBloc;
   final BrowseBloc Function() createBrowseBloc;
   final LibraryBloc Function(String userId) createLibraryBloc;
@@ -31,6 +32,7 @@ class HiddenDrawerScaffold extends StatefulWidget {
   const HiddenDrawerScaffold({
     super.key,
     required this.modePersistence,
+    this.appModeController,
     required this.createHomeFeedBloc,
     required this.createBrowseBloc,
     required this.createLibraryBloc,
@@ -110,6 +112,7 @@ class _HiddenDrawerScaffoldState extends State<HiddenDrawerScaffold>
         onCloseDrawer: _closeDrawer,
         isDrawerOpen: false,
         modePersistence: widget.modePersistence,
+        appModeController: widget.appModeController,
         createHomeFeedBloc: widget.createHomeFeedBloc,
         createBrowseBloc: widget.createBrowseBloc,
         createLibraryBloc: widget.createLibraryBloc,
@@ -125,6 +128,7 @@ class _HiddenDrawerScaffoldState extends State<HiddenDrawerScaffold>
   void didUpdateWidget(covariant HiddenDrawerScaffold oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.modePersistence != oldWidget.modePersistence ||
+        widget.appModeController != oldWidget.appModeController ||
         widget.connectController != oldWidget.connectController ||
         widget.queueBloc != oldWidget.queueBloc ||
         widget.outputStatusPolicy != oldWidget.outputStatusPolicy ||

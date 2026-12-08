@@ -20,6 +20,7 @@ import um.musify.mu.musify_mu.connect.AudioRouteMonitor
 import um.musify.mu.musify_mu.connect.ConnectNsdDiscovery
 import um.musify.mu.musify_mu.connect.DeviceEnvironmentBridge
 import um.musify.mu.musify_mu.connect.SystemVolumeBridge
+import um.musify.mu.musify_mu.media.MediaSessionPlatformBridge
 import um.musify.mu.musify_mu.vault.VaultHardwareKeyStoreBridge
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -33,6 +34,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var betamaxPlatformChannel: BetamaxPlatformChannel? = null
     private var betamaxPipBridge: BetamaxPipBridge? = null
     private var betamaxOrientationBridge: BetamaxOrientationBridge? = null
+    private var mediaSessionBridge: MediaSessionPlatformBridge? = null
 
     private var cookieChannel: MethodChannel? = null
     private var screenPrivacyChannel: MethodChannel? = null
@@ -123,6 +125,12 @@ class MainActivity : FlutterFragmentActivity() {
         val orientationBridge = BetamaxOrientationBridge(this)
         orientationBridge.register(messenger)
         betamaxOrientationBridge = orientationBridge
+
+        // Register Android OS MediaSession, MediaPlaybackService & AudioFocus Bridge
+        mediaSessionBridge?.detach()
+        val osMediaBridge = MediaSessionPlatformBridge(this)
+        osMediaBridge.register(messenger)
+        mediaSessionBridge = osMediaBridge
 
         // Cookie method channel - reads HttpOnly cookies, clears WebView sessions,
         // and configures native WebView cookie/viewport/window settings for Spotify login.
@@ -318,6 +326,8 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        mediaSessionBridge?.detach(shutdownPlayback = !isChangingConfigurations && isFinishing)
+        mediaSessionBridge = null
         detachBetamaxBridges()
         detachConnectBridges()
         vaultBridge?.detach()
@@ -343,6 +353,17 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         betamaxPipBridge?.onUserLeaveHint()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        if (mediaSessionBridge?.onRequestPermissionsResult(requestCode, permissions, grantResults) == true) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     @Suppress("DEPRECATION")
@@ -552,6 +573,8 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onDestroy() {
+        mediaSessionBridge?.detach(shutdownPlayback = !isChangingConfigurations && isFinishing)
+        mediaSessionBridge = null
         detachBetamaxBridges()
         detachConnectBridges()
         localArtworkChannel?.setMethodCallHandler(null)

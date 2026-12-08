@@ -43,10 +43,13 @@ class PlaylistKodiakDecorator {
   static const CoverImage _emptyCover = CoverImage();
 
   final ExtendedMetadataService _metadataService;
+  final void Function(List<String> trackUris)? _onPrefetchTrackHeads;
 
   const PlaylistKodiakDecorator({
     required ExtendedMetadataService metadataService,
-  }) : _metadataService = metadataService;
+    void Function(List<String> trackUris)? onPrefetchTrackHeads,
+  })  : _metadataService = metadataService,
+        _onPrefetchTrackHeads = onPrefetchTrackHeads;
 
   /// Enriches [playlist] purely from the local `DataPool` / `KodiakDiskCache`
   /// without performing any network I/O. Ideal for instant offline rendering
@@ -79,6 +82,7 @@ class PlaylistKodiakDecorator {
       return playlist;
     }
 
+    _triggerHeadPrefetch(playlist);
     return _applyResolved(playlist, tracks, episodes);
   }
 
@@ -101,7 +105,23 @@ class PlaylistKodiakDecorator {
       return playlist;
     }
 
+    _triggerHeadPrefetch(playlist);
     return _applyResolved(playlist, resolved.tracks, resolved.episodes);
+  }
+
+  void _triggerHeadPrefetch(PlaylistEntity playlist) {
+    final cb = _onPrefetchTrackHeads;
+    if (cb == null || playlist.items.isEmpty) return;
+    final playableUris = playlist.items
+        .where((item) =>
+            item.uri.startsWith('spotify:track:') ||
+            item.uri.startsWith('spotify:episode:'))
+        .map((item) => item.uri)
+        .take(10)
+        .toList(growable: false);
+    if (playableUris.isNotEmpty) {
+      cb(playableUris);
+    }
   }
 
   PlaylistEntity _applyResolved(

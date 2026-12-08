@@ -12,6 +12,7 @@
 #include "TrackInfoProvider.h"
 
 #include "../ProtobufWireHelper.h"
+#include "../cache/DiskCache.h"
 
 #include <algorithm>
 #include <cctype>
@@ -334,17 +335,198 @@ std::vector<uint8_t> buildPlaybackTraitBatchRequest(
 
 } // namespace
 
+namespace {
+
+constexpr uint8_t kTrackInfoMagic[4] = {'M', 'T', 'I', '1'};
+
+void appendU32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFU));
+}
+
+void appendI64(std::vector<uint8_t>& out, int64_t v) {
+    const uint64_t u = static_cast<uint64_t>(v);
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(static_cast<uint8_t>((u >> (i * 8)) & 0xFFU));
+    }
+}
+
+void appendStr(std::vector<uint8_t>& out, const std::string& s) {
+    const uint32_t len = static_cast<uint32_t>(s.size());
+    appendU32(out, len);
+    if (len > 0) {
+        out.insert(out.end(), s.begin(), s.end());
+    }
+}
+
+bool readU32(const uint8_t*& p, const uint8_t* end, uint32_t& out) {
+    if (static_cast<size_t>(end - p) < 4) return false;
+    out = static_cast<uint32_t>(p[0]) |
+          (static_cast<uint32_t>(p[1]) << 8) |
+          (static_cast<uint32_t>(p[2]) << 16) |
+          (static_cast<uint32_t>(p[3]) << 24);
+    p += 4;
+    return true;
+}
+
+bool readI64(const uint8_t*& p, const uint8_t* end, int64_t& out) {
+    if (static_cast<size_t>(end - p) < 8) return false;
+    uint64_t u = 0;
+    for (int i = 0; i < 8; ++i) {
+        u |= (static_cast<uint64_t>(p[i]) << (i * 8));
+    }
+    p += 8;
+    out = static_cast<int64_t>(u);
+    return true;
+}
+
+bool readStr(const uint8_t*& p, const uint8_t* end, std::string& out) {
+    uint32_t len = 0;
+    if (!readU32(p, end, len)) return false;
+    if (len > static_cast<size_t>(end - p)) return false;
+    out.assign(reinterpret_cast<const char*>(p), len);
+    p += len;
+    return true;
+}
+
+std::vector<uint8_t> serializeTrackInfoBlob(const spotify::metadata::TrackInfo& ti) {
+    std::vector<uint8_t> out;
+    out.reserve(512);
+    out.insert(out.end(), std::begin(kTrackInfoMagic), std::end(kTrackInfoMagic));
+    appendU32(out, 1U);  // version
+    appendStr(out, ti.uri);
+    appendStr(out, ti.title);
+    appendStr(out, ti.artist_name);
+    appendStr(out, ti.artist_uri);
+    appendStr(out, ti.album_title);
+    appendStr(out, ti.album_uri);
+    appendStr(out, ti.image_small_url);
+    appendStr(out, ti.image_url);
+    appendStr(out, ti.image_large_url);
+    appendStr(out, ti.image_xlarge_url);
+    appendI64(out, ti.duration_ms);
+    out.push_back(ti.is_explicit ? 1U : 0U);
+    appendStr(out, ti.pass_through_url);
+    appendStr(out, ti.video_manifest_id);
+    appendStr(out, ti.associated_video_id);
+    appendStr(out, ti.video_association_uri);
+    appendStr(out, ti.audio_association_uri);
+    appendStr(out, ti.media_type);
+    appendStr(out, ti.canvas_url);
+    appendStr(out, ti.canvas_type);
+    appendStr(out, ti.canvas_file_id);
+    appendStr(out, ti.canvas_id);
+    appendStr(out, ti.canvas_artist_name);
+    appendStr(out, ti.canvas_artist_uri);
+    appendStr(out, ti.canvas_artist_avatar);
+    out.push_back(ti.canvas_explicit ? 1U : 0U);
+    out.push_back(ti.allow_background_playback ? 1U : 0U);
+    out.push_back(ti.has_allow_background_playback ? 1U : 0U);
+    out.push_back(ti.track_v4_resolved ? 1U : 0U);
+    out.push_back(ti.episode_v4_resolved ? 1U : 0U);
+    out.push_back(ti.playback_trait_resolved ? 1U : 0U);
+
+    appendU32(out, static_cast<uint32_t>(ti.files.size()));
+    for (const auto& f : ti.files) {
+        appendStr(out, f.file_id_hex);
+        appendU32(out, static_cast<uint32_t>(f.format));
+    }
+    return out;
+}
+
+bool deserializeTrackInfoBlob(const std::vector<uint8_t>& blob,
+                              spotify::metadata::TrackInfo& out) {
+    if (blob.size() < 8 || std::memcmp(blob.data(), kTrackInfoMagic, 4) != 0) {
+        return false;
+    }
+    const uint8_t* p = blob.data() + 4;
+    const uint8_t* end = blob.data() + blob.size();
+    uint32_t version = 0;
+    if (!readU32(p, end, version) || version != 1U) {
+        return false;
+    }
+
+    spotify::metadata::TrackInfo ti;
+    if (!readStr(p, end, ti.uri) ||
+        !readStr(p, end, ti.title) ||
+        !readStr(p, end, ti.artist_name) ||
+        !readStr(p, end, ti.artist_uri) ||
+        !readStr(p, end, ti.album_title) ||
+        !readStr(p, end, ti.album_uri) ||
+        !readStr(p, end, ti.image_small_url) ||
+        !readStr(p, end, ti.image_url) ||
+        !readStr(p, end, ti.image_large_url) ||
+        !readStr(p, end, ti.image_xlarge_url) ||
+        !readI64(p, end, ti.duration_ms)) {
+        return false;
+    }
+    if (static_cast<size_t>(end - p) < 1) return false;
+    ti.is_explicit = (*p++ != 0);
+    if (!readStr(p, end, ti.pass_through_url) ||
+        !readStr(p, end, ti.video_manifest_id) ||
+        !readStr(p, end, ti.associated_video_id) ||
+        !readStr(p, end, ti.video_association_uri) ||
+        !readStr(p, end, ti.audio_association_uri) ||
+        !readStr(p, end, ti.media_type) ||
+        !readStr(p, end, ti.canvas_url) ||
+        !readStr(p, end, ti.canvas_type) ||
+        !readStr(p, end, ti.canvas_file_id) ||
+        !readStr(p, end, ti.canvas_id) ||
+        !readStr(p, end, ti.canvas_artist_name) ||
+        !readStr(p, end, ti.canvas_artist_uri) ||
+        !readStr(p, end, ti.canvas_artist_avatar)) {
+        return false;
+    }
+    if (static_cast<size_t>(end - p) < 6) return false;
+    ti.canvas_explicit = (*p++ != 0);
+    ti.allow_background_playback = (*p++ != 0);
+    ti.has_allow_background_playback = (*p++ != 0);
+    ti.track_v4_resolved = (*p++ != 0);
+    ti.episode_v4_resolved = (*p++ != 0);
+    ti.playback_trait_resolved = (*p++ != 0);
+
+    uint32_t file_count = 0;
+    if (!readU32(p, end, file_count) || file_count > 64U) {
+        return false;
+    }
+    ti.files.reserve(file_count);
+    for (uint32_t i = 0; i < file_count; ++i) {
+        spotify::metadata::AudioFileDescriptor desc;
+        uint32_t fmt_raw = 0;
+        if (!readStr(p, end, desc.file_id_hex) || !readU32(p, end, fmt_raw)) {
+            return false;
+        }
+        desc.format = static_cast<int32_t>(fmt_raw);
+        if (!desc.file_id_hex.empty()) {
+            ti.files.push_back(std::move(desc));
+        }
+    }
+    if (ti.uri.empty()) {
+        return false;
+    }
+    out = std::move(ti);
+    return true;
+}
+
+} // namespace
+
 TrackInfoProvider::TrackInfoProvider(network::AuthSessionStore& auth_store,
-                                     network::NativeHttpClient& http_client)
+                                     network::NativeHttpClient& http_client,
+                                     cache::DiskCache* disk_cache)
     : auth_store_(auth_store),
       http_client_(&http_client),
+      disk_cache_(disk_cache),
       worker_thread_(&TrackInfoProvider::workerLoop, this) {}
 
 TrackInfoProvider::TrackInfoProvider(network::AuthSessionStore& auth_store,
-                                     PostTransportFn post_transport_fn)
+                                     PostTransportFn post_transport_fn,
+                                     cache::DiskCache* disk_cache)
     : auth_store_(auth_store),
       http_client_(nullptr),
       post_transport_fn_(std::move(post_transport_fn)),
+      disk_cache_(disk_cache),
       worker_thread_(&TrackInfoProvider::workerLoop, this) {}
 
 TrackInfoProvider::~TrackInfoProvider() {
@@ -375,6 +557,19 @@ std::string TrackInfoProvider::spclient_base_url() const {
     return spclient_base_url_;
 }
 
+void TrackInfoProvider::persistTrackInfo(const TrackInfo& info) const {
+    if (disk_cache_ == nullptr || info.uri.empty()) {
+        return;
+    }
+    if (!info.hasPlayableSource() && !info.hasDisplayMetadata()) {
+        return;
+    }
+    const std::vector<uint8_t> blob = serializeTrackInfoBlob(info);
+    if (!blob.empty()) {
+        disk_cache_->writeTrackInfoBlob(info.uri, blob.data(), blob.size());
+    }
+}
+
 void TrackInfoProvider::seedExtensionPayload(int32_t extension_kind,
                                              const std::string& entity_uri,
                                              const uint8_t* payload,
@@ -388,16 +583,39 @@ void TrackInfoProvider::seedExtensionPayload(int32_t extension_kind,
         changed = applyExtensionLocked(extension_kind, entity_uri, payload, payload_len, snapshot);
     }
     if (changed) {
+        persistTrackInfo(snapshot);
         notifyBatch({{entity_uri, snapshot}});
     }
 }
 
 std::optional<TrackInfo> TrackInfoProvider::getCached(const std::string& entity_uri) const {
     if (entity_uri.empty()) return std::nullopt;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = store_.find(entity_uri);
+        if (it != store_.end()) {
+            return it->second;
+        }
+    }
+    if (disk_cache_ == nullptr) {
+        return std::nullopt;
+    }
+    std::vector<uint8_t> blob;
+    if (!disk_cache_->readTrackInfoBlob(entity_uri, blob)) {
+        return std::nullopt;
+    }
+    TrackInfo decoded;
+    if (!deserializeTrackInfoBlob(blob, decoded)) {
+        return std::nullopt;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = store_.find(entity_uri);
-    if (it == store_.end()) return std::nullopt;
-    return it->second;
+    auto existing = store_.find(entity_uri);
+    if (existing != store_.end()) {
+        return existing->second;
+    }
+    auto [inserted, ok] = store_.emplace(entity_uri, std::move(decoded));
+    (void)ok;
+    return inserted->second;
 }
 
 bool TrackInfoProvider::enqueueLocked(const std::string& entity_uri,
@@ -458,6 +676,10 @@ bool TrackInfoProvider::enqueueLocked(const std::string& entity_uri,
 void TrackInfoProvider::requestResolution(const std::string& entity_uri,
                                           network::AcquisitionIntent intent) {
     if (entity_uri.empty()) return;
+    if (const auto warmed = getCached(entity_uri);
+        warmed.has_value() && warmed->hasPlayableSource() && warmed->hasDisplayMetadata()) {
+        return;
+    }
     const bool is_online =
         (intent == network::AcquisitionIntent::InteractivePlayback)
             ? true
@@ -506,6 +728,7 @@ void TrackInfoProvider::cancelResolution(const std::string& entity_uri) {
     if (entity_uri.empty()) return;
     std::lock_guard<std::mutex> lock(mutex_);
     promoted_while_inflight_.erase(entity_uri);
+    interactive_retry_counts_.erase(entity_uri);
     auto i_it = std::find(interactive_queue_.begin(), interactive_queue_.end(), entity_uri);
     if (i_it != interactive_queue_.end()) {
         interactive_queue_.erase(i_it);
@@ -530,6 +753,7 @@ void TrackInfoProvider::clearCache() {
         prefetch_queue_.clear();
         queued_or_inflight_.clear();
         promoted_while_inflight_.clear();
+        interactive_retry_counts_.clear();
     }
     network::NativeTrafficController::instance().cancelByTagPrefix("metadata:");
     worker_cv_.notify_all();
@@ -559,6 +783,35 @@ int32_t TrackInfoProvider::addBatchListener(MetadataBatchChangedCallback callbac
 void TrackInfoProvider::removeBatchListener(int32_t listener_id) {
     std::lock_guard<std::mutex> lock(listener_mutex_);
     batch_listeners_.erase(listener_id);
+}
+
+int32_t TrackInfoProvider::addFailureListener(ResolutionFailedCallback callback) {
+    std::lock_guard<std::mutex> lock(listener_mutex_);
+    const int32_t id = next_listener_id_++;
+    failure_listeners_[id] = std::move(callback);
+    return id;
+}
+
+void TrackInfoProvider::removeFailureListener(int32_t listener_id) {
+    std::lock_guard<std::mutex> lock(listener_mutex_);
+    failure_listeners_.erase(listener_id);
+}
+
+void TrackInfoProvider::notifyFailure(const std::string& uri,
+                                      int32_t error_code,
+                                      const std::string& message) {
+    if (uri.empty()) return;
+    std::vector<ResolutionFailedCallback> cbs;
+    {
+        std::lock_guard<std::mutex> lock(listener_mutex_);
+        cbs.reserve(failure_listeners_.size());
+        for (const auto& kv : failure_listeners_) {
+            if (kv.second) cbs.push_back(kv.second);
+        }
+    }
+    for (const auto& cb : cbs) {
+        cb(uri, error_code, message);
+    }
 }
 
 void TrackInfoProvider::notifyBatch(
@@ -603,11 +856,7 @@ void TrackInfoProvider::workerLoop() {
             has_interactive = !interactive_queue_.empty();
         }
 
-        // Acquire a traffic permit with WaitForOnline before draining the queue.
-        // Active track resolution uses P2_InteractiveMetadata; unbounded background queue
-        // hydration uses P3_BackgroundBatch so it never starves P0 audio / P1 setup / P2 playback.
-        // If an interactive request arrives while parked on "metadata:prefetch", the enqueue path
-        // cancels "metadata:prefetch" so this loop immediately re-acquires at P2_InteractiveMetadata.
+        // Fail fast cleanly when offline instead of parking indefinitely in Buffering.
         const network::RequestPriority priority = has_interactive
             ? network::RequestPriority::P2_InteractiveMetadata
             : network::RequestPriority::P3_BackgroundBatch;
@@ -617,11 +866,33 @@ void TrackInfoProvider::workerLoop() {
 
         auto permit = network::NativeTrafficController::instance().acquirePermit(
             priority,
-            network::OfflinePolicy::WaitForOnline,
+            network::OfflinePolicy::FailFastOffline,
             permit_tag,
             &stop_worker_);
         if (!permit) {
             if (stop_worker_.load(std::memory_order_acquire)) break;
+            std::vector<std::string> offline_interactive;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                while (!interactive_queue_.empty()) {
+                    const std::string u = std::move(interactive_queue_.front());
+                    interactive_queue_.pop_front();
+                    queued_or_inflight_.erase(u);
+                    promoted_while_inflight_.erase(u);
+                    auto it = store_.find(u);
+                    if (it == store_.end() || !it->second.hasPlayableSource()) {
+                        offline_interactive.push_back(u);
+                    }
+                }
+                while (!prefetch_queue_.empty()) {
+                    const std::string u = std::move(prefetch_queue_.front());
+                    prefetch_queue_.pop_front();
+                    queued_or_inflight_.erase(u);
+                }
+            }
+            for (const auto& u : offline_interactive) {
+                notifyFailure(u, -8, "Device is offline and track metadata is not cached");
+            }
             continue;
         }
 
@@ -655,6 +926,8 @@ void TrackInfoProvider::workerLoop() {
 
         const BatchFetchResult result = fetchBatch(batch, permit, batch_generation);
         bool cache_reset_during_batch = false;
+        bool should_backoff_retry = false;
+        std::vector<std::string> failed_interactive;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             cache_reset_during_batch =
@@ -665,32 +938,55 @@ void TrackInfoProvider::workerLoop() {
                     for (const auto& u : batch) {
                         const bool promoted = promoted_while_inflight_.erase(u) > 0;
                         auto it = store_.find(u);
-                        if (it != store_.end() &&
-                            it->second.hasPlayableSource() &&
-                            it->second.hasDisplayMetadata()) {
+                        const bool has_source =
+                            (it != store_.end() && it->second.hasPlayableSource());
+                        if (has_source) {
                             queued_or_inflight_.erase(u);
-                        } else if (promoted) {
-                            interactive_queue_.push_front(u);
-                        } else if (batch_is_interactive) {
-                            interactive_queue_.push_back(u);
+                            interactive_retry_counts_.erase(u);
+                            continue;
+                        }
+                        if (batch_is_interactive || promoted) {
+                            const int retries = ++interactive_retry_counts_[u];
+                            if (retries < 2) {
+                                interactive_queue_.push_back(u);
+                                should_backoff_retry = true;
+                            } else {
+                                interactive_retry_counts_.erase(u);
+                                queued_or_inflight_.erase(u);
+                                failed_interactive.push_back(u);
+                            }
                         } else {
-                            prefetch_queue_.push_back(u);
+                            queued_or_inflight_.erase(u);
                         }
                     }
                 } else {
                     for (const auto& u : batch) {
                         promoted_while_inflight_.erase(u);
+                        interactive_retry_counts_.erase(u);
                         queued_or_inflight_.erase(u);
                     }
                 }
             }
         }
 
-        if (!cache_reset_during_batch &&
-            result == BatchFetchResult::TransientNetworkFailure &&
+        if (!cache_reset_during_batch && !failed_interactive.empty() &&
+            !stop_worker_.load(std::memory_order_acquire)) {
+            const bool net_online =
+                network::NativeTrafficController::instance().isOnline() &&
+                (post_transport_fn_ || network::NativeHttpClient::hasActiveNetworkRoute());
+            const int32_t err_code = net_online ? -4 : -8;
+            const std::string err_msg = net_online
+                ? "Unable to reach Spotify metadata service"
+                : "Device is offline and track metadata is not cached";
+            for (const auto& u : failed_interactive) {
+                notifyFailure(u, err_code, err_msg);
+            }
+        }
+
+        if (!cache_reset_during_batch && should_backoff_retry &&
             !stop_worker_.load(std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lock(mutex_);
-            worker_cv_.wait_for(lock, std::chrono::milliseconds(250), [this, batch_generation]() {
+            worker_cv_.wait_for(lock, std::chrono::milliseconds(150), [this, batch_generation]() {
                 return stop_worker_.load(std::memory_order_acquire) ||
                        cache_generation_.load(std::memory_order_acquire) != batch_generation;
             });
@@ -1275,6 +1571,10 @@ TrackInfoProvider::BatchFetchResult TrackInfoProvider::fetchBatch(
     }
 
     if (!notifications.empty()) {
+        for (const auto& [u, info_snap] : notifications) {
+            (void)u;
+            persistTrackInfo(info_snap);
+        }
         notifyBatch(notifications);
     }
     return BatchFetchResult::Completed;

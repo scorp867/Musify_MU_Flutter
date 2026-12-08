@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:musify_mu/core/network/status/network_status.dart';
+import 'package:musify_mu/features/settings/domain/entities/audio_quality_settings.dart';
 
 abstract class NetworkMonitorService {
   NetworkStatus get currentStatus;
@@ -13,12 +14,24 @@ abstract class NetworkMonitorService {
   void dispose();
 }
 
-class NetworkMonitorServiceImpl implements NetworkMonitorService {
+/// Optional interface exposing fine-grained OS transport type (`wifi`/`cellular`/`ethernet`/`offline`)
+/// without changing the [NetworkMonitorService] contract used across test fakes.
+abstract interface class NetworkTransportMonitor {
+  NativeNetworkTransportKind get currentTransportKind;
+  Stream<NativeNetworkTransportKind> get transportStream;
+}
+
+class NetworkMonitorServiceImpl
+    implements NetworkMonitorService, NetworkTransportMonitor {
   final Connectivity _connectivity;
   final _statusController = StreamController<NetworkStatus>.broadcast();
+  final _transportController =
+      StreamController<NativeNetworkTransportKind>.broadcast();
 
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   NetworkStatus _currentStatus = NetworkStatus.online;
+  NativeNetworkTransportKind _currentTransportKind =
+      NativeNetworkTransportKind.unknown;
 
   final List<int> _recentLatenciesMs = [];
   int _consecutiveTimeouts = 0;
@@ -39,9 +52,35 @@ class NetworkMonitorServiceImpl implements NetworkMonitorService {
     _connectivity.checkConnectivity().then(_handleConnectivityChanged);
   }
 
+  static NativeNetworkTransportKind _mapResultsToTransport(
+    List<ConnectivityResult> results,
+  ) {
+    if (results.isEmpty ||
+        results.every((r) => r == ConnectivityResult.none)) {
+      return NativeNetworkTransportKind.offline;
+    }
+    if (results.contains(ConnectivityResult.ethernet)) {
+      return NativeNetworkTransportKind.ethernet;
+    }
+    if (results.contains(ConnectivityResult.wifi)) {
+      return NativeNetworkTransportKind.wifi;
+    }
+    if (results.contains(ConnectivityResult.mobile)) {
+      return NativeNetworkTransportKind.cellular;
+    }
+    return NativeNetworkTransportKind.unknown;
+  }
+
   void _handleConnectivityChanged(List<ConnectivityResult> results) {
     final isNone = results.isEmpty ||
         results.every((r) => r == ConnectivityResult.none);
+    final nextTransport = _mapResultsToTransport(results);
+    if (_currentTransportKind != nextTransport) {
+      _currentTransportKind = nextTransport;
+      if (!_transportController.isClosed) {
+        _transportController.add(nextTransport);
+      }
+    }
 
     if (isNone) {
       _updateStatus(NetworkStatus.offline);
@@ -61,6 +100,13 @@ class NetworkMonitorServiceImpl implements NetworkMonitorService {
 
   @override
   Stream<NetworkStatus> get statusStream => _statusController.stream;
+
+  @override
+  NativeNetworkTransportKind get currentTransportKind => _currentTransportKind;
+
+  @override
+  Stream<NativeNetworkTransportKind> get transportStream =>
+      _transportController.stream;
 
   @override
   void recordLatency(Duration latency) {
@@ -121,5 +167,6 @@ class NetworkMonitorServiceImpl implements NetworkMonitorService {
   void dispose() {
     _connectivitySubscription?.cancel();
     _statusController.close();
+    _transportController.close();
   }
 }

@@ -41,7 +41,10 @@ enum NativeEngineStatus {
   errorCodec(-2),
   errorStream(-3),
   errorIO(-4),
-  errorInvalidArg(-5);
+  errorInvalidArg(-5),
+  errorAuth(-6),
+  errorTimeout(-7),
+  errorOffline(-8);
 
   const NativeEngineStatus(this.value);
   final int value;
@@ -118,6 +121,36 @@ class MusifyNativeAudioEngine implements Finalizable {
   NativeEngineStatus seekMs(int positionMs) {
     _ensureAlive();
     return NativeEngineStatus.fromInt(_ffi.seekMs(_handle, positionMs));
+  }
+
+  NativeEngineStatus setPlaybackSpeed(double speed) {
+    _ensureAlive();
+    return NativeEngineStatus.fromInt(_ffi.setPlaybackSpeed(_handle, speed));
+  }
+
+  double get playbackSpeed {
+    _ensureAlive();
+    return _ffi.getPlaybackSpeed(_handle);
+  }
+
+  void setCrossfadeDurationMs(int durationMs) {
+    _ensureAlive();
+    _ffi.setCrossfadeDurationMs(_handle, durationMs);
+  }
+
+  int get crossfadeDurationMs {
+    _ensureAlive();
+    return _ffi.getCrossfadeDurationMs(_handle);
+  }
+
+  void setDuckGain(double gain) {
+    _ensureAlive();
+    _ffi.setDuckGain(_handle, gain.clamp(0.0, 1.0).toDouble());
+  }
+
+  void notifyBecomingNoisy() {
+    _ensureAlive();
+    _ffi.notifyBecomingNoisy(_handle);
   }
 
   // -----------------------------------------------------------------------

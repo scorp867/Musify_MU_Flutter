@@ -10,7 +10,10 @@ import 'package:musify_mu/app/di/injection.dart';
 import 'package:musify_mu/app/di/mode_persistence.dart';
 import 'package:musify_mu/app/routes/vault_routes.dart';
 import 'package:musify_mu/app/theme/app_theme.dart';
+import 'package:musify_mu/core/audio/android_media_session_bridge.dart';
+import 'package:musify_mu/core/audio/native_playback_session_bridge.dart';
 import 'package:musify_mu/core/color/color_extraction_service.dart';
+import 'package:musify_mu/core/config/runtime_context.dart';
 import 'package:musify_mu/core/kodiak/dataloader/data_pool.dart';
 import 'package:musify_mu/core/network/status/bloc/network_status_bloc.dart';
 import 'package:musify_mu/core/ubi/data/lifecycle/page_instance_id_holder.dart';
@@ -37,6 +40,7 @@ import 'package:musify_mu/features/player/domain/commands/resume_command.dart';
 import 'package:musify_mu/features/player/domain/models/now_playing_view_model.dart';
 import 'package:musify_mu/features/player/domain/repositories/lyrics_repository.dart';
 import 'package:musify_mu/features/player/domain/repositories/scrollsita_repository.dart';
+import 'package:musify_mu/features/settings/domain/repositories/audio_quality_repository.dart';
 import 'package:musify_mu/features/shell/presentation/hidden_drawer_scaffold.dart';
 import 'package:musify_mu/features/vault/application/coordinator/vault_coordinator.dart';
 import 'package:musify_mu/features/vault/application/gesture/gesture_engine_cubit.dart';
@@ -75,6 +79,7 @@ class MusifyApp extends StatefulWidget {
   final BetamaxOrientationBridge? orientationBridge;
   final CanvasPlaybackController? canvasPlaybackController;
   final VideoSwitchController? videoSwitchController;
+  final AndroidMediaSessionBridge? androidMediaSessionBridge;
 
   const MusifyApp({
     super.key,
@@ -95,6 +100,7 @@ class MusifyApp extends StatefulWidget {
     this.orientationBridge,
     this.canvasPlaybackController,
     this.videoSwitchController,
+    this.androidMediaSessionBridge,
   });
 
   @override
@@ -115,6 +121,7 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
   BetamaxOrientationBridge? _orientationBridge;
   CanvasPlaybackController? _canvasPlaybackController;
   VideoSwitchController? _videoSwitchController;
+  AndroidMediaSessionBridge? _mediaSessionBridge;
   BetamaxPlayer? _boundActiveVideoPlayer;
   StreamSubscription<PipRemoteAction>? _pipRemoteActionSub;
   BetamaxPipParams? _lastPipParams;
@@ -278,6 +285,16 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
     return null;
   }
 
+  AndroidMediaSessionBridge? _resolveMediaSessionBridge() {
+    if (widget.androidMediaSessionBridge case final external?) {
+      return external;
+    }
+    if (getIt.isRegistered<AndroidMediaSessionBridge>()) {
+      return getIt<AndroidMediaSessionBridge>();
+    }
+    return null;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -328,6 +345,15 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
     }
 
     _bindVideoSubsystems();
+    _bindMediaSessionBridge();
+  }
+
+  void _bindMediaSessionBridge() {
+    final nextBridge = _resolveMediaSessionBridge();
+    _mediaSessionBridge = nextBridge;
+    if (nextBridge != null && !nextBridge.isStarted && !nextBridge.isDisposed) {
+      nextBridge.start();
+    }
   }
 
   void _bindVideoSubsystems() {
@@ -645,6 +671,9 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
         widget.videoSwitchController != oldWidget.videoSwitchController) {
       _bindVideoSubsystems();
     }
+    if (widget.androidMediaSessionBridge != oldWidget.androidMediaSessionBridge) {
+      _bindMediaSessionBridge();
+    }
   }
 
   @override
@@ -661,6 +690,9 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
       _onActiveVideoPlayerChanged,
     );
     _videoCoordinator = null;
+    _canvasPlaybackController = null;
+    _videoSwitchController = null;
+    _mediaSessionBridge = null;
     _pipStateController?.isInPipListenable.removeListener(_onPipModeChanged);
     _pipStateController = null;
     if (_pipRemoteActionSub case final sub?) {
@@ -713,6 +745,7 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
     final orientationBridge = _orientationBridge;
     final canvasPlaybackController = _canvasPlaybackController;
     final videoSwitchController = _videoSwitchController;
+    final mediaSessionBridge = _mediaSessionBridge;
 
     final TransitionBuilder? pipBuilder =
         (pipStateController != null &&
@@ -751,6 +784,9 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
         ) {
           return HiddenDrawerScaffold(
             modePersistence: getIt<ModePersistence>(),
+            appModeController: getIt.isRegistered<AppModeController>()
+                ? getIt<AppModeController>()
+                : null,
             createHomeFeedBloc: () => getIt<HomeFeedBloc>(),
             createBrowseBloc: () => getIt<BrowseBloc>(),
             createLibraryBloc: (userId) => getIt<LibraryBloc>(param1: userId),
@@ -785,6 +821,22 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
         RepositoryProvider<ColorExtractionService>.value(
           value: getIt<ColorExtractionService>(),
         ),
+        if (getIt.isRegistered<AudioQualityRepository>())
+          RepositoryProvider<AudioQualityRepository>.value(
+            value: getIt<AudioQualityRepository>(),
+          ),
+        if (getIt.isRegistered<AppModeController>())
+          RepositoryProvider<AppModeController>.value(
+            value: getIt<AppModeController>(),
+          ),
+        if (getIt.isRegistered<NativePlaybackSessionBridge>())
+          RepositoryProvider<NativePlaybackSessionBridge>.value(
+            value: getIt<NativePlaybackSessionBridge>(),
+          ),
+        if (getIt.isRegistered<RuntimeContext>())
+          RepositoryProvider<RuntimeContext>.value(
+            value: getIt<RuntimeContext>(),
+          ),
         RepositoryProvider<ConnectOutputStatusPolicy>.value(
           value: outputStatusPolicy,
         ),
@@ -819,6 +871,10 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
         if (videoSwitchController != null)
           RepositoryProvider<VideoSwitchController>.value(
             value: videoSwitchController,
+          ),
+        if (mediaSessionBridge != null)
+          RepositoryProvider<AndroidMediaSessionBridge>.value(
+            value: mediaSessionBridge,
           ),
         if (scrollSitaRepository case final repo?)
           RepositoryProvider<ScrollSitaRepository>.value(

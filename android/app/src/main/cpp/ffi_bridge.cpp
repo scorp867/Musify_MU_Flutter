@@ -16,6 +16,7 @@
 #include "network/AuthSessionStore.h"
 #include "network/NativeHttpClient.h"
 #include "network/NativeLog.h"
+#include "network/NativeTrafficController.h"
 #include "player/ContextPlayerImpl.h"
 #include "rendering/AudioTrackPlayer.h"
 #include "rendering/CoreAudioTrackPlayer.h"
@@ -23,6 +24,8 @@
 #include "rendering/RoutingTrackPlayer.h"
 #include "rendering/UnplayableTrackPlayer.h"
 #include "streamer/FileStreamerImpl.h"
+#include "streamer/IAudioQualityPolicy.h"
+#include "streamer/UserAudioQualityPolicy.h"
 
 #include "dart_api_dl.h"
 
@@ -49,6 +52,7 @@ struct NativePlaybackServices {
     spotify::network::AuthSessionStore& auth_store;
     spotify::network::NativeHttpClient& http_client;
     spotify::cache::DiskCache& disk_cache;
+    std::shared_ptr<spotify::streamer::UserAudioQualityPolicy> quality_policy;
     spotify::metadata::TrackInfoProvider track_info_provider;
     spotify::content_delivery::HeadFileManager head_file_manager;
     spotify::content_delivery::StorageResolveClient storage_resolve_client;
@@ -59,11 +63,53 @@ struct NativePlaybackServices {
         : auth_store(spotify::network::AuthSessionStore::instance()),
           http_client(spotify::network::NativeHttpClient::defaultInstance()),
           disk_cache(spotify::cache::DiskCache::defaultInstance()),
-          track_info_provider(auth_store, http_client),
+          quality_policy(std::make_shared<spotify::streamer::UserAudioQualityPolicy>()),
+          track_info_provider(auth_store, http_client, &disk_cache),
           head_file_manager(disk_cache, auth_store, http_client),
           storage_resolve_client(http_client),
           playplay_license_client(spotify::drm::PlayPlayLicenseClient::defaultInstance()),
-          file_streamer(head_file_manager, storage_resolve_client, playplay_license_client, auth_store) {}
+          file_streamer(
+              head_file_manager,
+              storage_resolve_client,
+              playplay_license_client,
+              auth_store,
+              quality_policy) {}
+
+    [[nodiscard]] spotify::player::PlaybackQualityData buildPlaybackQualityData() const {
+        const auto tel = file_streamer.activeQualityTelemetry();
+        const auto creds = auth_store.snapshot();
+        spotify::player::PlaybackQualityData out;
+        out.present = true;
+        out.target_bitrate_available = tel.target_available;
+        out.hifi_status = 0U;  // HIFI_STATUS_NONE
+        out.target_bitrate_level =
+            spotify::streamer::UserAudioQualityPolicy::qualityTierToBitrateLevelWire(
+                tel.requested_tier == spotify::streamer::StreamQualityTier::Auto
+                    ? tel.effective_target_tier
+                    : tel.requested_tier);
+        if (tel.active_format_code >= 0) {
+            out.bitrate_level =
+                spotify::streamer::UserAudioQualityPolicy::formatCodeToBitrateLevelWire(
+                    tel.active_format_code);
+        } else {
+            out.bitrate_level = out.target_bitrate_level;
+        }
+        if (tel.is_local_file) {
+            out.strategy = 5U;     // BITRATE_STRATEGY_LOCAL_FILE
+            out.file_origin = 3U;  // FILE_ORIGIN_LOCAL
+        } else if (tel.from_disk_cache) {
+            out.strategy = 4U;     // BITRATE_STRATEGY_CACHED_FILE
+            out.file_origin = 1U;  // FILE_ORIGIN_INTERNAL
+        } else {
+            out.strategy = 1U;     // BITRATE_STRATEGY_BEST_MATCHING
+            out.file_origin = 1U;  // FILE_ORIGIN_INTERNAL
+        }
+        out.highest_available_quality =
+            spotify::streamer::UserAudioQualityPolicy::isPremiumCatalogue(creds.catalogue)
+                ? 4U   // BITRATE_LEVEL_VERY_HIGH
+                : 3U;  // BITRATE_LEVEL_HIGH
+        return out;
+    }
 
     static NativePlaybackServices& instance() {
         static NativePlaybackServices s_services;
@@ -167,6 +213,42 @@ MUSIFY_EXPORT void musify_engine_stop(void* handle) {
     engine->stop();
 }
 
+MUSIFY_EXPORT int32_t musify_engine_set_playback_speed(void* handle, double speed) {
+    if (!handle) return static_cast<int32_t>(EngineStatus::ErrorInvalidArg);
+    auto* engine = static_cast<AudioEngine*>(handle);
+    return static_cast<int32_t>(engine->setPlaybackSpeed(speed));
+}
+
+MUSIFY_EXPORT double musify_engine_get_playback_speed(void* handle) {
+    if (!handle) return 1.0;
+    auto* engine = static_cast<AudioEngine*>(handle);
+    return engine->getPlaybackSpeed();
+}
+
+MUSIFY_EXPORT void musify_engine_set_crossfade_duration_ms(void* handle, int32_t duration_ms) {
+    if (!handle) return;
+    auto* engine = static_cast<AudioEngine*>(handle);
+    engine->setCrossfadeDurationMs(duration_ms);
+}
+
+MUSIFY_EXPORT int32_t musify_engine_get_crossfade_duration_ms(void* handle) {
+    if (!handle) return 0;
+    auto* engine = static_cast<AudioEngine*>(handle);
+    return engine->getCrossfadeDurationMs();
+}
+
+MUSIFY_EXPORT void musify_engine_set_duck_gain(void* handle, float gain) {
+    if (!handle) return;
+    auto* engine = static_cast<AudioEngine*>(handle);
+    engine->setDuckGain(gain);
+}
+
+MUSIFY_EXPORT void musify_engine_notify_becoming_noisy(void* handle) {
+    if (!handle) return;
+    auto* engine = static_cast<AudioEngine*>(handle);
+    engine->notifyAudioBecomingNoisy();
+}
+
 // ===========================================================================
 // Telemetry (isLeaf-safe: no GC interaction, no allocation)
 // ===========================================================================
@@ -235,6 +317,70 @@ MUSIFY_EXPORT void musify_set_auth_session(
     if (cache_dir && cache_dir[0] != '\0') {
         services.disk_cache.setBaseCacheDir(cache_dir);
     }
+    if (access_token && access_token[0] != '\0') {
+        services.http_client.warmUpConnections();
+    }
+}
+
+MUSIFY_EXPORT void musify_set_audio_quality_settings(
+        int32_t wifi_tier,
+        int32_t cellular_tier,
+        int32_t allow_auto_adjust,
+        int32_t background_complete_active) {
+    auto& services = NativePlaybackServices::instance();
+    if (!services.quality_policy) {
+        return;
+    }
+    spotify::streamer::AudioQualitySettings settings = services.quality_policy->settingsSnapshot();
+    if (const auto parsed_wifi = spotify::streamer::parseStreamQualityTier(wifi_tier)) {
+        settings.wifi_quality = *parsed_wifi;
+    }
+    if (const auto parsed_cell = spotify::streamer::parseStreamQualityTier(cellular_tier)) {
+        settings.cellular_quality = *parsed_cell;
+    }
+    settings.allow_auto_adjust = (allow_auto_adjust != 0);
+    settings.background_complete_active_track = (background_complete_active != 0);
+    services.quality_policy->updateSettings(settings);
+}
+
+MUSIFY_EXPORT void musify_set_network_transport(
+        int32_t transport_kind,
+        int32_t offline_mode_active) {
+    auto& services = NativePlaybackServices::instance();
+    if (services.quality_policy) {
+        const auto kind =
+            spotify::streamer::parseNetworkTransportKind(transport_kind)
+                .value_or(spotify::streamer::NetworkTransportKind::Unknown);
+        services.quality_policy->updateTransport(kind, offline_mode_active != 0);
+    }
+    spotify::network::NativeTrafficController::instance().refreshRouteState();
+}
+
+MUSIFY_EXPORT void musify_prefetch_track_head(const char* track_uri) {
+    if (!track_uri || track_uri[0] == '\0') {
+        return;
+    }
+    auto& services = NativePlaybackServices::instance();
+    if (services.quality_policy && services.quality_policy->offlineModeSnapshot()) {
+        return;
+    }
+    const auto cached = services.track_info_provider.getCached(std::string(track_uri));
+    if (cached.has_value() && cached->hasPlayableSource()) {
+        services.file_streamer.prefetchTrackHead(*cached);
+    }
+}
+
+MUSIFY_EXPORT int64_t musify_get_native_audio_cache_bytes() {
+    return static_cast<int64_t>(
+        NativePlaybackServices::instance().disk_cache.computeTotalCacheBytes());
+}
+
+MUSIFY_EXPORT void musify_clear_native_audio_cache() {
+    auto& services = NativePlaybackServices::instance();
+    services.head_file_manager.resetSessionState();
+    services.storage_resolve_client.clearCache();
+    services.playplay_license_client.clearUserState();
+    services.disk_cache.clearSessionCache();
 }
 
 MUSIFY_EXPORT void musify_set_auth_refresh_port(int64_t dart_port) {
@@ -492,6 +638,9 @@ MUSIFY_EXPORT void* musify_cpi_create(void* engine_handle) {
     auto* cpi = new spotify::player::ContextPlayerImpl(
         std::move(routing_player),
         &NativePlaybackServices::instance().track_info_provider);
+    cpi->set_playback_quality_provider([]() {
+        return NativePlaybackServices::instance().buildPlaybackQualityData();
+    });
     cpi->set_cosmos_track_player(std::move(cosmos_player));
     return static_cast<void*>(cpi);
 }
@@ -502,6 +651,7 @@ MUSIFY_EXPORT void musify_cpi_destroy(void* handle) {
     if (auto cosmos = cpi->get_cosmos_track_player(); cosmos != nullptr) {
         cosmos->setCommandSink(nullptr);
     }
+    cpi->shutdown();
     delete cpi;
 }
 
@@ -1351,6 +1501,54 @@ MUSIFY_EXPORT void musify_connect_set_install_spotify_port(void* handle, int64_t
     }
     auto* bundle = static_cast<NativeConnectBundle*>(handle);
     set_connect_port_atomic(bundle, bundle->install_spotify_port, dart_port);
+}
+
+MUSIFY_EXPORT void musify_cpi_notify_becoming_noisy(void* handle) {
+    if (!handle) return;
+    auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(handle);
+    cpi->notify_becoming_noisy();
+}
+
+MUSIFY_EXPORT int32_t musify_cpi_handle_command_async(
+        void* handle,
+        const char* method,
+        const uint8_t* payload,
+        int32_t payload_len,
+        int64_t request_id,
+        int64_t reply_port) {
+    if (!handle || !method || method[0] == '\0' || payload_len < 0 ||
+        (payload_len > 0 && !payload) || reply_port == 0) {
+        return -1;
+    }
+    if (Dart_PostCObject_DL == nullptr) {
+        return -2;
+    }
+    auto* cpi = static_cast<spotify::player::ContextPlayerImpl*>(handle);
+    std::vector<uint8_t> payload_vec;
+    if (payload && payload_len > 0) {
+        payload_vec.assign(payload, payload + static_cast<size_t>(payload_len));
+    }
+    cpi->submit_command_async(
+        std::string(method),
+        std::move(payload_vec),
+        [reply_port, request_id](spotify::player::EsperantoCommandResult res) {
+            if (res.ok) {
+                post_rpc_result_to_dart_port(
+                    reply_port,
+                    request_id,
+                    spotify::connectstate::esperanto::EsperantoCallStatus::kOk,
+                    res.payload);
+            } else {
+                std::vector<uint8_t> err_bytes(
+                    res.error_message.begin(), res.error_message.end());
+                post_rpc_result_to_dart_port(
+                    reply_port,
+                    request_id,
+                    spotify::connectstate::esperanto::EsperantoCallStatus::kBackendFailure,
+                    err_bytes);
+            }
+        });
+    return 0;
 }
 
 MUSIFY_EXPORT void musify_connect_set_diagnostic_port(void* handle, int64_t dart_port) {

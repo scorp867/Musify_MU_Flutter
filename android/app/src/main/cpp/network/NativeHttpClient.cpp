@@ -1,5 +1,6 @@
 // ============================================================================
 // 1:1 Replicated Spotify Native HTTP Client (libcurl + mbedTLS + Android CA)
+// + Shared App-Wide Async curl_multi Reactor & Priority Worker Pool
 // Sources:
 // - `liborbit-jni-spotify.so` offsets 0x35a175, 0x378272 ("connect-state/v1/devices/")
 // - `liborbit-jni-spotify.so` offsets 0x44b598 ("POST"), 0x44b5b0 ("DELETE"), 0x44b5c8 ("PUT")
@@ -10,7 +11,9 @@
 
 #include "NativeHttpClient.h"
 
+#include "CurlMultiReactor.h"
 #include "NativeLog.h"
+#include "NativeTrafficController.h"
 
 #include <arpa/inet.h>
 #include <curl/curl.h>
@@ -28,8 +31,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace spotify::network {
@@ -109,6 +114,22 @@ size_t loadCertificatesFromDirectory(const char* dir_path,
     return loaded;
 }
 
+bool isCurlTlsError(CURLcode rc) noexcept {
+    switch (rc) {
+        case CURLE_SSL_CONNECT_ERROR:
+        case CURLE_PEER_FAILED_VERIFICATION:
+        case CURLE_SSL_CERTPROBLEM:
+        case CURLE_SSL_CIPHER:
+        case CURLE_SSL_CACERT_BADFILE:
+        case CURLE_SSL_PINNEDPUBKEYNOTMATCH:
+        case CURLE_SSL_INVALIDCERTSTATUS:
+        case CURLE_SSL_ISSUER_ERROR:
+            return true;
+        default:
+            return false;
+    }
+}
+
 class CurlEnvironment {
 public:
     static CurlEnvironment& instance() {
@@ -179,6 +200,20 @@ public:
         curl_easy_setopt(easy, CURLOPT_CAPATH, fallback_ca_dir_);
     }
 
+    CurlMultiReactor& asyncReactor() {
+        std::call_once(reactor_once_, [this]() {
+            async_reactor_ = std::make_unique<CurlMultiReactor>(NativeTrafficController::instance());
+        });
+        return *async_reactor_;
+    }
+
+    SharedPriorityPool& priorityPool() {
+        std::call_once(pool_once_, [this]() {
+            priority_pool_ = std::make_unique<SharedPriorityPool>(SharedPriorityPool::kDefaultWorkers);
+        });
+        return *priority_pool_;
+    }
+
 private:
     static constexpr size_t kMaxPooledHandles = 16;
 
@@ -200,6 +235,9 @@ private:
     }
 
     CurlEnvironment() {
+        // Construct NativeTrafficController BEFORE CurlEnvironment finishes so static teardown
+        // destroys CurlMultiReactor before NativeTrafficController.
+        (void)NativeTrafficController::instance();
         curl_global_init(CURL_GLOBAL_DEFAULT);
 
         share_handle_ = curl_share_init();
@@ -230,6 +268,15 @@ private:
     }
 
     ~CurlEnvironment() {
+        if (async_reactor_) {
+            async_reactor_->shutdown();
+        }
+        if (priority_pool_) {
+            priority_pool_->shutdown();
+        }
+        async_reactor_.reset();
+        priority_pool_.reset();
+
         {
             std::lock_guard<std::mutex> lock(pool_mutex_);
             shutting_down_ = true;
@@ -252,6 +299,11 @@ private:
     bool shutting_down_{false};
     std::string ca_pem_bundle_;
     const char* fallback_ca_dir_{kSystemCaDir};
+
+    std::once_flag reactor_once_;
+    std::once_flag pool_once_;
+    std::unique_ptr<CurlMultiReactor> async_reactor_;
+    std::unique_ptr<SharedPriorityPool> priority_pool_;
 };
 
 struct CurlEasyGuard {
@@ -334,9 +386,20 @@ std::string_view trimAsciiWhitespaceView(std::string_view sv) noexcept {
     return sv.substr(start, end - start);
 }
 
+int64_t parseRetryAfterMs(const std::string& header_value) noexcept {
+    if (header_value.empty()) return 0;
+    char* end_ptr = nullptr;
+    const long long seconds = std::strtoll(header_value.c_str(), &end_ptr, 10);
+    if (end_ptr != header_value.c_str() && seconds > 0) {
+        return std::min<int64_t>(seconds * 1000LL, 60000LL);
+    }
+    return 0;
+}
+
 struct ParsedHeaders {
     int64_t content_range_total{-1};
     int64_t content_length{-1};
+    int64_t retry_after_ms{0};
     bool accepts_ranges{false};
     std::vector<std::pair<std::string, std::string>> headers;
 };
@@ -349,6 +412,7 @@ size_t headerCollectorCallback(char* buffer, size_t size, size_t nitems, void* u
     if (equalsIgnoreCasePrefix(buffer, total, "HTTP/")) {
         parsed->content_range_total = -1;
         parsed->content_length = -1;
+        parsed->retry_after_ms = 0;
         parsed->accepts_ranges = false;
         parsed->headers.clear();
         return total;
@@ -389,6 +453,9 @@ size_t headerCollectorCallback(char* buffer, size_t size, size_t nitems, void* u
         if (equalsIgnoreCasePrefix(value.c_str(), value.size(), "bytes")) {
             parsed->accepts_ranges = true;
         }
+    } else if (equalsIgnoreCasePrefix(buffer, total, "retry-after:")) {
+        const std::string value = trimAsciiWhitespace(buffer + 12, total - 12);
+        parsed->retry_after_ms = parseRetryAfterMs(value);
     }
 
     return total;
@@ -581,6 +648,893 @@ bool hasHeaderCaseInsensitive(const std::vector<std::pair<std::string, std::stri
 
 }  // namespace
 
+// ===========================================================================
+// SharedPriorityPool implementation
+// ===========================================================================
+
+SharedPriorityPool::SharedPriorityPool(size_t worker_count) {
+    const size_t count = std::max<size_t>(1, worker_count);
+    workers_.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        workers_.emplace_back(&SharedPriorityPool::workerLoop, this);
+    }
+}
+
+SharedPriorityPool::~SharedPriorityPool() {
+    shutdown();
+}
+
+bool SharedPriorityPool::submit(CurlTransferPriority priority, std::function<void()> task) {
+    if (!task) return false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) {
+            return false;
+        }
+        queue_.push_back(TaskItem{priority, next_seq_++, std::move(task)});
+    }
+    cv_.notify_one();
+    return true;
+}
+
+void SharedPriorityPool::shutdown() noexcept {
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) {
+            return;
+        }
+        stopping_ = true;
+        to_join.swap(workers_);
+    }
+    cv_.notify_all();
+    for (auto& t : to_join) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+}
+
+void SharedPriorityPool::workerLoop() {
+    for (;;) {
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [this]() {
+                return stopping_ || !queue_.empty();
+            });
+            if (stopping_ && queue_.empty()) {
+                return;
+            }
+            auto best_it = queue_.begin();
+            for (auto it = queue_.begin() + 1; it != queue_.end(); ++it) {
+                if (static_cast<uint8_t>(it->priority) < static_cast<uint8_t>(best_it->priority) ||
+                    (it->priority == best_it->priority && it->sequence < best_it->sequence)) {
+                    best_it = it;
+                }
+            }
+            task = std::move(best_it->fn);
+            queue_.erase(best_it);
+        }
+        if (task) {
+            task();
+        }
+    }
+}
+
+// ===========================================================================
+// CurlMultiReactor implementation
+// ===========================================================================
+
+struct CurlMultiReactor::Impl {
+    struct WakeupGate {
+        std::mutex mu;
+        CURLM* multi{nullptr};
+    };
+
+    struct TransferEntry {
+        uint64_t id{0};
+        uint64_t sequence{0};
+        AsyncTransferRequest req;
+        std::atomic<bool> canceled{false};
+        std::atomic<bool> completed{false};
+
+        // Reactor-thread-only active state:
+        CURL* easy{nullptr};
+        struct curl_slist* header_list{nullptr};
+        TrafficPermit permit;
+        ParsedHeaders parsed_headers;
+        int64_t raw_stream_pos{0};
+        int64_t bytes_delivered{0};
+        bool aborted_by_caller{false};
+        bool completed_full_200_slice{false};
+        std::string url_copy;
+        std::string range_header;
+
+        [[nodiscard]] bool isCanceledNow() const {
+            if (canceled.load(std::memory_order_acquire)) {
+                return true;
+            }
+            if (req.cancel_pred && req.cancel_pred()) {
+                return true;
+            }
+            return false;
+        }
+    };
+
+    struct PendingCompletion {
+        std::shared_ptr<TransferEntry> entry;
+        AsyncTransferResult result;
+    };
+
+    explicit Impl(NativeTrafficController& traffic_ctrl)
+        : traffic_ctrl_(traffic_ctrl),
+          wakeup_gate_(std::make_shared<WakeupGate>()) {
+        multi_ = curl_multi_init();
+        if (multi_) {
+            curl_multi_setopt(multi_, CURLMOPT_MAX_TOTAL_CONNECTIONS, 8L);
+            curl_multi_setopt(multi_, CURLMOPT_MAX_HOST_CONNECTIONS, 4L);
+            curl_multi_setopt(multi_, CURLMOPT_MAXCONNECTS, 16L);
+            curl_multi_setopt(multi_, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+        }
+        {
+            std::lock_guard<std::mutex> glk(wakeup_gate_->mu);
+            wakeup_gate_->multi = multi_;
+        }
+
+        std::weak_ptr<WakeupGate> weak_gate = wakeup_gate_;
+        traffic_listener_id_ = traffic_ctrl_.addEventListener([weak_gate]() {
+            if (auto g = weak_gate.lock()) {
+                std::lock_guard<std::mutex> glk(g->mu);
+                if (g->multi) {
+                    curl_multi_wakeup(g->multi);
+                }
+            }
+        });
+
+        reactor_thread_ = std::thread(&Impl::reactorLoop, this);
+    }
+
+    ~Impl() {
+        shutdown();
+    }
+
+    void wakeReactor() noexcept {
+        std::lock_guard<std::mutex> glk(wakeup_gate_->mu);
+        if (wakeup_gate_->multi) {
+            curl_multi_wakeup(wakeup_gate_->multi);
+        }
+    }
+
+    uint64_t submit(AsyncTransferRequest request) {
+        if (request.url.empty() ||
+            (request.range_offset >= 0 && request.range_length == 0)) {
+            return 0;
+        }
+
+        auto entry = std::make_shared<TransferEntry>();
+        entry->req = std::move(request);
+        entry->url_copy = entry->req.url;
+        if (entry->req.range_offset >= 0 && entry->req.range_length > 0) {
+            const int64_t end_byte =
+                entry->req.range_offset + static_cast<int64_t>(entry->req.range_length) - 1;
+            char range_buf[64];
+            std::snprintf(range_buf, sizeof(range_buf), "%lld-%lld",
+                          static_cast<long long>(entry->req.range_offset),
+                          static_cast<long long>(end_byte));
+            entry->range_header = range_buf;
+        }
+
+        uint64_t assigned_id = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_ || !multi_) {
+                return 0;
+            }
+            assigned_id = next_transfer_id_++;
+            entry->id = assigned_id;
+            entry->sequence = next_seq_++;
+            by_id_[assigned_id] = entry;
+            pending_.push_back(entry);
+        }
+        wakeReactor();
+        return assigned_id;
+    }
+
+    void cancel(uint64_t transfer_id) noexcept {
+        if (transfer_id == 0) return;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = by_id_.find(transfer_id);
+            if (it != by_id_.end() && it->second) {
+                it->second->canceled.store(true, std::memory_order_release);
+                found = true;
+            }
+        }
+        if (found) {
+            wakeReactor();
+        }
+    }
+
+    void shutdown() noexcept {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (joined_) {
+                return;
+            }
+            stopping_ = true;
+            for (auto& [id, entry] : by_id_) {
+                (void)id;
+                if (entry) {
+                    entry->canceled.store(true, std::memory_order_release);
+                }
+            }
+            to_join = std::move(reactor_thread_);
+        }
+        wakeReactor();
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+        if (traffic_listener_id_ > 0) {
+            traffic_ctrl_.removeEventListener(traffic_listener_id_);
+            traffic_listener_id_ = 0;
+        }
+        {
+            std::lock_guard<std::mutex> glk(wakeup_gate_->mu);
+            wakeup_gate_->multi = nullptr;
+        }
+        if (multi_) {
+            curl_multi_cleanup(multi_);
+            multi_ = nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            joined_ = true;
+        }
+    }
+
+    [[nodiscard]] size_t pendingCount() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return pending_.size();
+    }
+
+    [[nodiscard]] size_t activeCount() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return active_count_;
+    }
+
+private:
+    static int multiXferInfoCallback(void* clientp,
+                                     curl_off_t /*dltotal*/,
+                                     curl_off_t /*dlnow*/,
+                                     curl_off_t /*ultotal*/,
+                                     curl_off_t /*ulnow*/) {
+        const auto* entry = static_cast<const TransferEntry*>(clientp);
+        if (entry && entry->isCanceledNow()) {
+            return 1;
+        }
+        return 0;
+    }
+
+    static size_t multiWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
+        const size_t total = size * nmemb;
+        auto* entry = static_cast<TransferEntry*>(userdata);
+        if (!entry) return total;
+
+        if (entry->isCanceledNow()) {
+            entry->aborted_by_caller = true;
+            return 0;
+        }
+        if (total == 0) return 0;
+
+        long http_code = 0;
+        curl_easy_getinfo(entry->easy, CURLINFO_RESPONSE_CODE, &http_code);
+        const auto* u8 = reinterpret_cast<const uint8_t*>(ptr);
+
+        // Full-stream download mode (e.g., HeadFileManager)
+        if (entry->req.range_offset < 0) {
+            if (http_code < 200 || http_code >= 300) {
+                return total;
+            }
+            const int64_t expected_total = entry->parsed_headers.content_length;
+            if (entry->req.on_chunk) {
+                if (!entry->req.on_chunk(u8, total, expected_total)) {
+                    entry->aborted_by_caller = true;
+                    return 0;
+                }
+            }
+            entry->bytes_delivered += static_cast<int64_t>(total);
+            return total;
+        }
+
+        // Byte-range stream mode (e.g., HttpRangeStreamCache)
+        if (http_code == 206) {
+            const int64_t total_size = entry->parsed_headers.content_range_total;
+            if (entry->req.on_chunk) {
+                if (!entry->req.on_chunk(u8, total, total_size)) {
+                    entry->aborted_by_caller = true;
+                    return 0;
+                }
+            }
+            entry->bytes_delivered += static_cast<int64_t>(total);
+            return total;
+        }
+
+        if (http_code == 200) {
+            const int64_t total_size = entry->parsed_headers.content_length;
+            const int64_t chunk_start = entry->raw_stream_pos;
+            const int64_t chunk_end = chunk_start + static_cast<int64_t>(total);
+            entry->raw_stream_pos = chunk_end;
+
+            const int64_t req_start = entry->req.range_offset;
+            const int64_t req_end = req_start + static_cast<int64_t>(entry->req.range_length);
+            const int64_t overlap_start = std::max(chunk_start, req_start);
+            const int64_t overlap_end = std::min(chunk_end, req_end);
+
+            if (overlap_end > overlap_start) {
+                const size_t slice_off = static_cast<size_t>(overlap_start - chunk_start);
+                const size_t slice_len = static_cast<size_t>(overlap_end - overlap_start);
+                if (entry->req.on_chunk) {
+                    if (!entry->req.on_chunk(u8 + slice_off, slice_len, total_size)) {
+                        entry->aborted_by_caller = true;
+                        return 0;
+                    }
+                }
+                entry->bytes_delivered += static_cast<int64_t>(slice_len);
+            }
+            if (chunk_end >= req_end) {
+                entry->completed_full_200_slice = true;
+                return 0;
+            }
+            return total;
+        }
+
+        return total;
+    }
+
+    static AsyncTransferResult makeSimpleResult(
+        uint64_t id,
+        AsyncTransferErrorKind kind,
+        std::string msg = {}) {
+        AsyncTransferResult res;
+        res.transfer_id = id;
+        res.error_kind = kind;
+        res.error_message = std::move(msg);
+        return res;
+    }
+
+    static void fireCompletions(std::vector<PendingCompletion>& completions) noexcept {
+        for (auto& item : completions) {
+            if (item.entry && !item.entry->completed.exchange(true, std::memory_order_acq_rel)) {
+                if (item.entry->req.on_complete) {
+                    item.entry->req.on_complete(item.result);
+                }
+            }
+        }
+        completions.clear();
+    }
+
+    void teardownEasyHandle(TransferEntry& entry, bool reusable) noexcept {
+        if (entry.easy) {
+            if (multi_) {
+                curl_multi_remove_handle(multi_, entry.easy);
+            }
+            CurlEnvironment::instance().releaseHandle(entry.easy, reusable);
+            entry.easy = nullptr;
+        }
+        if (entry.header_list) {
+            curl_slist_free_all(entry.header_list);
+            entry.header_list = nullptr;
+        }
+    }
+
+    bool attachAndStartEasy(const std::shared_ptr<TransferEntry>& entry,
+                            TrafficPermit permit,
+                            std::vector<PendingCompletion>& completions) {
+        CURL* easy = CurlEnvironment::instance().acquireHandle();
+        if (!easy) {
+            permit.complete(TransferOutcome::TransportFailure);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                by_id_.erase(entry->id);
+            }
+            completions.push_back(PendingCompletion{
+                entry,
+                makeSimpleResult(entry->id, AsyncTransferErrorKind::NetworkError, "curl_easy_init failed"),
+            });
+            return false;
+        }
+
+        entry->easy = easy;
+        entry->permit = std::move(permit);
+        entry->parsed_headers = ParsedHeaders{};
+        entry->raw_stream_pos = 0;
+        entry->bytes_delivered = 0;
+        entry->aborted_by_caller = false;
+        entry->completed_full_200_slice = false;
+
+        curl_easy_setopt(easy, CURLOPT_URL, entry->url_copy.c_str());
+        curl_easy_setopt(easy, CURLOPT_PIPEWAIT,
+                         entry->req.priority == CurlTransferPriority::BackgroundPrefetch ? 1L : 0L);
+        curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, entry->req.follow_redirects ? 1L : 0L);
+        curl_easy_setopt(easy, CURLOPT_MAXREDIRS, entry->req.follow_redirects ? 8L : 0L);
+        curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS,
+                         static_cast<long>(std::max(1000, entry->req.connect_timeout_ms)));
+        curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS,
+                         static_cast<long>(std::max(2000, entry->req.connect_timeout_ms + entry->req.read_timeout_ms)));
+        if (entry->req.low_speed_limit_bytes > 0 && entry->req.low_speed_time_sec > 0) {
+            curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, entry->req.low_speed_limit_bytes);
+            curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME, entry->req.low_speed_time_sec);
+        }
+        if (!entry->range_header.empty()) {
+            curl_easy_setopt(easy, CURLOPT_RANGE, entry->range_header.c_str());
+        }
+
+        struct curl_slist* hlist = nullptr;
+        hlist = curl_slist_append(hlist, "Accept-Encoding: identity");
+        for (const auto& kv : entry->req.headers) {
+            if (!equalsIgnoreCasePrefix(kv.first.c_str(), kv.first.size(), "accept-encoding") &&
+                (entry->range_header.empty() ||
+                 !equalsIgnoreCasePrefix(kv.first.c_str(), kv.first.size(), "range"))) {
+                const std::string line = kv.first + ": " + kv.second;
+                hlist = curl_slist_append(hlist, line.c_str());
+            }
+        }
+        entry->header_list = hlist;
+        if (hlist) {
+            curl_easy_setopt(easy, CURLOPT_HTTPHEADER, hlist);
+        }
+
+        curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, &headerCollectorCallback);
+        curl_easy_setopt(easy, CURLOPT_HEADERDATA, &entry->parsed_headers);
+        curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, &Impl::multiWriteCallback);
+        curl_easy_setopt(easy, CURLOPT_WRITEDATA, entry.get());
+        curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, &Impl::multiXferInfoCallback);
+        curl_easy_setopt(easy, CURLOPT_XFERINFODATA, entry.get());
+
+        const CURLMcode mc = curl_multi_add_handle(multi_, easy);
+        if (mc != CURLM_OK) {
+            entry->easy = nullptr;
+            CurlEnvironment::instance().releaseHandle(easy, false);
+            if (entry->header_list) {
+                curl_slist_free_all(entry->header_list);
+                entry->header_list = nullptr;
+            }
+            entry->permit.complete(TransferOutcome::TransportFailure);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                by_id_.erase(entry->id);
+            }
+            completions.push_back(PendingCompletion{
+                entry,
+                makeSimpleResult(entry->id, AsyncTransferErrorKind::NetworkError, curl_multi_strerror(mc)),
+            });
+            return false;
+        }
+
+        active_by_easy_[easy] = entry;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            active_count_ = active_by_easy_.size();
+        }
+        return true;
+    }
+
+    void classifyCompletedTransfer(const std::shared_ptr<TransferEntry>& entry,
+                                   CURLcode rc,
+                                   AsyncTransferResult& out_res,
+                                   TransferOutcome& out_outcome) const {
+        out_res.transfer_id = entry->id;
+        out_res.curl_code = static_cast<int32_t>(rc);
+        out_res.bytes_delivered = entry->bytes_delivered;
+        out_res.retry_after_ms = entry->parsed_headers.retry_after_ms;
+
+        long status_code = 0;
+        if (entry->easy) {
+            curl_easy_getinfo(entry->easy, CURLINFO_RESPONSE_CODE, &status_code);
+            char* eff_url = nullptr;
+            if (curl_easy_getinfo(entry->easy, CURLINFO_EFFECTIVE_URL, &eff_url) == CURLE_OK &&
+                eff_url) {
+                out_res.effective_url = eff_url;
+            }
+        }
+        out_res.http_status = static_cast<int32_t>(status_code);
+
+        if (entry->req.range_offset >= 0) {
+            out_res.total_resource_size = (status_code == 200 && entry->parsed_headers.content_length >= 0)
+                ? entry->parsed_headers.content_length
+                : entry->parsed_headers.content_range_total;
+        } else {
+            out_res.total_resource_size = entry->parsed_headers.content_length;
+        }
+
+        if (entry->aborted_by_caller || entry->isCanceledNow()) {
+            out_res.error_kind = AsyncTransferErrorKind::Canceled;
+            out_res.error_message = "Transfer canceled";
+            out_outcome = TransferOutcome::Canceled;
+            return;
+        }
+
+        if (entry->req.range_offset >= 0 && status_code == 200 && entry->completed_full_200_slice) {
+            out_res.error_kind = AsyncTransferErrorKind::None;
+            out_outcome = TransferOutcome::Success;
+            return;
+        }
+
+        if (rc != CURLE_OK) {
+            if (rc == CURLE_ABORTED_BY_CALLBACK) {
+                out_res.error_kind = AsyncTransferErrorKind::Canceled;
+                out_res.error_message = "Transfer aborted";
+                out_outcome = TransferOutcome::Canceled;
+                return;
+            }
+            if (isCurlTlsError(rc)) {
+                out_res.error_kind = AsyncTransferErrorKind::TlsError;
+                out_res.error_message = curl_easy_strerror(rc);
+                out_outcome = TransferOutcome::TransportFailure;
+                return;
+            }
+            if (rc == CURLE_OPERATION_TIMEDOUT) {
+                out_res.error_kind = AsyncTransferErrorKind::Timeout;
+                out_res.error_message = curl_easy_strerror(rc);
+                out_outcome = TransferOutcome::TimedOut;
+                return;
+            }
+            if (!NativeHttpClient::hasActiveNetworkRoute()) {
+                out_res.error_kind = AsyncTransferErrorKind::Offline;
+                out_res.error_message = "No active network route";
+                out_outcome = TransferOutcome::TransportFailure;
+                return;
+            }
+            out_res.error_kind = AsyncTransferErrorKind::NetworkError;
+            out_res.error_message = curl_easy_strerror(rc);
+            out_outcome = TransferOutcome::TransportFailure;
+            return;
+        }
+
+        if (entry->req.range_offset >= 0) {
+            if (status_code == 206 || status_code == 200) {
+                out_res.error_kind = AsyncTransferErrorKind::None;
+                out_outcome = TransferOutcome::Success;
+                return;
+            }
+            if (status_code == 416) {
+                if (entry->parsed_headers.content_range_total >= 0 &&
+                    entry->req.range_offset >= entry->parsed_headers.content_range_total) {
+                    out_res.error_kind = AsyncTransferErrorKind::None;
+                    out_outcome = TransferOutcome::Success;
+                    return;
+                }
+                out_res.error_kind = AsyncTransferErrorKind::HttpError;
+                out_res.error_message = "HTTP 416 Range Not Satisfiable";
+                out_outcome = TransferOutcome::Success;
+                return;
+            }
+        } else {
+            if (status_code >= 200 && status_code < 300) {
+                out_res.error_kind = AsyncTransferErrorKind::None;
+                out_outcome = TransferOutcome::Success;
+                return;
+            }
+        }
+
+        if (status_code == 401 || status_code == 403 || status_code == 404 || status_code == 410) {
+            out_res.error_kind = AsyncTransferErrorKind::ExpiredOrForbidden;
+            out_res.error_message = "HTTP " + std::to_string(status_code);
+            out_outcome = TransferOutcome::Success;
+            return;
+        }
+        if (status_code == 429) {
+            out_res.error_kind = AsyncTransferErrorKind::RateLimited;
+            out_res.error_message = "HTTP 429 Too Many Requests";
+            out_outcome = TransferOutcome::Success;
+            return;
+        }
+        out_res.error_kind = AsyncTransferErrorKind::HttpError;
+        out_res.error_message = "HTTP " + std::to_string(status_code);
+        out_outcome = TransferOutcome::Success;
+    }
+
+    void reactorLoop() {
+        while (true) {
+            std::vector<PendingCompletion> completions;
+            bool stopping_now = false;
+
+            // 1. Abort any active transfers that have been canceled or whose predicate fired.
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stopping_now = stopping_;
+            }
+
+            std::vector<CURL*> canceled_easies;
+            for (const auto& [easy, entry] : active_by_easy_) {
+                if (stopping_now || !entry || entry->isCanceledNow()) {
+                    canceled_easies.push_back(easy);
+                }
+            }
+            if (!canceled_easies.empty()) {
+                for (CURL* easy : canceled_easies) {
+                    auto it = active_by_easy_.find(easy);
+                    if (it == active_by_easy_.end()) continue;
+                    auto entry = std::move(it->second);
+                    active_by_easy_.erase(it);
+                    teardownEasyHandle(*entry, /*reusable=*/true);
+                    entry->permit.complete(TransferOutcome::Canceled);
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        by_id_.erase(entry->id);
+                        active_count_ = active_by_easy_.size();
+                    }
+                    completions.push_back(PendingCompletion{
+                        entry,
+                        makeSimpleResult(entry->id, AsyncTransferErrorKind::Canceled, "Canceled"),
+                    });
+                }
+            }
+
+            // 2. If shutting down, cancel all pending transfers and exit cleanly.
+            if (stopping_now) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    for (auto& entry : pending_) {
+                        if (entry) {
+                            by_id_.erase(entry->id);
+                            completions.push_back(PendingCompletion{
+                                entry,
+                                makeSimpleResult(entry->id, AsyncTransferErrorKind::Canceled, "Reactor shutdown"),
+                            });
+                        }
+                    }
+                    pending_.clear();
+                }
+                fireCompletions(completions);
+                return;
+            }
+
+            // 3. Evaluate cancel predicates unlocked, then extract canceled and ready entries under lock.
+            std::vector<std::shared_ptr<TransferEntry>> pending_snapshot;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                pending_snapshot = pending_;
+            }
+            for (const auto& entry : pending_snapshot) {
+                if (entry && entry->req.cancel_pred && entry->req.cancel_pred()) {
+                    entry->canceled.store(true, std::memory_order_release);
+                }
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            std::vector<std::shared_ptr<TransferEntry>> ready_candidates;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                std::sort(pending_.begin(), pending_.end(),
+                          [](const std::shared_ptr<TransferEntry>& a,
+                             const std::shared_ptr<TransferEntry>& b) {
+                              if (static_cast<uint8_t>(a->req.priority) !=
+                                  static_cast<uint8_t>(b->req.priority)) {
+                                  return static_cast<uint8_t>(a->req.priority) <
+                                         static_cast<uint8_t>(b->req.priority);
+                              }
+                              return a->sequence < b->sequence;
+                          });
+
+                std::vector<std::shared_ptr<TransferEntry>> still_pending;
+                still_pending.reserve(pending_.size());
+                for (auto& entry : pending_) {
+                    if (!entry || entry->canceled.load(std::memory_order_acquire)) {
+                        if (entry) {
+                            by_id_.erase(entry->id);
+                            completions.push_back(PendingCompletion{
+                                entry,
+                                makeSimpleResult(entry->id, AsyncTransferErrorKind::Canceled, "Canceled"),
+                            });
+                        }
+                        continue;
+                    }
+                    if (entry->req.ready_at <= now && ready_candidates.size() < 8U) {
+                        ready_candidates.push_back(std::move(entry));
+                    } else {
+                        still_pending.push_back(std::move(entry));
+                    }
+                }
+                pending_ = std::move(still_pending);
+            }
+
+            bool promotion_blocked = false;
+            std::vector<std::shared_ptr<TransferEntry>> requeue;
+            for (size_t i = 0; i < ready_candidates.size(); ++i) {
+                auto& entry = ready_candidates[i];
+                if (entry->isCanceledNow()) {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        by_id_.erase(entry->id);
+                    }
+                    completions.push_back(PendingCompletion{
+                        entry,
+                        makeSimpleResult(entry->id, AsyncTransferErrorKind::Canceled, "Canceled"),
+                    });
+                    continue;
+                }
+
+                TrafficPermit permit = traffic_ctrl_.tryAcquirePermit(
+                    entry->req.traffic_priority,
+                    entry->req.offline_policy,
+                    entry->req.traffic_tag);
+
+                if (!permit) {
+                    if (!traffic_ctrl_.isOnline() &&
+                        entry->req.offline_policy == OfflinePolicy::FailFastOffline) {
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            by_id_.erase(entry->id);
+                        }
+                        completions.push_back(PendingCompletion{
+                            entry,
+                            makeSimpleResult(entry->id, AsyncTransferErrorKind::Offline, "Offline"),
+                        });
+                        continue;
+                    }
+                    promotion_blocked = true;
+                    requeue.push_back(std::move(entry));
+                    continue;
+                }
+
+                (void)attachAndStartEasy(entry, std::move(permit), completions);
+            }
+
+            if (!requeue.empty()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto& entry : requeue) {
+                    pending_.push_back(std::move(entry));
+                }
+            }
+
+            fireCompletions(completions);
+
+            // 4. Drive libcurl multi state machine and harvest completed transfers.
+            if (!multi_) {
+                return;
+            }
+            int still_running = 0;
+            curl_multi_perform(multi_, &still_running);
+
+            int msgs_left = 0;
+            while (CURLMsg* msg = curl_multi_info_read(multi_, &msgs_left)) {
+                if (msg->msg != CURLMSG_DONE) continue;
+                CURL* easy = msg->easy_handle;
+                const CURLcode rc = msg->data.result;
+                auto it = active_by_easy_.find(easy);
+                if (it == active_by_easy_.end()) {
+                    curl_multi_remove_handle(multi_, easy);
+                    continue;
+                }
+
+                auto entry = std::move(it->second);
+                active_by_easy_.erase(it);
+
+                AsyncTransferResult res;
+                TransferOutcome outcome = TransferOutcome::TransportFailure;
+                classifyCompletedTransfer(entry, rc, res, outcome);
+
+                teardownEasyHandle(*entry, /*reusable=*/true);
+                entry->permit.complete(outcome);
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    by_id_.erase(entry->id);
+                    active_count_ = active_by_easy_.size();
+                }
+                completions.push_back(PendingCompletion{std::move(entry), std::move(res)});
+            }
+
+            const bool freed_slots = !completions.empty();
+            fireCompletions(completions);
+
+            // Re-loop immediately if a slot just freed and unblocked pending transfers are waiting.
+            bool has_immediate_work = false;
+            int64_t next_delay_ms = -1;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (stopping_) {
+                    continue;
+                }
+                const auto check_now = std::chrono::steady_clock::now();
+                for (const auto& entry : pending_) {
+                    if (!entry) continue;
+                    if (entry->isCanceledNow()) {
+                        has_immediate_work = true;
+                        break;
+                    }
+                    if (entry->req.ready_at <= check_now) {
+                        if (!promotion_blocked || freed_slots) {
+                            has_immediate_work = true;
+                            break;
+                        }
+                    } else {
+                        const int64_t delta_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            entry->req.ready_at - check_now).count();
+                        if (next_delay_ms < 0 || delta_ms < next_delay_ms) {
+                            next_delay_ms = std::max<int64_t>(1, delta_ms);
+                        }
+                    }
+                }
+            }
+            if (has_immediate_work) {
+                continue;
+            }
+
+            long curl_timeout_ms = -1;
+            curl_multi_timeout(multi_, &curl_timeout_ms);
+
+            int poll_timeout_ms = active_by_easy_.empty() ? 60000 : 1000;
+            if (curl_timeout_ms >= 0) {
+                poll_timeout_ms = static_cast<int>(std::min<long>(curl_timeout_ms, 5000));
+            }
+            if (next_delay_ms >= 0 && next_delay_ms < poll_timeout_ms) {
+                poll_timeout_ms = static_cast<int>(next_delay_ms);
+            }
+
+            int numfds = 0;
+            (void)curl_multi_poll(multi_, nullptr, 0, poll_timeout_ms, &numfds);
+        }
+    }
+
+    NativeTrafficController& traffic_ctrl_;
+    int32_t traffic_listener_id_{0};
+    std::shared_ptr<WakeupGate> wakeup_gate_;
+    CURLM* multi_{nullptr};
+
+    mutable std::mutex mutex_;
+    bool stopping_{false};
+    bool joined_{false};
+    uint64_t next_transfer_id_{1};
+    uint64_t next_seq_{1};
+    std::vector<std::shared_ptr<TransferEntry>> pending_;
+    std::unordered_map<uint64_t, std::shared_ptr<TransferEntry>> by_id_;
+    size_t active_count_{0};
+
+    // Reactor-thread-only map
+    std::unordered_map<CURL*, std::shared_ptr<TransferEntry>> active_by_easy_;
+    std::thread reactor_thread_;
+};
+
+CurlMultiReactor::CurlMultiReactor(NativeTrafficController& traffic_ctrl)
+    : impl_(std::make_unique<Impl>(traffic_ctrl)) {}
+
+CurlMultiReactor::~CurlMultiReactor() {
+    shutdown();
+}
+
+uint64_t CurlMultiReactor::submit(AsyncTransferRequest request) {
+    return impl_ ? impl_->submit(std::move(request)) : 0;
+}
+
+void CurlMultiReactor::cancel(uint64_t transfer_id) noexcept {
+    if (impl_) {
+        impl_->cancel(transfer_id);
+    }
+}
+
+void CurlMultiReactor::shutdown() noexcept {
+    if (impl_) {
+        impl_->shutdown();
+    }
+}
+
+size_t CurlMultiReactor::pendingCount() const noexcept {
+    return impl_ ? impl_->pendingCount() : 0;
+}
+
+size_t CurlMultiReactor::activeCount() const noexcept {
+    return impl_ ? impl_->activeCount() : 0;
+}
+
+// ===========================================================================
+// NativeHttpClient implementation
+// ===========================================================================
+
 NativeHttpClient::NativeHttpClient(AuthSessionStore& auth_store)
     : auth_store_(auth_store) {
     (void)CurlEnvironment::instance();
@@ -589,6 +1543,55 @@ NativeHttpClient::NativeHttpClient(AuthSessionStore& auth_store)
 NativeHttpClient& NativeHttpClient::defaultInstance() {
     static NativeHttpClient instance(AuthSessionStore::instance());
     return instance;
+}
+
+CurlMultiReactor& NativeHttpClient::asyncReactor() const {
+    return CurlEnvironment::instance().asyncReactor();
+}
+
+SharedPriorityPool& NativeHttpClient::priorityPool() const {
+    return CurlEnvironment::instance().priorityPool();
+}
+
+void NativeHttpClient::warmUpConnections() const {
+    if (!hasActiveNetworkRoute()) {
+        return;
+    }
+    static constexpr const char* kWarmupHosts[] = {
+        "https://heads-fa.spotify.com/",
+        "https://spclient.wg.spotify.com/",
+        "https://gae2-spclient.spotify.com/",
+    };
+    auto& pool = priorityPool();
+    for (const char* url : kWarmupHosts) {
+        std::string target(url);
+        pool.submit(CurlTransferPriority::BackgroundPrefetch, [target = std::move(target)]() {
+            if (!hasActiveNetworkRoute()) {
+                return;
+            }
+            CurlEasyGuard easy;
+            if (!easy.handle) {
+                return;
+            }
+            curl_easy_setopt(easy.handle, CURLOPT_URL, target.c_str());
+            curl_easy_setopt(easy.handle, CURLOPT_NOBODY, 1L);
+            curl_easy_setopt(easy.handle, CURLOPT_CONNECTTIMEOUT_MS, 2000L);
+            curl_easy_setopt(easy.handle, CURLOPT_TIMEOUT_MS, 2500L);
+            curl_easy_setopt(easy.handle, CURLOPT_FOLLOWLOCATION, 0L);
+            const CURLcode rc = curl_easy_perform(easy.handle);
+            easy.reusable = (rc == CURLE_OK);
+        });
+    }
+}
+
+std::string NativeHttpClient::defaultUserAgent(PlatformHeaderPolicy policy) const {
+    const ClientHeaderProfile profile = auth_store_.client_profile();
+    if (policy == PlatformHeaderPolicy::AndroidApp) {
+        return (profile.send_origin_headers || profile.user_agent.empty())
+            ? std::string(kAndroidUserAgent)
+            : profile.user_agent;
+    }
+    return profile.user_agent.empty() ? std::string(kWebPlayerUserAgent) : profile.user_agent;
 }
 
 const std::string& NativeHttpClient::caPemBundle() noexcept {
@@ -791,7 +1794,9 @@ HttpResponse NativeHttpClient::executeWithAuthRetry(
         if (!hasActiveNetworkRoute()) {
             const std::string safe_url = sanitize_url_for_log(url);
             NET_LOGW("%s %s aborted: no active network route", method.c_str(), safe_url.c_str());
-            return HttpResponse{};
+            HttpResponse offline;
+            offline.error_message = "No active network route";
+            return offline;
         }
 
         const AuthCredentials creds = auth_store_.snapshot();
@@ -1011,6 +2016,8 @@ HttpResponse NativeHttpClient::executeOnce(
         std::chrono::steady_clock::now() - start_tp).count();
 
     if (rc != CURLE_OK) {
+        out.curl_code = static_cast<int32_t>(rc);
+        out.error_message = curl_easy_strerror(rc);
         NET_LOGW("%s %s -> transport_failed err=%s (%d) latency=%lldms req_bytes=%zu",
                  method.c_str(),
                  safe_url.c_str(),
@@ -1193,6 +2200,7 @@ HttpRangeResult NativeHttpClient::streamByteRange(
     }
     if (!hasActiveNetworkRoute()) {
         out.status = RangeFetchStatus::Offline;
+        out.error_message = "No active network route";
         return out;
     }
 
@@ -1231,12 +2239,14 @@ HttpRangeResult NativeHttpClient::streamByteRange(
 
     ParsedHeaders parsed_headers;
     std::vector<uint8_t> raw_body;
-    raw_body.reserve(length + 256);
+    if (!on_chunk) {
+        raw_body.reserve(length + 256);
+    }
 
     RangeStreamWriteContext stream_ctx{
         easy.handle,
         &parsed_headers,
-        &raw_body,
+        on_chunk ? nullptr : &raw_body,
         &on_chunk,
         &cancel_ctx,
         offset,
@@ -1268,6 +2278,7 @@ HttpRangeResult NativeHttpClient::streamByteRange(
     long status_code = 0;
     curl_easy_getinfo(easy.handle, CURLINFO_RESPONSE_CODE, &status_code);
     out.http_status = static_cast<int32_t>(status_code);
+    out.curl_code = static_cast<int32_t>(rc);
     out.total_size = parsed_headers.content_range_total;
 
     if (status_code == 200 && stream_ctx.completed_full_200_slice) {
@@ -1282,6 +2293,15 @@ HttpRangeResult NativeHttpClient::streamByteRange(
     if (rc != CURLE_OK) {
         if (rc == CURLE_ABORTED_BY_CALLBACK) {
             out.status = RangeFetchStatus::Canceled;
+            return out;
+        }
+        out.error_message = curl_easy_strerror(rc);
+        if (isCurlTlsError(rc)) {
+            out.status = RangeFetchStatus::TlsError;
+            return out;
+        }
+        if (rc == CURLE_OPERATION_TIMEDOUT) {
+            out.status = RangeFetchStatus::Timeout;
             return out;
         }
         if (!hasActiveNetworkRoute()) {
@@ -1311,16 +2331,29 @@ HttpRangeResult NativeHttpClient::streamByteRange(
     }
 
     if (status_code == 416) {
-        out.status = RangeFetchStatus::Ok;
+        if (parsed_headers.content_range_total >= 0 && offset >= parsed_headers.content_range_total) {
+            out.status = RangeFetchStatus::Ok;
+        } else {
+            out.status = RangeFetchStatus::HttpError;
+            out.error_message = "HTTP 416 Range Not Satisfiable";
+        }
         return out;
     }
 
     if (status_code == 401 || status_code == 403 || status_code == 404 || status_code == 410) {
         out.status = RangeFetchStatus::ExpiredOrForbidden;
+        out.error_message = "HTTP " + std::to_string(status_code);
+        return out;
+    }
+
+    if (status_code == 429) {
+        out.status = RangeFetchStatus::RateLimited;
+        out.error_message = "HTTP 429 Too Many Requests";
         return out;
     }
 
     out.status = RangeFetchStatus::HttpError;
+    out.error_message = "HTTP " + std::to_string(status_code);
     return out;
 }
 
@@ -1339,6 +2372,7 @@ HttpStreamResult NativeHttpClient::downloadToStream(
         return out;
     }
     if (!hasActiveNetworkRoute()) {
+        out.error_message = "No active network route";
         return out;
     }
 
@@ -1392,12 +2426,14 @@ HttpStreamResult NativeHttpClient::downloadToStream(
     out.status_code = static_cast<int32_t>(status_code);
     out.content_length = parsed_headers.content_length;
     out.bytes_received = stream_ctx.bytes_received;
+    out.curl_code = static_cast<int32_t>(rc);
 
     if (stream_ctx.aborted_by_callback) {
         out.canceled = true;
         return out;
     }
     if (rc != CURLE_OK) {
+        out.error_message = curl_easy_strerror(rc);
         const std::string safe_url = sanitize_url_for_log(url);
         NET_LOGW("downloadToStream %s failed: %s (%d)",
                  safe_url.c_str(), curl_easy_strerror(rc), static_cast<int>(rc));

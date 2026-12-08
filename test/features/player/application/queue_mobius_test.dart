@@ -5,13 +5,21 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:musify_mu/features/player/application/queue/mobius/player_queue_mobius_controller.dart';
 import 'package:musify_mu/features/player/data/esperanto/context_player_play_client.dart';
 import 'package:musify_mu/features/player/data/esperanto/context_player_queue_client.dart';
+import 'package:musify_mu/features/player/data/esperanto/context_player_state_client.dart';
 import 'package:musify_mu/features/player/data/esperanto/esperanto_transport.dart';
+import 'package:musify_mu/features/player/data/esperanto/proto/es_context_player_error.pb.dart'
+    as proto_err;
 import 'package:musify_mu/features/player/data/queue/queue_key_resolver.dart';
+import 'package:musify_mu/features/player/domain/commands/add_to_queue_command.dart';
+import 'package:musify_mu/features/player/domain/commands/options/command_options.dart';
+import 'package:musify_mu/features/player/domain/commands/options/logging_params.dart';
 import 'package:musify_mu/features/player/domain/commands/play_command.dart';
 import 'package:musify_mu/features/player/domain/commands/set_queue_command.dart';
 import 'package:musify_mu/features/player/domain/models/context.dart';
 import 'package:musify_mu/features/player/domain/models/context_track.dart';
+import 'package:musify_mu/features/player/domain/models/error_type.dart';
 import 'package:musify_mu/features/player/domain/models/play_origin.dart';
+import 'package:musify_mu/features/player/domain/models/player_error.dart';
 import 'package:musify_mu/features/player/domain/models/player_options.dart';
 import 'package:musify_mu/features/player/domain/models/player_queue.dart';
 import 'package:musify_mu/features/player/domain/models/player_response.dart';
@@ -317,12 +325,14 @@ void main() {
       // Optimistically hidden while SetQueue is in flight.
       expect(controller.state.visibleTracks.map((t) => t.uid), equals(['u2']));
 
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final rolledBack = await controller.stream.firstWhere(
+        (m) => m.pendingRemovalKeys.isEmpty && m.errorMessage != null,
+      );
 
       // Rolled back cleanly after backend failure: t1 is visible again!
-      expect(controller.state.pendingRemovalKeys, isEmpty);
-      expect(controller.state.visibleTracks.map((t) => t.uid), equals(['u1', 'u2']));
-      expect(controller.state.errorMessage, equals('set_queue_rejected'));
+      expect(rolledBack.pendingRemovalKeys, isEmpty);
+      expect(rolledBack.visibleTracks.map((t) => t.uid), equals(['u1', 'u2']));
+      expect(rolledBack.errorMessage, equals('set_queue_rejected'));
     });
 
     test('playContext forces CommandOptions(onlyForLocalDevice: true) for Vault contexts only', () async {
@@ -353,6 +363,130 @@ void main() {
       );
       expect(fakePlayClient.commands.length, equals(2));
       expect(fakePlayClient.commands[1].commandOptions, isNull);
+    });
+
+    test('PlayerQueueMobiusController exposes stateClient error stream via playerErrors and updates errorMessage', () async {
+      final stateTransport = _MockStateErrorTransport();
+      addTearDown(stateTransport.close);
+      final stateClient = ContextPlayerStateClient(stateTransport);
+
+      final controller = PlayerQueueMobiusController(
+        stateClient: stateClient,
+        initialModel: const QueueModel(isLoading: false),
+      );
+      addTearDown(() async {
+        await controller.close();
+      });
+
+      final received = <PlayerError>[];
+      final sub = controller.playerErrors.listen(received.add);
+      addTearDown(sub.cancel);
+
+      final errProto = proto_err.ContextPlayerError()
+        ..code = proto_err.ContextPlayerError_ErrorCode.QUEUE_REVISION_MISMATCH
+        ..data['reasons'] = 'QUEUE_REVISION_MISMATCH';
+      stateTransport.errorStreamController.add(
+        Uint8List.fromList(errProto.writeToBuffer()),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(received, hasLength(1));
+      expect(received.single.error, equals(ErrorType.queueRevisionMismatch));
+      expect(received.single.reasons, equals('QUEUE_REVISION_MISMATCH'));
+      expect(
+        controller.state.errorMessage,
+        equals('queueRevisionMismatch: QUEUE_REVISION_MISMATCH'),
+      );
+    });
+
+    test('playContext dispatches QueueErrorEvent when engine rejects PlayCommand', () async {
+      final failingPlayClient = _RecordingPlayClient(
+        responseToReturn: const PlayerResponseFailure('play_restricted'),
+      );
+      final controller = PlayerQueueMobiusController(
+        playClient: failingPlayClient,
+        initialModel: const QueueModel(isLoading: false),
+      );
+      addTearDown(() async {
+        await controller.close();
+      });
+
+      await controller.playContext(
+        Context.builder('spotify:playlist:abc').build(),
+        playOrigin: const PlayOrigin(featureIdentifier: 'playlist'),
+      );
+
+      expect(controller.state.errorMessage, equals('play_restricted'));
+    });
+
+    test('playContext dispatches QueueErrorEvent and rethrows when play() throws async transport error', () async {
+      final throwingPlayClient = _ThrowingPlayClient(
+        StateError('transport_destroyed'),
+      );
+      final controller = PlayerQueueMobiusController(
+        playClient: throwingPlayClient,
+        initialModel: const QueueModel(isLoading: false),
+      );
+      addTearDown(() async {
+        await controller.close();
+      });
+
+      await expectLater(
+        controller.playContext(
+          Context.builder('spotify:playlist:boom').build(),
+          playOrigin: const PlayOrigin(featureIdentifier: 'playlist'),
+        ),
+        throwsStateError,
+      );
+      expect(
+        controller.state.errorMessage,
+        contains('transport_destroyed'),
+      );
+    });
+
+    test('QueueMobiusEffectHandler preserves staged edits across RemoveTracks -> AddToQueue -> RemoveTracks under delayed queueStream', () async {
+      final t1 = ContextTrack.builder('spotify:track:1').uid('u1').build();
+      final t2 = ContextTrack.builder('spotify:track:2').uid('u2').build();
+      final t3 = ContextTrack.builder('spotify:track:3').uid('u3').build();
+      final added = ContextTrack.builder('spotify:track:added').uid('ua').build();
+      final initialQueue = PlayerQueue(revision: '10', nextTracks: [t1, t2, t3]);
+
+      final fakeQueueClient = _AsyncAddAndSetQueueClient();
+      final handler = QueueMobiusEffectHandler(
+        queueClient: fakeQueueClient,
+        getCurrentQueue: () => initialQueue,
+        getCurrentModel: () => QueueModel(playerQueue: initialQueue),
+      );
+      handler.notifyEngineQueueCommitted(initialQueue);
+
+      // Enqueue all 3 mutations concurrently while queueStream has NOT yet delivered rev=11/12!
+      final f1 = handler.handleEffect(RemoveTracksEffect([t1]));
+      final f2 = handler.handleEffect(AddToQueueEffect(track: added));
+      final f3 = handler.handleEffect(RemoveTracksEffect([t2]));
+
+      // Now deliver async rev=11 AFTER RemoveTracks(t1) was accepted (in between queued steps).
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      handler.notifyEngineQueueCommitted(
+        PlayerQueue(revision: '11', nextTracks: [t2, t3]),
+      );
+
+      final results = await Future.wait([f1, f2, f3]);
+      expect(results, equals([null, null, null]));
+      expect(fakeQueueClient.setQueueCommands, hasLength(2));
+      expect(fakeQueueClient.setQueueCommands[0].queueRevision, equals('10'));
+      expect(
+        fakeQueueClient.setQueueCommands[0].nextTracks.map((t) => t.uid),
+        equals(['u2', 'u3']),
+      );
+      // After delayed RemoveTracks(t1) rev=11 + staged AddToQueue(added), second SetQueue:
+      // 1) Carries updated rev='11',
+      // 2) Does NOT resurrect t1,
+      // 3) Preserves the newly added track alongside remaining context track u3!
+      expect(fakeQueueClient.setQueueCommands[1].queueRevision, equals('11'));
+      expect(
+        fakeQueueClient.setQueueCommands[1].nextTracks.map((t) => t.uri),
+        equals(['spotify:track:added', 'spotify:track:3']),
+      );
     });
   });
 }
@@ -388,15 +522,87 @@ final class _AsyncRecordingQueueClient extends ContextPlayerQueueClient {
   }
 }
 
+final class _MockStateErrorTransport implements EsperantoTransport {
+  final StreamController<Uint8List> errorStreamController =
+      StreamController<Uint8List>.broadcast();
+
+  Future<void> close() => errorStreamController.close();
+
+  @override
+  Future<Uint8List> callSingle(
+    String service,
+    String method,
+    Uint8List payload,
+  ) async =>
+      Uint8List(0);
+
+  @override
+  Stream<Uint8List> callStream(
+    String service,
+    String method,
+    Uint8List payload,
+  ) {
+    if (method == 'GetError') {
+      return errorStreamController.stream;
+    }
+    return const Stream<Uint8List>.empty();
+  }
+
+  @override
+  Uint8List callSync(String service, String method, Uint8List payload) =>
+      Uint8List(0);
+}
+
+final class _AsyncAddAndSetQueueClient extends ContextPlayerQueueClient {
+  final List<SetQueueCommand> setQueueCommands = [];
+  final List<AddToQueueCommand> addCommands = [];
+
+  _AsyncAddAndSetQueueClient() : super(const _NoopTransport());
+
+  @override
+  Future<PlayerResponse> setQueue(SetQueueCommand command) async {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    setQueueCommands.add(command);
+    return const PlayerResponseSuccess();
+  }
+
+  @override
+  Future<PlayerResponse> addToQueue(
+    Object trackOrCommand, {
+    CommandOptions? options,
+    LoggingParams? loggingParams,
+  }) async {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    if (trackOrCommand is AddToQueueCommand) {
+      addCommands.add(trackOrCommand);
+    }
+    return const PlayerResponseSuccess();
+  }
+}
+
+final class _ThrowingPlayClient extends ContextPlayerPlayClient {
+  final Object errorToThrow;
+
+  _ThrowingPlayClient(this.errorToThrow) : super(const _NoopTransport());
+
+  @override
+  Future<PlayerResponse> play(PlayCommand command) async {
+    throw errorToThrow;
+  }
+}
+
 final class _RecordingPlayClient extends ContextPlayerPlayClient {
   final List<PlayCommand> commands = [];
+  final PlayerResponse responseToReturn;
 
-  _RecordingPlayClient() : super(const _NoopTransport());
+  _RecordingPlayClient({
+    this.responseToReturn = const PlayerResponseSuccess(),
+  }) : super(const _NoopTransport());
 
   @override
   Future<PlayerResponse> play(PlayCommand command) async {
     commands.add(command);
-    return const PlayerResponseSuccess();
+    return responseToReturn;
   }
 }
 

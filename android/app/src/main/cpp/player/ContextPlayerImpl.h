@@ -30,7 +30,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -60,6 +62,22 @@ enum class PlaybackOrigin : uint8_t {
     kLocal = 0,
     kRemoteMirrored = 1,
 };
+
+enum class EsperantoResponseError : int32_t {
+    Ok = 0,
+    Restricted = 1,
+    Ignoring = 2,
+    Failed = 3,
+};
+
+struct EsperantoCommandResult {
+    bool ok{false};
+    bool command_accepted{false};
+    std::vector<uint8_t> payload;
+    std::string error_message;
+};
+
+using AsyncCommandCallback = std::function<void(EsperantoCommandResult)>;
 
 /// 1:1 replica of spotify.player.esperanto.proto.ContextPlayer / ContextPlayerImpl
 /// Command dispatcher and session/queue orchestrator in liborbit-jni-spotify.so.
@@ -156,6 +174,9 @@ public:
     /// Callback invoked when an error occurs
     using ErrorCallback = std::function<void(const std::string& error_code, const std::string& message)>;
 
+    /// Provider queried during state emission to stamp authoritative audio quality telemetry.
+    using PlaybackQualityProvider = std::function<PlaybackQualityData()>;
+
     /// `liborbit-jni-spotify.so` `player.arch = "3"` (`core-list-player`) full-load clip limits:
     /// - `ListPlayerConfig` @ `0x127f4b0` (`full_load_clip_prev_item_limit = 0x14` = 20)
     /// - `ListPlayerConfig` @ `0x127f4c8` (`full_load_clip_next_item_limit = 0x50` = 80)
@@ -197,6 +218,7 @@ public:
         std::unordered_map<std::string, std::string> modes;
         std::vector<std::string> signals;
         SleepTimerState sleep_timer;
+        PlaybackQualityData playback_quality;
         bool has_player_state{false};
     };
 
@@ -245,6 +267,7 @@ public:
     void set_state_changed_callback(StateChangedCallback cb);
     void set_queue_changed_callback(QueueChangedCallback cb);
     void set_error_callback(ErrorCallback cb);
+    void set_playback_quality_provider(PlaybackQualityProvider provider);
 
     /// Connect subsystem bidirectional hooks (listener/delegate must outlive registration
     /// or detach before destruction).
@@ -277,6 +300,22 @@ public:
 
     /// Main Esperanto RPC command dispatcher matching Spotify method routing
     bool handle_command(const std::string& method, const uint8_t* payload, size_t payload_len);
+
+    /// Async non-blocking Esperanto command dispatcher executed serially on the ContextPlayer actor.
+    void submit_command_async(std::string method,
+                              std::vector<uint8_t> payload,
+                              AsyncCommandCallback on_complete);
+
+    /// Synchronously executes an Esperanto command on the actor and returns serialized ResponseWithReasons
+    /// or SessionResponse payload bytes.
+    [[nodiscard]] EsperantoCommandResult handle_command_with_result(
+        const std::string& method, const uint8_t* payload, size_t payload_len);
+
+    /// Handles Android AUDIO_BECOMING_NOISY safely via the serialized actor without touching remote playback.
+    void notify_becoming_noisy();
+
+    /// Stops internal worker threads and detaches player callbacks deterministically.
+    void shutdown();
 
     /// 1:1 Spotify command entry points
     bool play(const uint8_t* payload, size_t len);
@@ -399,10 +438,84 @@ private:
         const std::vector<std::pair<std::string, metadata::TrackInfo>>& updates);
     void on_track_player_error(int32_t code, const std::string& message);
 
-    void emit_state_locked(bool sync_player_position = true);
+    struct TrackPlayerSnapshot {
+        bool has_track{false};
+        std::optional<context_view::Entry> track;
+        rendering::TrackPlayerState state;
+    };
+
+    [[nodiscard]] TrackPlayerSnapshot snapshot_track_player_unlocked() const;
+    void invalidate_next_track_unlocked() const;
+
+    void start_actor_thread();
+    void stop_actor_thread();
+    void actor_worker_loop();
+    void post_actor_task(std::function<void()> task, std::function<void()> on_cancel = {});
+    void run_on_actor_sync(std::function<void()> task);
+
+    [[nodiscard]] EsperantoCommandResult handle_command_actor(
+        const std::string& method, const uint8_t* payload, size_t payload_len);
+    [[nodiscard]] EsperantoCommandResult make_response_result(
+        bool command_accepted,
+        EsperantoResponseError err,
+        const std::string& reasons) const;
+    [[nodiscard]] EsperantoCommandResult make_session_response_result(
+        const std::string& session_id) const;
+
+    bool play_actor(const uint8_t* payload, size_t len);
+    EsperantoResponseError pause_actor(std::string& out_reason);
+    bool resume_actor(std::string& out_reason);
+    bool seek_to_actor(int64_t position_ms);
+    bool seek_to_payload_actor(const uint8_t* payload, size_t len, std::string& out_reason);
+    EsperantoResponseError skip_next_impl_actor(
+        bool override_restrictions,
+        const context_view::Entry& target_track,
+        std::string& out_reason);
+    EsperantoResponseError skip_prev_impl_actor(
+        bool override_restrictions,
+        bool allow_seeking,
+        const context_view::Entry& target_track,
+        std::string& out_reason);
+    EsperantoResponseError add_to_queue_actor(
+        const uint8_t* payload, size_t len, std::string& out_reason);
+    EsperantoResponseError set_queue_actor(
+        const uint8_t* payload, size_t len, std::string& out_reason);
+    EsperantoResponseError play_as_next_in_queue_actor(
+        const uint8_t* payload, size_t len, std::string& out_reason);
+    EsperantoResponseError stop_actor(std::string& out_reason);
+    bool prepare_play_actor(const uint8_t* payload, size_t len);
+    EsperantoResponseError play_prepared_actor(
+        const uint8_t* payload, size_t len, std::string& out_reason);
+    void set_shuffling_context_actor(bool shuffling);
+    void set_repeating_context_actor(bool repeating);
+    void set_repeating_track_actor(bool repeating);
+    bool set_options_actor(const uint8_t* payload, size_t len);
+    bool update_context_actor(const uint8_t* payload, size_t len);
+    bool update_track_actor(const uint8_t* payload, size_t len);
+    bool update_page_actor(const uint8_t* payload, size_t len);
+    bool update_view_uri_actor(const uint8_t* payload, size_t len);
+    bool signal_actor(const uint8_t* payload, size_t len);
+    bool set_sleep_timer_actor(const uint8_t* payload, size_t len);
+    bool delete_session_actor(const uint8_t* payload, size_t len);
+
+    void advance_to_next_track_actor(rendering::AdvanceReason reason,
+                                     uint64_t event_command_seq = 0);
+    void on_track_player_state_changed_actor(const rendering::TrackPlayerState& state);
+    void on_tracks_metadata_resolved_actor(
+        const std::vector<std::pair<std::string, metadata::TrackInfo>>& updates);
+    void on_track_player_error_actor(int32_t code,
+                                     const std::string& message,
+                                     uint64_t event_command_seq = 0);
+    void handle_sleep_timer_expired_actor(int64_t target_ms);
+
+    [[nodiscard]] std::vector<std::string> evaluate_disallow_reasons_locked(
+        uint32_t restrictions_field_number) const;
+
+    void emit_state_locked(bool sync_player_position = true,
+                           const TrackPlayerSnapshot* player_snap = nullptr);
     void emit_queue_locked();
-    void update_position_and_duration_locked(bool sync_position = true);
-    void clear_pending_player_sync(uint64_t sync_token);
+    void update_position_and_duration_locked(bool sync_position = true,
+                                             const TrackPlayerSnapshot* player_snap = nullptr);
     void bump_queue_revision_locked() noexcept;
     static bool apply_track_info_locked(
         context_view::Entry& track,
@@ -470,8 +583,9 @@ private:
 
     int64_t position_ms_{0};
     int64_t duration_ms_{0};
-    uint64_t next_player_sync_token_{0};
-    uint64_t pending_player_sync_token_{0};
+    uint64_t command_seq_{1};
+    int64_t last_connect_emitted_position_ms_{-1};
+    int64_t last_connect_emitted_timestamp_ms_{0};
 
     std::optional<context_view::Entry> current_track_;
     std::vector<context_view::Entry> user_queue_;
@@ -500,10 +614,22 @@ private:
 
     SleepTimerState sleep_timer_;
     std::mutex sleep_timer_mutex_;
+    SleepTimerState sleep_timer_mirror_;
     std::condition_variable sleep_timer_cv_;
     bool sleep_timer_stop_{false};
     uint64_t sleep_timer_epoch_{0};
     std::thread sleep_timer_thread_;
+
+    struct ActorQueueItem {
+        std::function<void()> run;
+        std::function<void()> on_cancel;
+    };
+    std::mutex actor_mutex_;
+    std::condition_variable actor_cv_;
+    std::deque<ActorQueueItem> actor_queue_;
+    bool actor_stop_{false};
+    std::thread actor_thread_;
+    std::atomic<std::thread::id> actor_thread_id_{};
 
     std::vector<uint8_t> cached_state_bytes_;
     std::vector<uint8_t> cached_queue_bytes_;
@@ -512,6 +638,7 @@ private:
     StateChangedCallback state_changed_callback_;
     QueueChangedCallback queue_changed_callback_;
     ErrorCallback error_callback_;
+    PlaybackQualityProvider playback_quality_provider_;
     std::vector<PlayerStateListener*> player_state_listeners_;
 };
 

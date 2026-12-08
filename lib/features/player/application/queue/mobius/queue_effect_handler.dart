@@ -54,6 +54,7 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
   PlayerQueue? _latestCommittedEngineQueue;
   PlayerQueue? _stagedWorkingQueue;
   PlayerQueue? _lastStandaloneSourceQueue;
+  int _engineCommitSeq = 0;
 
   QueueMobiusEffectHandler({
     this.queueClient,
@@ -69,18 +70,64 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
 
   /// Records an authoritative queue emission from the native C++ engine.
   void notifyEngineQueueCommitted(PlayerQueue engineQueue) {
+    _engineCommitSeq++;
     _latestCommittedEngineQueue = engineQueue;
     if (_pendingMutationCount == 0) {
       _stagedWorkingQueue = engineQueue;
+    } else if (_stagedWorkingQueue case final staged?
+        when engineQueue.revision.isNotEmpty &&
+            staged.revision != engineQueue.revision) {
+      _stagedWorkingQueue = staged.toBuilder().revision(engineQueue.revision).build();
     }
   }
 
   /// Resets staged queue state when the queue is explicitly reset.
   void notifyQueueReset() {
+    _engineCommitSeq++;
     _latestCommittedEngineQueue = PlayerQueue.empty;
     if (_pendingMutationCount == 0) {
       _stagedWorkingQueue = PlayerQueue.empty;
     }
+  }
+
+  static int _countQueuedWithUri(PlayerQueue? queue, String uri) {
+    if (queue == null) return 0;
+    int count = 0;
+    for (final t in queue.nextTracks) {
+      if (t.uri == uri && QueueKeyResolver.isQueued(t)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  static PlayerQueue _projectAddToQueue(
+    PlayerQueue baseQueue,
+    ContextTrack track, {
+    required bool playNext,
+  }) {
+    final updatedMeta = Map<String, String>.from(track.metadata)
+      ..[ContextTrackMetadata.keyIsQueued] = 'true'
+      ..['provider'] = 'queue';
+    final queuedTrack = track
+        .toBuilder()
+        .provider('queue')
+        .metadata(updatedMeta)
+        .build();
+
+    final nextTracks = List<ContextTrack>.from(baseQueue.nextTracks);
+    if (playNext) {
+      nextTracks.insert(0, queuedTrack);
+    } else {
+      int insertIdx = 0;
+      while (insertIdx < nextTracks.length &&
+          !nextTracks[insertIdx].isDelimiter() &&
+          QueueKeyResolver.isQueued(nextTracks[insertIdx])) {
+        insertIdx++;
+      }
+      nextTracks.insert(insertIdx, queuedTrack);
+    }
+    return baseQueue.toBuilder().nextTracks(nextTracks).build();
   }
 
   PlayerQueue _resolveWorkingBaseQueue() {
@@ -132,13 +179,20 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
     Set<String> removedKeys = const {},
   }) async {
     try {
+      final preCommitSeq = _engineCommitSeq;
       final command = SetQueueCommand.builder(playerQueue: updatedQueue)
           .options(CommandOptions.builder().overrideRestrictions(true).build())
           .build();
       final response = await qc.setQueue(command);
       return switch (response) {
         PlayerResponseSuccess() => () {
-            _stagedWorkingQueue = updatedQueue;
+            final latest = _latestCommittedEngineQueue;
+            _stagedWorkingQueue =
+                (_engineCommitSeq != preCommitSeq &&
+                        latest != null &&
+                        latest.revision.isNotEmpty)
+                    ? updatedQueue.toBuilder().revision(latest.revision).build()
+                    : updatedQueue;
             return null;
           }(),
         PlayerResponseFailure(:final reasons) => () {
@@ -232,6 +286,10 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
           return await _enqueueSerialMutation(() async {
             final ctrl = controlClient;
             final qc = queueClient;
+            final baseBefore = _resolveWorkingBaseQueue();
+            final preCommitSeq = _engineCommitSeq;
+            final preCommitted = _latestCommittedEngineQueue;
+            final preQueuedCount = _countQueuedWithUri(preCommitted, track.uri);
 
             if (playNext && ctrl != null) {
               final builder = PlayAsNextInQueueCommand.builder([track]);
@@ -244,7 +302,18 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
                 'Play as next in queue failed',
               );
               if (failure == null) {
-                _stagedWorkingQueue = null;
+                final latest = _latestCommittedEngineQueue;
+                if (_engineCommitSeq != preCommitSeq &&
+                    latest != null &&
+                    _countQueuedWithUri(latest, track.uri) > preQueuedCount) {
+                  _stagedWorkingQueue = latest;
+                } else {
+                  _stagedWorkingQueue = _projectAddToQueue(
+                    _stagedWorkingQueue ?? baseBefore,
+                    track,
+                    playNext: true,
+                  );
+                }
                 _lastStandaloneSourceQueue = null;
               }
               return failure;
@@ -260,7 +329,18 @@ class QueueMobiusEffectHandler implements MobiusEffectHandler<QueueEffect, Queue
                 'Add to queue failed',
               );
               if (failure == null) {
-                _stagedWorkingQueue = null;
+                final latest = _latestCommittedEngineQueue;
+                if (_engineCommitSeq != preCommitSeq &&
+                    latest != null &&
+                    _countQueuedWithUri(latest, track.uri) > preQueuedCount) {
+                  _stagedWorkingQueue = latest;
+                } else {
+                  _stagedWorkingQueue = _projectAddToQueue(
+                    _stagedWorkingQueue ?? baseBefore,
+                    track,
+                    playNext: false,
+                  );
+                }
                 _lastStandaloneSourceQueue = null;
               }
               return failure;

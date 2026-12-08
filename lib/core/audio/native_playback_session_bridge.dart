@@ -15,6 +15,7 @@ import '../kodiak/dataloader/data_pool_impl.dart';
 import '../network/auth/token_refresh_mutex.dart';
 import '../network/spotify/auth/auth_session_provider.dart';
 import '../network/spotify/auth/spotify_token_store.dart';
+import '../../features/settings/domain/entities/audio_quality_settings.dart';
 import 'musify_ffi_bindings.dart';
 
 /// Structured native auth refresh reason codes posted on `auth_refresh_port_`
@@ -283,14 +284,59 @@ class NativePlaybackSessionBridge {
     if (_cacheDirResolver case final customResolver?) {
       return customResolver();
     }
-    final tempDir = await getTemporaryDirectory();
-    final audioCacheDir = Directory(
-      '${tempDir.path}${Platform.pathSeparator}musify_native_audio',
+    final supportDir = await getApplicationSupportDirectory();
+    final persistentDir = Directory(
+      '${supportDir.path}${Platform.pathSeparator}musify_native_audio',
     );
-    if (!await audioCacheDir.exists()) {
-      await audioCacheDir.create(recursive: true);
+    if (!await persistentDir.exists()) {
+      await persistentDir.create(recursive: true);
     }
-    return audioCacheDir.path;
+
+    // One-time best-effort migration from legacy temp cache directory.
+    try {
+      final tempDir = await getTemporaryDirectory();
+      final legacyDir = Directory(
+        '${tempDir.path}${Platform.pathSeparator}musify_native_audio',
+      );
+      if (await legacyDir.exists()) {
+        for (final sub in const <String>['heads', 'streams', 'keys', 'tracks']) {
+          final srcSub = Directory(
+            '${legacyDir.path}${Platform.pathSeparator}$sub',
+          );
+          if (!await srcSub.exists()) continue;
+          final dstSub = Directory(
+            '${persistentDir.path}${Platform.pathSeparator}$sub',
+          );
+          if (!await dstSub.exists()) {
+            await dstSub.create(recursive: true);
+          }
+          await for (final entity in srcSub.list(followLinks: false)) {
+            if (entity is! File) continue;
+            final baseName = entity.uri.pathSegments.last;
+            final target = File(
+              '${dstSub.path}${Platform.pathSeparator}$baseName',
+            );
+            if (!await target.exists()) {
+              try {
+                await entity.rename(target.path);
+              } catch (_) {
+                await entity.copy(target.path);
+                await entity.delete();
+              }
+            } else {
+              await entity.delete();
+            }
+          }
+        }
+      }
+    } catch (error) {
+      dev.log(
+        'NativePlaybackSessionBridge: cache migration skipped: $error',
+        name: 'NativePlaybackSessionBridge',
+      );
+    }
+
+    return persistentDir.path;
   }
 
   void _handleCredentialsChanged() {
@@ -343,6 +389,64 @@ class NativePlaybackSessionBridge {
   /// `StorageResolveClient`, `PlayPlayLicenseClient` key state,
   /// `HeadFileManager`, and `DiskCache`) and resets Kodiak warm-up state in
   /// strict FIFO order relative to native session updates.
+  /// Pushes updated user audio quality policy preferences to C++ `IAudioQualityPolicy`.
+  void setAudioQualitySettings(AudioQualitySettings settings) {
+    if (_lifecycle != _BridgeLifecycle.active) return;
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.setAudioQualitySettings(
+      wifiTier: settings.wifiQuality.nativeCode,
+      cellularTier: settings.cellularQuality.nativeCode,
+      allowAutoAdjust: settings.allowAutoAdjust,
+      backgroundCompleteActive: settings.backgroundCompleteActiveTrack,
+    );
+  }
+
+  /// Updates OS network transport (`Wifi`/`Cellular`/`Ethernet`/`Offline`) and app mode
+  /// (`offlineModeActive`) inside native `IAudioQualityPolicy` and `NativeTrafficController`.
+  void setNetworkTransport({
+    required NativeNetworkTransportKind transport,
+    required bool offlineModeActive,
+  }) {
+    if (_lifecycle != _BridgeLifecycle.active) return;
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.setNetworkTransport(
+      transportKind: transport.nativeCode,
+      offlineModeActive: offlineModeActive,
+    );
+  }
+
+  /// Asynchronously prefetches Chunk 0 Ogg Vorbis head file for [trackUri] if already seeded.
+  void prefetchTrackHead(String trackUri) {
+    if (_lifecycle != _BridgeLifecycle.active || trackUri.isEmpty) return;
+    final ffi = _ffi;
+    if (ffi == null) return;
+    Pointer<Utf8> uriPtr = nullptr;
+    try {
+      uriPtr = trackUri.toNativeUtf8();
+      ffi.prefetchTrackHead(uriPtr);
+    } finally {
+      if (uriPtr != nullptr) calloc.free(uriPtr);
+    }
+  }
+
+  /// Returns total persisted native audio cache size in bytes.
+  int getNativeAudioCacheBytes() {
+    if (_lifecycle != _BridgeLifecycle.active) return 0;
+    final ffi = _ffi;
+    if (ffi == null) return 0;
+    return ffi.getNativeAudioCacheBytes();
+  }
+
+  /// Clears all persisted native audio heads, stream blocks, PlayPlay keys, and track records.
+  void clearNativeAudioCache() {
+    if (_lifecycle != _BridgeLifecycle.active) return;
+    final ffi = _ffi;
+    if (ffi == null) return;
+    ffi.clearNativeAudioCache();
+  }
+
   Future<void> resetUserCaches() {
     if (_lifecycle != _BridgeLifecycle.active) {
       return Future<void>.value();

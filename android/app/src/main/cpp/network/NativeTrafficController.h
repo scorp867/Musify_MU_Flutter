@@ -14,6 +14,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace spotify::network {
 
@@ -63,6 +65,7 @@ enum class TransferOutcome : uint8_t {
     Success = 0,
     TransportFailure = 1,
     TimedOut = 2,
+    Canceled = 3,
 };
 
 /// Explicit lifecycle state machine of a TrafficPermit RAII lease.
@@ -82,7 +85,8 @@ enum class RouteStatus : uint8_t {
 class NativeTrafficController;
 
 /// Move-only RAII execution lease granted by NativeTrafficController.
-/// Automatically releases its concurrency slot and records round-trip telemetry on destruction.
+/// Automatically releases its concurrency slot on destruction without falsely
+/// reporting `TransferOutcome::Success` if dropped before `complete()`.
 class TrafficPermit {
 public:
     TrafficPermit() noexcept = default;
@@ -143,7 +147,7 @@ public:
     /// and releases the concurrency slot immediately.
     void complete(TransferOutcome outcome) noexcept;
 
-    /// Releases the concurrency slot if still held.
+    /// Releases the concurrency slot if still held (does NOT report Success telemetry).
     void release() noexcept;
 
 private:
@@ -162,18 +166,22 @@ public:
     static constexpr size_t kSlowMaxConcurrency = 4;
     static constexpr size_t kSlowMaxLowPriorityConcurrency = 1;
 
+    using RouteProbeFn = std::function<bool()>;
+    using EventListener = std::function<void()>;
+
     [[nodiscard]] static NativeTrafficController& instance();
 
     NativeTrafficController();
+    explicit NativeTrafficController(RouteProbeFn route_probe_fn);
     ~NativeTrafficController();
 
     NativeTrafficController(const NativeTrafficController&) = delete;
     NativeTrafficController& operator=(const NativeTrafficController&) = delete;
 
     /// Acquires an execution permit for a network request according to its priority and offline policy.
-    /// Blocks in priority order until a concurrency slot is available (and until the device is online
-    /// when `offline_policy == OfflinePolicy::WaitForOnline`), or returns an empty `TrafficPermit`
-    /// immediately if canceled or if `offline_policy == OfflinePolicy::FailFastOffline` while offline.
+    /// Blocks in priority order on pure event-driven condition variables until a slot is available
+    /// (and until online when `offline_policy == WaitForOnline`), or returns an empty `TrafficPermit`
+    /// immediately if canceled or if `offline_policy == FailFastOffline` while offline.
     [[nodiscard]] TrafficPermit acquirePermit(
         RequestPriority priority,
         OfflinePolicy offline_policy = OfflinePolicy::WaitForOnline,
@@ -181,8 +189,16 @@ public:
         const std::atomic<bool>* cancel_flag = nullptr,
         const CancelPredicate& cancel_pred = nullptr);
 
-    /// Parks the caller thread until the device has an active internet route, or returns false
-    /// immediately if `cancel_flag` / `cancel_pred` fires.
+    /// Non-blocking permit acquisition for the async `CurlMultiReactor`.
+    /// Returns a granted `TrafficPermit` if online and a slot is immediately available for `priority`,
+    /// or an empty `TrafficPermit` otherwise without parking the caller thread.
+    [[nodiscard]] TrafficPermit tryAcquirePermit(
+        RequestPriority priority,
+        OfflinePolicy offline_policy = OfflinePolicy::WaitForOnline,
+        std::string tag = {});
+
+    /// Parks the caller thread on an event-driven condition variable until the device has an active
+    /// internet route, or returns false immediately if canceled.
     [[nodiscard]] bool waitForOnline(
         const std::atomic<bool>* cancel_flag = nullptr,
         const CancelPredicate& cancel_pred = nullptr);
@@ -194,11 +210,19 @@ public:
     /// re-evaluate their cancellation predicates immediately.
     void notifyAllWaiters() noexcept;
 
+    /// Registers a listener invoked outside `mu_` when slots free up or connectivity transitions
+    /// to Online (used by `CurlMultiReactor` to call `curl_multi_wakeup()` without polling).
+    int32_t addEventListener(EventListener listener);
+    void removeEventListener(int32_t listener_id);
+
     /// Records a completed HTTP transfer's round-trip time and outcome to adapt concurrency limits.
     void reportTransferOutcome(int64_t rtt_ms, TransferOutcome outcome) noexcept;
 
     /// Forces an immediate kernel route re-probe and wakes queued WaitForOnline requests if online.
     RouteStatus refreshRouteState() noexcept;
+
+    /// Wakes the route monitor thread to re-probe route state immediately.
+    void notifyRouteMonitor() noexcept;
 
     [[nodiscard]] NetworkQuality networkQuality() const noexcept {
         return quality_.load(std::memory_order_acquire);
@@ -239,10 +263,15 @@ private:
         std::chrono::steady_clock::time_point acquired_at,
         PermitLifecycleState prior_state) noexcept;
 
+    [[nodiscard]] bool probeRoute() const noexcept;
     void routeMonitorLoop() noexcept;
-    void applyRouteStatusLocked(RouteStatus status) noexcept;
-    void dispatchWaitersLocked() noexcept;
+    bool applyRouteStatusLocked(RouteStatus status) noexcept;
+    bool dispatchWaitersLocked() noexcept;
     [[nodiscard]] bool canGrantSlotLocked(RequestPriority priority) const noexcept;
+    [[nodiscard]] std::vector<EventListener> snapshotEventListenersLocked() const;
+    void fireEventListeners(const std::vector<EventListener>& listeners) const noexcept;
+
+    RouteProbeFn route_probe_fn_;
 
     mutable std::mutex mu_;
     std::condition_variable cv_;
@@ -251,6 +280,9 @@ private:
 
     size_t active_total_{0};
     size_t active_low_priority_{0}; // P2 + P3 active count
+
+    int32_t next_listener_id_{1};
+    std::vector<std::pair<int32_t, EventListener>> event_listeners_;
 
     std::atomic<NetworkQuality> quality_{NetworkQuality::Fast};
     std::atomic<int64_t> rolling_rtt_ms_{180};

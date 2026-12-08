@@ -83,6 +83,7 @@ class MainScreen extends StatefulWidget {
   final VoidCallback? onCloseDrawer;
   final bool isDrawerOpen;
   final ModePersistence modePersistence;
+  final AppModeController? appModeController;
   final HomeFeedBloc Function() createHomeFeedBloc;
   final BrowseBloc Function() createBrowseBloc;
   final LibraryBloc Function(String userId) createLibraryBloc;
@@ -100,6 +101,7 @@ class MainScreen extends StatefulWidget {
     this.onCloseDrawer,
     required this.isDrawerOpen,
     required this.modePersistence,
+    this.appModeController,
     required this.createHomeFeedBloc,
     required this.createBrowseBloc,
     required this.createLibraryBloc,
@@ -213,6 +215,12 @@ class _MainScreenState extends State<MainScreen> {
 
   Future<void> _loadSavedMode() async {
     final savedMode = await widget.modePersistence.loadMode();
+    final ctrl = widget.appModeController;
+    if (savedMode != null) {
+      ctrl?.applyModeInMemory(savedMode);
+    } else if (ctrl != null) {
+      ctrl.applyModeInMemory(_isOnlineMode);
+    }
     if (savedMode != null && mounted) {
       setState(() {
         _isOnlineMode = savedMode;
@@ -224,7 +232,12 @@ class _MainScreenState extends State<MainScreen> {
   }
 
   Future<void> _saveMode(bool isOnline) async {
-    await widget.modePersistence.saveMode(isOnline);
+    final ctrl = widget.appModeController;
+    if (ctrl != null) {
+      await ctrl.setOnlineMode(isOnline);
+    } else {
+      await widget.modePersistence.saveMode(isOnline);
+    }
   }
 
   static bool _shouldResetNavigationOnAuthTransition(

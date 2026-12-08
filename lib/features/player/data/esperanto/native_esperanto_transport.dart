@@ -1,6 +1,8 @@
 library;
 
 import 'dart:async';
+import 'dart:convert' show utf8;
+import 'dart:developer' as dev;
 import 'dart:ffi';
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -34,6 +36,223 @@ typedef Int32Len = int;
 /// Connect `callSingle` RPCs are dispatched asynchronously through
 /// `musify_connect_call_async` via [NativeConnectRpcDispatcher] so `libcurl`
 /// HTTP requests never block the Flutter UI isolate.
+/// Async FFI command dispatcher for `musify_cpi_handle_command_async`,
+/// mirroring [NativeConnectRpcDispatcher] so `ContextPlayer` commands execute
+/// on the serialized C++ actor without blocking the Flutter UI isolate and
+/// return real serialized `ResponseWithReasons` / `SessionResponse` payloads.
+final class NativeCpiRpcDispatcher {
+  static const Duration defaultTimeout = Duration(seconds: 15);
+
+  final MusifyFfiBindings _ffi;
+  final Pointer<Void> _cpiHandle;
+  final bool Function() _isHandleAlive;
+  final Duration _defaultTimeout;
+
+  final ReceivePort _replyPort = ReceivePort('cpi_rpc_reply');
+  final Map<int, _PendingCpiRpcCall> _pending = <int, _PendingCpiRpcCall>{};
+  StreamSubscription<Object?>? _replySub;
+  int _nextRequestId = 1;
+  bool _disposed = false;
+
+  NativeCpiRpcDispatcher({
+    required MusifyFfiBindings ffi,
+    required Pointer<Void> cpiHandle,
+    bool Function()? isHandleAlive,
+    Duration defaultTimeout = NativeCpiRpcDispatcher.defaultTimeout,
+  })  : _ffi = ffi,
+        _cpiHandle = cpiHandle,
+        _isHandleAlive = isHandleAlive ?? (() => true),
+        _defaultTimeout = defaultTimeout {
+    _replySub = _replyPort.listen(_onReply);
+  }
+
+  @visibleForTesting
+  SendPort get replySendPort => _replyPort.sendPort;
+
+  @visibleForTesting
+  int get pendingCount => _pending.length;
+
+  Future<ConnectAsyncCallResult> callAsync({
+    required String method,
+    required Uint8List payload,
+    Duration? timeout,
+  }) {
+    if (_disposed || !_isHandleAlive()) {
+      return Future<ConnectAsyncCallResult>.error(
+        StateError('NativeCpiRpcDispatcher is disposed: ContextPlayer.$method'),
+      );
+    }
+    if (method.trim().isEmpty) {
+      return Future<ConnectAsyncCallResult>.error(
+        ArgumentError.value(method, 'method', 'RPC method must be non-empty'),
+      );
+    }
+
+    final effectiveTimeout = timeout ?? _defaultTimeout;
+    final requestId = _nextRequestId;
+    _nextRequestId += 1;
+
+    final completer = Completer<ConnectAsyncCallResult>();
+    final timer = Timer(effectiveTimeout, () {
+      final timedOut = _pending.remove(requestId);
+      if (timedOut != null && !timedOut.completer.isCompleted) {
+        timedOut.completer.completeError(
+          TimeoutException(
+            'ContextPlayer async RPC timed out after '
+            '${effectiveTimeout.inMilliseconds}ms: '
+            '$method (requestId=$requestId)',
+            effectiveTimeout,
+          ),
+        );
+      }
+    });
+
+    _pending[requestId] = _PendingCpiRpcCall(completer: completer, timer: timer);
+
+    Pointer<Utf8> methodPtr = nullptr;
+    Pointer<Uint8> payloadPtr = nullptr;
+    var enqueued = false;
+
+    try {
+      methodPtr = method.toNativeUtf8();
+      if (payload.isNotEmpty) {
+        payloadPtr = calloc<Uint8>(payload.length);
+        payloadPtr.asTypedList(payload.length).setAll(0, payload);
+      }
+
+      final enqueueCode = _ffi.cpiHandleCommandAsync(
+        _cpiHandle,
+        methodPtr,
+        payloadPtr,
+        payload.length,
+        requestId,
+        _replyPort.sendPort.nativePort,
+      );
+
+      if (enqueueCode == -1) {
+        throw ArgumentError(
+          'Invalid arguments for musify_cpi_handle_command_async: $method',
+        );
+      }
+      if (enqueueCode == -2) {
+        throw StateError(
+          'Dart API DL is not initialized for ContextPlayer.$method',
+        );
+      }
+      if (enqueueCode != 0) {
+        throw StateError(
+          'musify_cpi_handle_command_async failed for $method (code=$enqueueCode)',
+        );
+      }
+      enqueued = true;
+    } catch (error, stackTrace) {
+      final removed = _pending.remove(requestId);
+      removed?.timer.cancel();
+      return Future<ConnectAsyncCallResult>.error(error, stackTrace);
+    } finally {
+      if (!enqueued) {
+        final removed = _pending.remove(requestId);
+        removed?.timer.cancel();
+      }
+      if (payloadPtr != nullptr) calloc.free(payloadPtr);
+      if (methodPtr != nullptr) calloc.free(methodPtr);
+    }
+
+    return completer.future;
+  }
+
+  void _onReply(Object? message) {
+    if (_disposed) return;
+
+    if (message is! List<Object?> || message.length != 3) {
+      dev.log(
+        'NativeCpiRpcDispatcher: malformed reply envelope: $message',
+        name: 'NativeEsperantoTransport',
+      );
+      return;
+    }
+
+    final Object? rawRequestId = message[0];
+    final Object? rawStatusCode = message[1];
+    final Object? rawPayload = message[2];
+
+    if (rawRequestId is! int) {
+      return;
+    }
+
+    final pending = _pending.remove(rawRequestId);
+    if (pending == null) {
+      return;
+    }
+    pending.timer.cancel();
+    if (pending.completer.isCompleted) {
+      return;
+    }
+
+    if (rawStatusCode is! int) {
+      pending.completer.completeError(
+        FormatException(
+          'Invalid ContextPlayer async RPC status_code type: '
+          '${rawStatusCode.runtimeType}',
+        ),
+      );
+      return;
+    }
+
+    final Uint8List payloadBytes;
+    if (rawPayload is Uint8List) {
+      payloadBytes = rawPayload;
+    } else if (rawPayload == null) {
+      payloadBytes = Uint8List(0);
+    } else {
+      pending.completer.completeError(
+        FormatException(
+          'Invalid ContextPlayer async RPC payload type: '
+          '${rawPayload.runtimeType}',
+        ),
+      );
+      return;
+    }
+
+    pending.completer.complete(
+      ConnectAsyncCallResult(
+        statusCode: rawStatusCode,
+        payloadBytes: payloadBytes,
+      ),
+    );
+  }
+
+  void abortPending([String reason = 'ContextPlayer async RPC aborted']) {
+    if (_pending.isEmpty) return;
+    final pendingEntries = List<_PendingCpiRpcCall>.of(_pending.values);
+    _pending.clear();
+    for (final entry in pendingEntries) {
+      entry.timer.cancel();
+      if (!entry.completer.isCompleted) {
+        entry.completer.completeError(StateError(reason));
+      }
+    }
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    abortPending('ContextPlayer async RPC aborted: dispatcher disposed');
+    if (_replySub case final sub?) {
+      _replySub = null;
+      unawaited(sub.cancel());
+    }
+    _replyPort.close();
+  }
+}
+
+final class _PendingCpiRpcCall {
+  _PendingCpiRpcCall({required this.completer, required this.timer});
+
+  final Completer<ConnectAsyncCallResult> completer;
+  final Timer timer;
+}
+
 class NativeEsperantoTransport implements EsperantoTransport {
   static const String contextPlayerService =
       'spotify.player.esperanto.proto.ContextPlayer';
@@ -47,6 +266,7 @@ class NativeEsperantoTransport implements EsperantoTransport {
   final MusifyFfiBindings _ffi;
   final Pointer<Void> _nThis;
   final Pointer<Void> _connectHandle;
+  final NativeCpiRpcDispatcher _cpiRpcDispatcher;
   final NativeConnectRpcDispatcher _connectRpcDispatcher;
   final Set<NativeConnectGateway> _attachedGateways = <NativeConnectGateway>{};
   final List<StreamSubscription<Object?>> _portSubscriptions =
@@ -96,6 +316,7 @@ class NativeEsperantoTransport implements EsperantoTransport {
     MusifyNativeAudioEngine engine, {
     MusifyFfiBindings? ffi,
     Duration connectRpcTimeout = NativeConnectRpcDispatcher.defaultTimeout,
+    Duration cpiRpcTimeout = NativeCpiRpcDispatcher.defaultTimeout,
   }) {
     final resolvedFfi = switch (ffi) {
       final providedFfi? => providedFfi,
@@ -116,6 +337,7 @@ class NativeEsperantoTransport implements EsperantoTransport {
       handle,
       connectHandle,
       connectRpcTimeout,
+      cpiRpcTimeout,
     );
   }
 
@@ -124,7 +346,13 @@ class NativeEsperantoTransport implements EsperantoTransport {
     this._nThis,
     this._connectHandle,
     Duration connectRpcTimeout,
-  ) : _connectRpcDispatcher = NativeConnectRpcDispatcher(
+    Duration cpiRpcTimeout,
+  )   : _cpiRpcDispatcher = NativeCpiRpcDispatcher(
+          ffi: _ffi,
+          cpiHandle: _nThis,
+          defaultTimeout: cpiRpcTimeout,
+        ),
+        _connectRpcDispatcher = NativeConnectRpcDispatcher(
           ffi: _ffi,
           connectHandle: _connectHandle,
           defaultTimeout: connectRpcTimeout,
@@ -253,6 +481,9 @@ class NativeEsperantoTransport implements EsperantoTransport {
   SendPort get installSpotifySendPort => _installSpotifyPort.sendPort;
 
   @visibleForTesting
+  SendPort get cpiRpcReplySendPort => _cpiRpcDispatcher.replySendPort;
+
+  @visibleForTesting
   SendPort get connectRpcReplySendPort => _connectRpcDispatcher.replySendPort;
 
   void _bindPort(
@@ -313,7 +544,7 @@ class NativeEsperantoTransport implements EsperantoTransport {
       );
     }
     if (_isContextPlayerService(service)) {
-      return _dispatchCommand(method, payload);
+      return _dispatchCommandAsync(service, method, payload);
     }
     if (ConnectEsperantoServiceId.tryFromServiceName(service)
         case final serviceId?) {
@@ -597,28 +828,30 @@ class NativeEsperantoTransport implements EsperantoTransport {
     }
   }
 
-  Uint8List _dispatchCommand(String method, Uint8List payload) {
-    Pointer<Utf8> methodPtr = nullptr;
-    Pointer<Uint8> payloadPtr = nullptr;
-    try {
-      methodPtr = method.toNativeUtf8();
-      if (payload.isEmpty) {
-        _ffi.cpiHandleCommand(_nThis, methodPtr, nullptr, 0);
-      } else {
-        payloadPtr = calloc<Uint8>(payload.length);
-        payloadPtr.asTypedList(payload.length).setAll(0, payload);
-        _ffi.cpiHandleCommand(
-          _nThis,
-          methodPtr,
-          payloadPtr,
-          payload.length,
-        );
-      }
-    } finally {
-      if (payloadPtr != nullptr) calloc.free(payloadPtr);
-      if (methodPtr != nullptr) calloc.free(methodPtr);
+  Future<Uint8List> _dispatchCommandAsync(
+    String service,
+    String method,
+    Uint8List payload,
+  ) async {
+    final result = await _cpiRpcDispatcher.callAsync(
+      method: method,
+      payload: payload,
+    );
+    if (result.statusCode != 0) {
+      final msg = result.payloadBytes.isNotEmpty
+          ? utf8.decode(result.payloadBytes, allowMalformed: true)
+          : 'native command failed';
+      throw StateError(
+        'Esperanto native call failed for $service.$method '
+        '(status=${result.statusCode}): $msg',
+      );
     }
-    return Uint8List(0);
+    return result.payloadBytes;
+  }
+
+  void notifyBecomingNoisy() {
+    if (_isInvalidated || _isDestroyed) return;
+    _ffi.cpiNotifyBecomingNoisy(_nThis);
   }
 
   // ---------------------------------------------------------------------------
@@ -679,6 +912,9 @@ class NativeEsperantoTransport implements EsperantoTransport {
 
   void invalidate() {
     _isInvalidated = true;
+    _cpiRpcDispatcher.abortPending(
+      'ContextPlayer async RPC aborted: transport invalidated',
+    );
   }
 
   void destroy() {
@@ -695,6 +931,7 @@ class NativeEsperantoTransport implements EsperantoTransport {
     _isDestroyed = true;
     invalidate();
 
+    _cpiRpcDispatcher.dispose();
     _connectRpcDispatcher.dispose();
 
     _lastStateBytes = null;

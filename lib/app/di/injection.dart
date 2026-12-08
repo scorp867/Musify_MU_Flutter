@@ -1,3 +1,4 @@
+import 'dart:async' show StreamSubscription, unawaited;
 import 'dart:io' show Platform;
 
 import 'package:get_it/get_it.dart';
@@ -8,6 +9,7 @@ import 'package:musify_mu/app/di/vault_injection.dart';
 
 export 'package:musify_mu/app/di/connect_injection.dart';
 export 'package:musify_mu/app/di/vault_injection.dart';
+import 'package:musify_mu/core/audio/android_media_session_bridge.dart';
 import 'package:musify_mu/core/audio/musify_native_audio_engine.dart';
 import 'package:musify_mu/core/audio/native_playback_session_bridge.dart';
 import 'package:musify_mu/core/cache/app_cache_manager.dart';
@@ -40,6 +42,7 @@ import 'package:musify_mu/core/network/spotify/transport/android_transport.dart'
 import 'package:musify_mu/core/network/spotify/transport/web_player_transport.dart';
 import 'package:musify_mu/core/network/status/bloc/network_status_bloc.dart';
 import 'package:musify_mu/core/network/status/network_monitor_service.dart';
+import 'package:musify_mu/core/network/status/network_status.dart';
 import 'package:musify_mu/core/profile/data/active_user_profile_holder.dart';
 import 'package:musify_mu/core/profile/data/cache/user_profile_cache.dart';
 import 'package:musify_mu/core/profile/data/repositories/user_profile_resolver_impl.dart';
@@ -64,7 +67,9 @@ import 'package:musify_mu/features/browse/domain/repositories/browse_repository.
 import 'package:musify_mu/features/browse/domain/usecases/load_browse.dart';
 import 'package:musify_mu/features/canvas/canvas.dart';
 import 'package:musify_mu/features/connect/application/lifecycle/connect_session_coordinator.dart';
+import 'package:musify_mu/features/connect/application/mobius/connect_mobius_controller.dart';
 import 'package:musify_mu/features/connect/domain/interfaces/connect_native_gateway.dart';
+import 'package:musify_mu/features/connect/domain/services/connect_output_status_policy.dart';
 import 'package:musify_mu/features/home_feed/application/home_feed_bloc.dart';
 import 'package:musify_mu/features/home_feed/data/home_repository.dart';
 import 'package:musify_mu/features/home_feed/domain/repositories/home_repository.dart';
@@ -112,6 +117,10 @@ import 'package:musify_mu/features/playlist/data/coordinator/playlist_play_coord
 import 'package:musify_mu/features/playlist/data/decorator/playlist_kodiak_decorator.dart';
 import 'package:musify_mu/features/playlist/data/repositories/playlist_repository_impl.dart';
 import 'package:musify_mu/features/playlist/domain/repositories/playlist_repository.dart';
+import 'package:musify_mu/features/settings/data/repositories/shared_prefs_audio_quality_repository.dart';
+import 'package:musify_mu/features/settings/domain/entities/audio_quality_settings.dart';
+import 'package:musify_mu/features/settings/domain/repositories/audio_quality_repository.dart';
+import 'package:musify_mu/features/vault/data/services/playback_privacy_proxy.dart';
 import 'package:on_audio_query/on_audio_query.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -132,8 +141,9 @@ Future<void> setupInjection() async {
   final sharedPreferences = await SharedPreferences.getInstance();
   getIt.registerSingleton<SharedPreferences>(sharedPreferences);
 
-  // Track lazily materialized video singletons so session teardown resets only
-  // initialized instances without instantiating native FFI prematurely on non-Android.
+  // Track lazily materialized audio/video singletons so session teardown resets
+  // only initialized instances without instantiating native FFI prematurely on non-Android.
+  MusifyNativeAudioEngine? createdNativeAudioEngine;
   ContextPlayerVideoCoordinator? createdVideoCoordinator;
   CanvasPlaybackController? createdCanvasController;
   BetamaxPlayerPool? createdBetamaxPlayerPool;
@@ -325,6 +335,17 @@ Future<void> setupInjection() async {
     dispose: (bridge) => bridge.dispose(),
   );
 
+  // --- Audio Quality Policy Settings ---
+  final audioQualityRepository = SharedPrefsAudioQualityRepository(
+    sessionBridge: nativePlaybackSessionBridge,
+    prefsProvider: () async => sharedPreferences,
+  );
+  await audioQualityRepository.load();
+  getIt.registerSingleton<AudioQualityRepository>(
+    audioQualityRepository,
+    dispose: (repo) => repo.dispose(),
+  );
+
   // --- Online Services ---
   getIt.registerLazySingleton<ExtendedMetadataService>(
     () => ExtendedMetadataService(
@@ -459,6 +480,9 @@ Future<void> setupInjection() async {
         if (getIt.isRegistered<ContextPlayerControlClient>()) {
           await getIt<ContextPlayerControlClient>().stop(StopCommand.create());
         }
+        if (createdNativeAudioEngine case final audioEngine?) {
+          audioEngine.setDuckGain(1.0);
+        }
         if (createdVideoCoordinator case final videoCoordinator?) {
           await videoCoordinator.resetForSessionTeardown();
         }
@@ -524,8 +548,53 @@ Future<void> setupInjection() async {
     ),
   );
 
-  // --- Mode Persistence ---
-  getIt.registerLazySingleton<ModePersistence>(() => ModePersistence());
+  // --- Mode Persistence & Transport Sync ---
+  final modePersistence = ModePersistence();
+  getIt.registerSingleton<ModePersistence>(modePersistence);
+
+  void pushTransportAndModeToNative({
+    required bool isOnlineMode,
+  }) {
+    final monitor = getIt<NetworkMonitorService>();
+    final transport = switch (monitor) {
+      final NetworkTransportMonitor transportMonitor =>
+        transportMonitor.currentTransportKind,
+      _ => monitor.currentStatus == NetworkStatus.offline
+          ? NativeNetworkTransportKind.offline
+          : NativeNetworkTransportKind.unknown,
+    };
+    nativePlaybackSessionBridge.setNetworkTransport(
+      transport: transport,
+      offlineModeActive: !isOnlineMode,
+    );
+  }
+
+  final appModeController = AppModeController(
+    persistence: modePersistence,
+    onModeChanged: (bool isOnline) =>
+        pushTransportAndModeToNative(isOnlineMode: isOnline),
+  );
+  await appModeController.hydrateFromStorage();
+
+  final networkMonitor = getIt<NetworkMonitorService>();
+  final StreamSubscription<NativeNetworkTransportKind>? transportSyncSub;
+  if (networkMonitor case final NetworkTransportMonitor transportMonitor) {
+    transportSyncSub = transportMonitor.transportStream.listen(
+      (_) => pushTransportAndModeToNative(
+        isOnlineMode: appModeController.isOnlineMode,
+      ),
+    );
+  } else {
+    transportSyncSub = null;
+  }
+
+  getIt.registerSingleton<AppModeController>(
+    appModeController,
+    dispose: (ctrl) {
+      unawaited(transportSyncSub?.cancel());
+      ctrl.dispose();
+    },
+  );
 
   // --- Use Cases ---
   getIt.registerLazySingleton<LoadHomeFeed>(
@@ -563,8 +632,17 @@ Future<void> setupInjection() async {
 
   // --- Native Audio Engine ---
   getIt.registerLazySingleton<MusifyNativeAudioEngine>(
-    MusifyNativeAudioEngine.new,
-    dispose: (engine) => engine.dispose(),
+    () {
+      final engine = MusifyNativeAudioEngine();
+      createdNativeAudioEngine = engine;
+      return engine;
+    },
+    dispose: (engine) {
+      if (identical(createdNativeAudioEngine, engine)) {
+        createdNativeAudioEngine = null;
+      }
+      engine.dispose();
+    },
   );
 
   // --- Spotify Esperanto Transport, Connect Gateway & ContextPlayer Factory Component (p.t0m) ---
@@ -785,6 +863,12 @@ Future<void> setupInjection() async {
   getIt.registerLazySingleton<PlaylistKodiakDecorator>(
     () => PlaylistKodiakDecorator(
       metadataService: getIt<ExtendedMetadataService>(),
+      onPrefetchTrackHeads: (List<String> uris) {
+        if (!appModeController.isOnlineMode) return;
+        for (final uri in uris.take(10)) {
+          nativePlaybackSessionBridge.prefetchTrackHead(uri);
+        }
+      },
     ),
   );
   getIt.registerLazySingleton<PlaylistRepository>(
@@ -846,11 +930,47 @@ Future<void> setupInjection() async {
   // --- Secure Vault Subsystem (Phase 4 / Milestone 5) ---
   setupVaultInjection(getIt);
 
+  // --- Android OS MediaSession, MediaPlaybackService & AudioFocus Bridge ---
+  getIt.registerLazySingleton<AndroidMediaSessionBridge>(
+    () => AndroidMediaSessionBridge(
+      queueController: getIt<PlayerQueueBloc>(),
+      controlClient: getIt<ContextPlayerControlClient>(),
+      connectController: getIt.isRegistered<ConnectMobiusController>()
+          ? getIt<ConnectMobiusController>()
+          : null,
+      privacyProxy: getIt.isRegistered<PlaybackPrivacyProxy>()
+          ? getIt<PlaybackPrivacyProxy>()
+          : null,
+      outputStatusPolicy: getIt.isRegistered<ConnectOutputStatusPolicy>()
+          ? getIt<ConnectOutputStatusPolicy>()
+          : ConnectOutputStatusPolicy.instance,
+      onDuckVolumeChanged: (double gain, bool _) {
+        if (createdNativeAudioEngine case final engine?) {
+          engine.setDuckGain(gain);
+        } else if (getIt.isRegistered<MusifyNativeAudioEngine>()) {
+          getIt<MusifyNativeAudioEngine>().setDuckGain(gain);
+        }
+        if (createdVideoCoordinator case final videoCoordinator?) {
+          for (final slot in <BetamaxPlayer?>[
+            videoCoordinator.mainPlayer,
+            videoCoordinator.adPlayer,
+          ]) {
+            if (slot != null) {
+              unawaited(slot.setVolume(gain).catchError((Object _) {}));
+            }
+          }
+        }
+      },
+    ),
+    dispose: (bridge) => bridge.dispose(),
+  );
+
   // Subscribe native C++ CosmosTrackPlayer video command bridge on Android so
   // `sp://videoplayer/v1/commands` receives the initial SUBSCRIBED handshake
-  // before the first video track starts. Guarded to Android so host widget tests
-  // without `libmusify_audio.so` never fail during startup.
+  // before the first video track starts, and start OS MediaSession/AudioFocus sync.
+  // Guarded to Android so host widget tests without `libmusify_audio.so` never fail.
   if (Platform.isAndroid) {
     await getIt<ContextPlayerVideoCoordinator>().start();
+    getIt<AndroidMediaSessionBridge>().start();
   }
 }

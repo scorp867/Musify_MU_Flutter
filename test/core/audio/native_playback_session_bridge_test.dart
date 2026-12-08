@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:musify_mu/core/audio/musify_ffi_bindings.dart';
 import 'package:musify_mu/core/audio/native_playback_session_bridge.dart';
 import 'package:musify_mu/core/config/runtime_context.dart';
+import 'package:musify_mu/features/settings/domain/entities/audio_quality_settings.dart';
 import 'package:musify_mu/core/kodiak/dataloader/data_pool.dart';
 import 'package:musify_mu/core/kodiak/statement/data_statement.dart';
 import 'package:musify_mu/core/kodiak/table/cell_key.dart';
@@ -59,6 +60,49 @@ final class _BridgeFakeFfiBindings extends Fake implements MusifyFfiBindings {
       <_RecordedAuthSessionCall>[];
   int authRefreshPort = 0;
   int resetUserCachesCalls = 0;
+  final List<(int, int, int, int)> qualitySettingsCalls =
+      <(int, int, int, int)>[];
+  final List<(int, int)> networkTransportCalls = <(int, int)>[];
+  final List<String> prefetchedTrackUris = <String>[];
+  int nativeCacheBytes = 4096;
+  int clearCacheCalls = 0;
+
+  @override
+  void setAudioQualitySettings({
+    required int wifiTier,
+    required int cellularTier,
+    required bool allowAutoAdjust,
+    required bool backgroundCompleteActive,
+  }) {
+    qualitySettingsCalls.add((
+      wifiTier,
+      cellularTier,
+      allowAutoAdjust ? 1 : 0,
+      backgroundCompleteActive ? 1 : 0,
+    ));
+  }
+
+  @override
+  void setNetworkTransport({
+    required int transportKind,
+    required bool offlineModeActive,
+  }) {
+    networkTransportCalls.add((transportKind, offlineModeActive ? 1 : 0));
+  }
+
+  @override
+  void prefetchTrackHead(Pointer<Utf8> trackUri) {
+    prefetchedTrackUris.add(trackUri.toDartString());
+  }
+
+  @override
+  int getNativeAudioCacheBytes() => nativeCacheBytes;
+
+  @override
+  void clearNativeAudioCache() {
+    clearCacheCalls += 1;
+    nativeCacheBytes = 0;
+  }
 
   @override
   void resetUserCaches() {
@@ -644,6 +688,47 @@ void main() {
       expect(androidHeaders['app-platform'], equals('Android'));
       expect(androidHeaders.containsKey('Origin'), isFalse);
       expect(androidHeaders.containsKey('Referer'), isFalse);
+    });
+
+    test('forwards audio quality settings, network transport, head prefetch, and cache controls to FFI', () async {
+      final ffi = _BridgeFakeFfiBindings();
+      final tokenStore = _FakeTokenStore();
+      final authProvider = _FakeAuthSessionProvider(tokenStore);
+      final bridge = NativePlaybackSessionBridge(
+        authSessionProvider: authProvider,
+        tokenStore: tokenStore,
+        runtimeContext: RuntimeContext(),
+        refreshMutex: TokenRefreshMutex(),
+        dataPool: _NoopDataPool(),
+        ffi: ffi,
+        cacheDirResolver: () async => '/tmp/musify_test_cache',
+      );
+      addTearDown(bridge.dispose);
+
+      await bridge.init();
+
+      const quality = AudioQualitySettings(
+        wifiQuality: StreamQualityTier.veryHigh,
+        cellularQuality: StreamQualityTier.normal,
+        allowAutoAdjust: false,
+        backgroundCompleteActiveTrack: true,
+      );
+      bridge.setAudioQualitySettings(quality);
+      expect(ffi.qualitySettingsCalls, equals(<(int, int, int, int)>[(4, 2, 0, 1)]));
+
+      bridge.setNetworkTransport(
+        transport: NativeNetworkTransportKind.cellular,
+        offlineModeActive: true,
+      );
+      expect(ffi.networkTransportCalls, equals(<(int, int)>[(2, 1)]));
+
+      bridge.prefetchTrackHead('spotify:track:abc');
+      expect(ffi.prefetchedTrackUris, equals(<String>['spotify:track:abc']));
+
+      expect(bridge.getNativeAudioCacheBytes(), equals(4096));
+      bridge.clearNativeAudioCache();
+      expect(ffi.clearCacheCalls, equals(1));
+      expect(bridge.getNativeAudioCacheBytes(), equals(0));
     });
   });
 }

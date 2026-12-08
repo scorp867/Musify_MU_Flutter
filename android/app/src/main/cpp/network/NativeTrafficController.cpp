@@ -1,6 +1,8 @@
 #include "NativeTrafficController.h"
 
-#include <android/log.h>
+#include "NativeLog.h"
+
+#include <cerrno>
 #include <fcntl.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
@@ -12,8 +14,10 @@
 #include <cstring>
 
 #define NTC_LOG_TAG "MusifyTrafficCtrl"
-#define NTC_LOGI(...) __android_log_print(ANDROID_LOG_INFO, NTC_LOG_TAG, __VA_ARGS__)
-#define NTC_LOGW(...) __android_log_print(ANDROID_LOG_WARN, NTC_LOG_TAG, __VA_ARGS__)
+#define NTC_LOGI(...) \
+    ::spotify::network::native_log_print(ANDROID_LOG_INFO, NTC_LOG_TAG, "[NET-TRAFFIC] ", __VA_ARGS__)
+#define NTC_LOGW(...) \
+    ::spotify::network::native_log_print(ANDROID_LOG_WARN, NTC_LOG_TAG, "[NET-TRAFFIC] ", __VA_ARGS__)
 
 namespace spotify::network {
 
@@ -47,9 +51,11 @@ void TrafficPermit::complete(TransferOutcome outcome) noexcept {
         return;
     }
     state_ = PermitLifecycleState::CompletedWithTelemetry;
-    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - acquired_at_).count();
-    controller_->reportTransferOutcome(std::max<int64_t>(1, elapsed_ms), outcome);
+    if (outcome != TransferOutcome::Canceled) {
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - acquired_at_).count();
+        controller_->reportTransferOutcome(std::max<int64_t>(1, elapsed_ms), outcome);
+    }
     release();
 }
 
@@ -77,8 +83,12 @@ NativeTrafficController& NativeTrafficController::instance() {
     return ctrl;
 }
 
-NativeTrafficController::NativeTrafficController() {
-    const bool initial_online = NativeHttpClient::hasActiveNetworkRoute();
+NativeTrafficController::NativeTrafficController()
+    : NativeTrafficController(RouteProbeFn{}) {}
+
+NativeTrafficController::NativeTrafficController(RouteProbeFn route_probe_fn)
+    : route_probe_fn_(std::move(route_probe_fn)) {
+    const bool initial_online = probeRoute();
     quality_.store(
         initial_online ? NetworkQuality::Fast : NetworkQuality::Offline,
         std::memory_order_release);
@@ -93,10 +103,7 @@ NativeTrafficController::NativeTrafficController() {
 
 NativeTrafficController::~NativeTrafficController() {
     lifecycle_.store(ControllerLifecycle::ShuttingDown, std::memory_order_release);
-    if (wake_pipe_[1] >= 0) {
-        const uint8_t byte = 1;
-        (void)::write(wake_pipe_[1], &byte, sizeof(byte));
-    }
+    notifyRouteMonitor();
     cv_.notify_all();
 
     if (monitor_thread_.joinable()) {
@@ -113,6 +120,97 @@ NativeTrafficController::~NativeTrafficController() {
     }
 }
 
+bool NativeTrafficController::probeRoute() const noexcept {
+    if (route_probe_fn_) {
+        return route_probe_fn_();
+    }
+    return NativeHttpClient::hasActiveNetworkRoute();
+}
+
+void NativeTrafficController::notifyRouteMonitor() noexcept {
+    if (wake_pipe_[1] >= 0) {
+        const uint8_t byte = 1;
+        const ssize_t rc = ::write(wake_pipe_[1], &byte, sizeof(byte));
+        (void)rc;
+    }
+}
+
+int32_t NativeTrafficController::addEventListener(EventListener listener) {
+    if (!listener) return 0;
+    std::lock_guard<std::mutex> lock(mu_);
+    const int32_t id = next_listener_id_++;
+    event_listeners_.emplace_back(id, std::move(listener));
+    return id;
+}
+
+void NativeTrafficController::removeEventListener(int32_t listener_id) {
+    if (listener_id <= 0) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    event_listeners_.erase(
+        std::remove_if(event_listeners_.begin(), event_listeners_.end(),
+                       [listener_id](const auto& entry) { return entry.first == listener_id; }),
+        event_listeners_.end());
+}
+
+std::vector<NativeTrafficController::EventListener>
+NativeTrafficController::snapshotEventListenersLocked() const {
+    std::vector<EventListener> out;
+    out.reserve(event_listeners_.size());
+    for (const auto& [id, fn] : event_listeners_) {
+        (void)id;
+        if (fn) out.push_back(fn);
+    }
+    return out;
+}
+
+void NativeTrafficController::fireEventListeners(
+    const std::vector<EventListener>& listeners) const noexcept {
+    for (const auto& fn : listeners) {
+        if (fn) {
+            fn();
+        }
+    }
+}
+
+TrafficPermit NativeTrafficController::tryAcquirePermit(
+    RequestPriority priority,
+    OfflinePolicy offline_policy,
+    std::string /*tag*/) {
+    if (lifecycle_.load(std::memory_order_acquire) == ControllerLifecycle::ShuttingDown) {
+        return {};
+    }
+
+    (void)refreshRouteState();
+
+    std::lock_guard<std::mutex> lock(mu_);
+    if (lifecycle_.load(std::memory_order_acquire) == ControllerLifecycle::ShuttingDown) {
+        return {};
+    }
+
+    const NetworkQuality current_quality = quality_.load(std::memory_order_acquire);
+    if (current_quality == NetworkQuality::Offline) {
+        (void)offline_policy;
+        return {};
+    }
+
+    if (!canGrantSlotLocked(priority)) {
+        return {};
+    }
+
+    for (const auto& w : wait_queue_) {
+        if (w->state == WaiterState::Queued &&
+            static_cast<uint8_t>(w->priority) <= static_cast<uint8_t>(priority)) {
+            return {};
+        }
+    }
+
+    ++active_total_;
+    if (isLowPriority(priority)) {
+        ++active_low_priority_;
+    }
+    return TrafficPermit(this, priority, std::chrono::steady_clock::now());
+}
+
 TrafficPermit NativeTrafficController::acquirePermit(
     RequestPriority priority,
     OfflinePolicy offline_policy,
@@ -125,7 +223,7 @@ TrafficPermit NativeTrafficController::acquirePermit(
     }
 
     // Sync live kernel route state before deciding whether to grant immediately or park.
-    refreshRouteState();
+    (void)refreshRouteState();
 
     std::unique_lock<std::mutex> lock(mu_);
     if (lifecycle_.load(std::memory_order_acquire) == ControllerLifecycle::ShuttingDown ||
@@ -176,7 +274,13 @@ TrafficPermit NativeTrafficController::acquirePermit(
                     if (isLowPriority(priority) && active_low_priority_ > 0) {
                         --active_low_priority_;
                     }
-                    dispatchWaitersLocked();
+                    const bool woke = dispatchWaitersLocked();
+                    auto listeners = snapshotEventListenersLocked();
+                    lock.unlock();
+                    if (woke) {
+                        cv_.notify_all();
+                    }
+                    fireEventListeners(listeners);
                     return {};
                 }
                 return TrafficPermit(this, priority, std::chrono::steady_clock::now());
@@ -201,11 +305,9 @@ TrafficPermit NativeTrafficController::acquirePermit(
             return {};
         }
 
-        if (cancel_pred || cancel_flag) {
-            cv_.wait_for(lock, std::chrono::milliseconds(15));
-        } else {
-            cv_.wait(lock);
-        }
+        // Pure event-driven wait: woken immediately by releaseSlot(), applyRouteStatusLocked(),
+        // cancelByTagPrefix(), notifyAllWaiters(), or destructor shutdown. Zero polling sleeps.
+        cv_.wait(lock);
     }
 }
 
@@ -222,20 +324,17 @@ bool NativeTrafficController::waitForOnline(
     }
 
     std::unique_lock<std::mutex> lock(mu_);
-    while (quality_.load(std::memory_order_acquire) == NetworkQuality::Offline) {
-        if (lifecycle_.load(std::memory_order_acquire) == ControllerLifecycle::ShuttingDown ||
-            isCanceledNow(cancel_flag, cancel_pred)) {
-            return false;
-        }
-        cv_.wait_for(lock, std::chrono::milliseconds(20));
-        lock.unlock();
-        const RouteStatus status = refreshRouteState();
-        lock.lock();
-        if (status == RouteStatus::Online) {
-            return !isCanceledNow(cancel_flag, cancel_pred);
-        }
+    cv_.wait(lock, [&]() {
+        return quality_.load(std::memory_order_acquire) != NetworkQuality::Offline ||
+               lifecycle_.load(std::memory_order_acquire) == ControllerLifecycle::ShuttingDown ||
+               isCanceledNow(cancel_flag, cancel_pred);
+    });
+
+    if (lifecycle_.load(std::memory_order_acquire) == ControllerLifecycle::ShuttingDown ||
+        isCanceledNow(cancel_flag, cancel_pred)) {
+        return false;
     }
-    return !isCanceledNow(cancel_flag, cancel_pred);
+    return quality_.load(std::memory_order_acquire) != NetworkQuality::Offline;
 }
 
 void NativeTrafficController::cancelByTagPrefix(std::string_view tag_prefix) noexcept {
@@ -262,26 +361,54 @@ void NativeTrafficController::reportTransferOutcome(
     int64_t rtt_ms,
     TransferOutcome outcome) noexcept {
     switch (outcome) {
+        case TransferOutcome::Canceled: {
+            if (!probeRoute()) {
+                bool notify_cv = false;
+                std::vector<EventListener> listeners;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    notify_cv = applyRouteStatusLocked(RouteStatus::Offline);
+                    if (notify_cv) {
+                        listeners = snapshotEventListenersLocked();
+                    }
+                }
+                if (notify_cv) cv_.notify_all();
+                if (!listeners.empty()) fireEventListeners(listeners);
+            }
+            return;
+        }
         case TransferOutcome::TransportFailure:
         case TransferOutcome::TimedOut: {
-            const bool route_alive = NativeHttpClient::hasActiveNetworkRoute();
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!route_alive) {
-                applyRouteStatusLocked(RouteStatus::Offline);
-                return;
-            }
-            if (outcome == TransferOutcome::TimedOut) {
-                const uint32_t timeouts =
-                    consecutive_timeouts_.fetch_add(1, std::memory_order_acq_rel) + 1;
-                if (timeouts >= 1 && quality_.load(std::memory_order_acquire) == NetworkQuality::Fast) {
-                    quality_.store(NetworkQuality::Slow, std::memory_order_release);
-                    NTC_LOGW("Network quality degraded to Slow due to transfer timeout");
+            const bool route_alive = probeRoute();
+            bool notify_cv = false;
+            std::vector<EventListener> listeners;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (!route_alive) {
+                    notify_cv = applyRouteStatusLocked(RouteStatus::Offline);
+                    if (notify_cv) {
+                        listeners = snapshotEventListenersLocked();
+                    }
+                } else if (outcome == TransferOutcome::TimedOut) {
+                    const uint32_t timeouts =
+                        consecutive_timeouts_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    if (timeouts >= 1 &&
+                        quality_.load(std::memory_order_acquire) == NetworkQuality::Fast) {
+                        quality_.store(NetworkQuality::Slow, std::memory_order_release);
+                        NTC_LOGW("Network quality degraded to Slow due to transfer timeout");
+                    }
                 }
             }
+            if (notify_cv) cv_.notify_all();
+            if (!listeners.empty()) fireEventListeners(listeners);
             return;
         }
         case TransferOutcome::Success:
             break;
+    }
+
+    if (quality_.load(std::memory_order_acquire) == NetworkQuality::Offline) {
+        return;
     }
 
     consecutive_timeouts_.store(0, std::memory_order_release);
@@ -291,55 +418,96 @@ void NativeTrafficController::reportTransferOutcome(
         rolling_rtt_ms_.store(updated_rtt, std::memory_order_release);
     }
 
-    std::lock_guard<std::mutex> lock(mu_);
-    const int64_t current_rtt = rolling_rtt_ms_.load(std::memory_order_acquire);
-    const NetworkQuality target_quality =
-        (current_rtt > kSlowNetworkRttThresholdMs) ? NetworkQuality::Slow : NetworkQuality::Fast;
-    const NetworkQuality prev_quality = quality_.exchange(target_quality, std::memory_order_acq_rel);
-    if (prev_quality != target_quality) {
-        NTC_LOGI("Network quality transitioned -> %s (rolling_rtt=%lld ms)",
-                 target_quality == NetworkQuality::Fast ? "Fast" : "Slow",
-                 static_cast<long long>(current_rtt));
-        dispatchWaitersLocked();
+    bool woke_waiters = false;
+    std::vector<EventListener> listeners;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const NetworkQuality prev_quality = quality_.load(std::memory_order_acquire);
+        if (prev_quality == NetworkQuality::Offline) {
+            return;
+        }
+        const int64_t current_rtt = rolling_rtt_ms_.load(std::memory_order_acquire);
+        const NetworkQuality target_quality =
+            (current_rtt > kSlowNetworkRttThresholdMs) ? NetworkQuality::Slow : NetworkQuality::Fast;
+        if (prev_quality != target_quality) {
+            quality_.store(target_quality, std::memory_order_release);
+            NTC_LOGI("Network quality transitioned -> %s (rolling_rtt=%lld ms)",
+                     target_quality == NetworkQuality::Fast ? "Fast" : "Slow",
+                     static_cast<long long>(current_rtt));
+            woke_waiters = dispatchWaitersLocked();
+            listeners = snapshotEventListenersLocked();
+        }
+    }
+    if (woke_waiters) {
+        cv_.notify_all();
+    }
+    if (!listeners.empty()) {
+        fireEventListeners(listeners);
     }
 }
 
 RouteStatus NativeTrafficController::refreshRouteState() noexcept {
-    const RouteStatus status = NativeHttpClient::hasActiveNetworkRoute()
+    const RouteStatus status = probeRoute()
         ? RouteStatus::Online
         : RouteStatus::Offline;
     const NetworkQuality current = quality_.load(std::memory_order_acquire);
+    bool notify_cv = false;
+    std::vector<EventListener> listeners;
     if (status == RouteStatus::Online && current == NetworkQuality::Offline) {
         std::lock_guard<std::mutex> lock(mu_);
-        applyRouteStatusLocked(RouteStatus::Online);
+        notify_cv = applyRouteStatusLocked(RouteStatus::Online);
+        if (notify_cv) {
+            listeners = snapshotEventListenersLocked();
+        }
     } else if (status == RouteStatus::Offline && current != NetworkQuality::Offline) {
         std::lock_guard<std::mutex> lock(mu_);
-        applyRouteStatusLocked(RouteStatus::Offline);
+        notify_cv = applyRouteStatusLocked(RouteStatus::Offline);
+    }
+    if (notify_cv) {
+        cv_.notify_all();
+    }
+    if (!listeners.empty()) {
+        fireEventListeners(listeners);
     }
     return status;
 }
 
 void NativeTrafficController::releaseSlot(
     RequestPriority priority,
-    std::chrono::steady_clock::time_point acquired_at,
+    std::chrono::steady_clock::time_point /*acquired_at*/,
     PermitLifecycleState prior_state) noexcept {
-    if (prior_state == PermitLifecycleState::GrantedActive) {
-        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - acquired_at).count();
-        const TransferOutcome fallback_outcome = NativeHttpClient::hasActiveNetworkRoute()
-            ? TransferOutcome::Success
-            : TransferOutcome::TransportFailure;
-        reportTransferOutcome(std::max<int64_t>(1, elapsed_ms), fallback_outcome);
+    // If dropped while still GrantedActive (never called complete()), do NOT assume Success or
+    // modify rolling RTT / timeout telemetry. Only check whether the kernel route died.
+    if (prior_state == PermitLifecycleState::GrantedActive && !probeRoute()) {
+        bool notify_cv = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            notify_cv = applyRouteStatusLocked(RouteStatus::Offline);
+        }
+        if (notify_cv) {
+            cv_.notify_all();
+        }
     }
 
-    std::lock_guard<std::mutex> lock(mu_);
-    if (active_total_ > 0) {
-        --active_total_;
+    bool woke_waiters = false;
+    std::vector<EventListener> listeners;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (active_total_ > 0) {
+            --active_total_;
+        }
+        if (isLowPriority(priority) && active_low_priority_ > 0) {
+            --active_low_priority_;
+        }
+        woke_waiters = dispatchWaitersLocked();
+        listeners = snapshotEventListenersLocked();
     }
-    if (isLowPriority(priority) && active_low_priority_ > 0) {
-        --active_low_priority_;
+    if (woke_waiters) {
+        cv_.notify_all();
     }
-    dispatchWaitersLocked();
+    if (!listeners.empty()) {
+        fireEventListeners(listeners);
+    }
 }
 
 bool NativeTrafficController::canGrantSlotLocked(RequestPriority priority) const noexcept {
@@ -365,7 +533,7 @@ bool NativeTrafficController::canGrantSlotLocked(RequestPriority priority) const
     return true;
 }
 
-void NativeTrafficController::applyRouteStatusLocked(RouteStatus status) noexcept {
+bool NativeTrafficController::applyRouteStatusLocked(RouteStatus status) noexcept {
     const NetworkQuality prev = quality_.load(std::memory_order_acquire);
     switch (status) {
         case RouteStatus::Offline: {
@@ -373,9 +541,9 @@ void NativeTrafficController::applyRouteStatusLocked(RouteStatus status) noexcep
                 quality_.store(NetworkQuality::Offline, std::memory_order_release);
                 NTC_LOGW("Kernel network route lost -> Offline (holding %zu queued requests)",
                          wait_queue_.size());
-                cv_.notify_all();
+                return true;
             }
-            return;
+            return false;
         }
         case RouteStatus::Online: {
             if (prev == NetworkQuality::Offline) {
@@ -386,18 +554,19 @@ void NativeTrafficController::applyRouteStatusLocked(RouteStatus status) noexcep
                 NTC_LOGI("Kernel network route restored -> %s (auto-draining %zu queued requests in P0->P3 order)",
                          restored == NetworkQuality::Fast ? "Fast" : "Slow",
                          wait_queue_.size());
-                dispatchWaitersLocked();
-                cv_.notify_all();
+                (void)dispatchWaitersLocked();
+                return true;
             }
-            return;
+            return false;
         }
     }
+    return false;
 }
 
-void NativeTrafficController::dispatchWaitersLocked() noexcept {
+bool NativeTrafficController::dispatchWaitersLocked() noexcept {
     if (quality_.load(std::memory_order_acquire) == NetworkQuality::Offline ||
         wait_queue_.empty()) {
-        return;
+        return false;
     }
 
     bool granted_any = false;
@@ -433,9 +602,7 @@ void NativeTrafficController::dispatchWaitersLocked() noexcept {
         granted_any = true;
     }
 
-    if (granted_any) {
-        cv_.notify_all();
-    }
+    return granted_any;
 }
 
 void NativeTrafficController::routeMonitorLoop() noexcept {
@@ -446,8 +613,11 @@ void NativeTrafficController::routeMonitorLoop() noexcept {
         sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE |
                        RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
         if (::bind(nl_fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) != 0) {
-            ::close(nl_fd);
-            nl_fd = -1;
+            sa.nl_groups = RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
+            if (::bind(nl_fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) != 0) {
+                ::close(nl_fd);
+                nl_fd = -1;
+            }
         }
     }
 
@@ -468,8 +638,11 @@ void NativeTrafficController::routeMonitorLoop() noexcept {
             ++nfds;
         }
 
-        const int timeout_ms =
-            (quality_.load(std::memory_order_acquire) == NetworkQuality::Offline) ? 250 : 1500;
+        // Event-driven via AF_NETLINK + wake_pipe; only fall back to bounded poll when netlink
+        // is unavailable or offline safety check is needed.
+        const int timeout_ms = (nl_fd >= 0)
+            ? ((quality_.load(std::memory_order_acquire) == NetworkQuality::Offline) ? 2000 : -1)
+            : ((quality_.load(std::memory_order_acquire) == NetworkQuality::Offline) ? 500 : 2000);
 
         if (nfds > 0) {
             const int rc = ::poll(fds, nfds, timeout_ms);
@@ -480,16 +653,18 @@ void NativeTrafficController::routeMonitorLoop() noexcept {
                         }
                     }
                 }
+            } else if (rc < 0 && errno == EINTR) {
+                continue;
             }
         } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+            break;
         }
 
         if (lifecycle_.load(std::memory_order_acquire) == ControllerLifecycle::ShuttingDown) {
             break;
         }
 
-        refreshRouteState();
+        (void)refreshRouteState();
     }
 
     if (nl_fd >= 0) {

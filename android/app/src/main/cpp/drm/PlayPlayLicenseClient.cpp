@@ -196,10 +196,7 @@ PlayPlayResult PlayPlayLicenseClient::acquireObfuscatedKey(
         (intent == network::AcquisitionIntent::BackgroundPrefetch)
             ? network::RequestPriority::P3_BackgroundBatch
             : network::RequestPriority::P1_PlaybackSetup;
-    const network::OfflinePolicy offline_policy =
-        (intent == network::AcquisitionIntent::InteractivePlayback)
-            ? network::OfflinePolicy::WaitForOnline
-            : network::OfflinePolicy::FailFastOffline;
+    const network::OfflinePolicy offline_policy = network::OfflinePolicy::FailFastOffline;
     const std::string tag = "playplay:" + canonical_id;
     const std::string endpoint_path = "/playplay/v1/key/" + canonical_id;
 
@@ -210,7 +207,7 @@ PlayPlayResult PlayPlayLicenseClient::acquireObfuscatedKey(
                    (cancel_pred && cancel_pred());
         };
 
-    constexpr int kMaxInteractiveAttempts = 3;
+    constexpr int kMaxInteractiveAttempts = 2;
     int interactive_attempts = 0;
 
     while (!effective_cancel_pred()) {
@@ -256,8 +253,8 @@ PlayPlayResult PlayPlayLicenseClient::acquireObfuscatedKey(
 
             const std::string url = std::string(host) + endpoint_path;
             network::HttpRequestOptions request_options;
-            request_options.connect_timeout_ms = 6000;
-            request_options.read_timeout_ms = 10000;
+            request_options.connect_timeout_ms = 3500;
+            request_options.read_timeout_ms = 6000;
             request_options.include_spotify_auth = false;
             request_options.platform_headers = network::PlatformHeaderPolicy::AndroidApp;
             request_options.cancel_pred = effective_cancel_pred;
@@ -422,23 +419,19 @@ PlayPlayResult PlayPlayLicenseClient::acquireObfuscatedKey(
         }
 
         if (!network::NativeHttpClient::hasActiveNetworkRoute()) {
-            if (!network::NativeTrafficController::instance().waitForOnline(
-                    nullptr, effective_cancel_pred)) {
-                break;
-            }
-            continue;
+            break;
         }
 
         if (++interactive_attempts >= kMaxInteractiveAttempts) {
             break;
         }
 
-        for (int slice = 0; slice < 6; ++slice) {
+        for (int slice = 0; slice < 4; ++slice) {
             if (effective_cancel_pred()) {
                 result.status = PlayPlayStatus::Canceled;
                 return result;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            std::this_thread::sleep_for(std::chrono::milliseconds(35));
         }
     }
 

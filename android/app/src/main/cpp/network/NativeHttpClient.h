@@ -23,6 +23,9 @@
 
 namespace spotify::network {
 
+class CurlMultiReactor;
+class SharedPriorityPool;
+
 /// Return true from the predicate to cancel an in-flight HTTP transfer immediately.
 using CancelPredicate = std::function<bool()>;
 
@@ -50,6 +53,8 @@ struct HttpResponse {
     int64_t content_length{-1};
     bool accepts_ranges{false};
     std::string effective_url;
+    int32_t curl_code{0};
+    std::string error_message;
 
     [[nodiscard]] bool isSuccess() const noexcept {
         return transport_ok && status_code >= 200 && status_code < 300;
@@ -88,6 +93,9 @@ enum class RangeFetchStatus : int32_t {
     HttpError = 3,
     NetworkError = 4,
     Offline = 5,
+    Timeout = 6,
+    TlsError = 7,
+    RateLimited = 8,
 };
 
 struct HttpRangeResult {
@@ -95,6 +103,8 @@ struct HttpRangeResult {
     int32_t http_status{0};
     int64_t total_size{-1};
     std::vector<uint8_t> data;
+    int32_t curl_code{0};
+    std::string error_message;
 
     [[nodiscard]] bool isSuccess() const noexcept {
         return status == RangeFetchStatus::Ok;
@@ -107,6 +117,8 @@ struct HttpStreamResult {
     int32_t status_code{0};
     int64_t content_length{-1};
     int64_t bytes_received{0};
+    int32_t curl_code{0};
+    std::string error_message;
 };
 
 /// Return false from the callback to abort an active transfer immediately.
@@ -133,6 +145,14 @@ public:
 
     [[nodiscard]] static NativeHttpClient& defaultInstance();
 
+    /// Shared app-wide async `curl_multi` reactor (1 I/O thread) and priority worker pool (3 threads).
+    [[nodiscard]] CurlMultiReactor& asyncReactor() const;
+    [[nodiscard]] SharedPriorityPool& priorityPool() const;
+
+    /// Returns the configured User-Agent header value from `AuthSessionStore`.
+    [[nodiscard]] std::string defaultUserAgent(
+        PlatformHeaderPolicy policy = PlatformHeaderPolicy::SessionDefault) const;
+
     /// Synchronous, zero-packet Linux kernel FIB routing table probe (~3 microseconds).
     /// Returns true if the device currently has an active IPv4 or IPv6 default route,
     /// or false immediately when the device is offline (Wi-Fi and cellular data disabled).
@@ -153,6 +173,10 @@ public:
     /// Returns true if the `client-token-error` header value indicates an expired,
     /// invalid, missing, or unsupported client token per `liborbit` (`0x12f31ac`).
     [[nodiscard]] static bool isClientTokenErrorHeader(std::string_view header_value) noexcept;
+
+    /// Pre-warms DNS resolution, TLS session tickets, and HTTP/2 multiplexed sockets
+    /// in the shared libcurl pool so first Chunk 0 / API calls skip cold handshakes.
+    void warmUpConnections() const;
 
     [[nodiscard]] HttpResponse get(
         const std::string& url,

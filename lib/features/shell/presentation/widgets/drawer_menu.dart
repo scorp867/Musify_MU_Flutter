@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:musify_mu/app/di/mode_persistence.dart';
+import 'package:musify_mu/core/audio/native_playback_session_bridge.dart';
+import 'package:musify_mu/core/config/runtime_context.dart';
 import 'package:musify_mu/core/network/status/bloc/network_status_bloc.dart';
 import 'package:musify_mu/core/network/status/network_status.dart';
 import 'package:musify_mu/features/auth/application/auth_bloc.dart';
@@ -9,6 +12,10 @@ import 'package:musify_mu/features/auth/domain/entities/saved_account.dart';
 import 'package:musify_mu/features/auth/domain/entities/spotify_user.dart';
 import 'package:musify_mu/features/auth/presentation/widgets/spotify_account_avatar.dart';
 import 'package:musify_mu/features/player/presentation/screens/debug_now_playing_screen.dart';
+import 'package:musify_mu/features/settings/application/settings_cubit.dart';
+import 'package:musify_mu/features/settings/data/repositories/shared_prefs_audio_quality_repository.dart';
+import 'package:musify_mu/features/settings/domain/repositories/audio_quality_repository.dart';
+import 'package:musify_mu/features/settings/presentation/screens/settings_screen.dart';
 import 'package:musify_mu/features/shell/presentation/widgets/spotify_face_pile.dart';
 import 'package:musify_mu/features/vault/application/coordinator/vault_coordinator.dart';
 import 'package:musify_mu/features/vault/application/gesture/gesture_engine_cubit.dart';
@@ -109,6 +116,47 @@ class _DrawerMenuState extends State<DrawerMenu> {
     context.read<AuthBloc>().add(const AuthLogoutRequested());
   }
 
+  void _onSettingsTapped(BuildContext context) {
+    widget.onCloseDrawer?.call();
+    final qualityRepo = context.read<AudioQualityRepository?>();
+    final modeController = context.read<AppModeController?>();
+    final authBloc = context.read<AuthBloc?>();
+    final sessionBridge = context.read<NativePlaybackSessionBridge?>();
+    final runtimeContext = context.read<RuntimeContext?>();
+
+    SharedPrefsAudioQualityRepository? ownedRepo;
+    AppModeController? ownedModeCtrl;
+    final AudioQualityRepository effectiveRepo = qualityRepo ??
+        (ownedRepo = SharedPrefsAudioQualityRepository(
+          sessionBridge: sessionBridge,
+        ));
+    final AppModeController effectiveModeCtrl = modeController ??
+        (ownedModeCtrl = AppModeController(persistence: ModePersistence())
+          ..hydrateFromStorage());
+
+    Navigator.of(context, rootNavigator: true)
+        .push(
+      MaterialPageRoute<void>(
+        builder: (routeCtx) => BlocProvider<SettingsCubit>(
+          create: (_) => SettingsCubit(
+            qualityRepository: effectiveRepo,
+            modeController: effectiveModeCtrl,
+            authBloc: authBloc,
+            sessionBridge: sessionBridge,
+            fallbackCatalogue: runtimeContext?.catalogue ?? 'free',
+          )..init(),
+          child: SettingsScreen(
+            onOpenLocalLibrary: () => Navigator.of(routeCtx).pop(),
+          ),
+        ),
+      ),
+    )
+        .whenComplete(() {
+      ownedRepo?.dispose();
+      ownedModeCtrl?.dispose();
+    });
+  }
+
   void _onConnectSpotifyTapped(BuildContext context) {
     setState(() {
       _isSwitcherExpanded = false;
@@ -193,9 +241,10 @@ class _DrawerMenuState extends State<DrawerMenu> {
                     onTap: () {},
                   ),
                   _SpotifyDrawerRow(
+                    key: const ValueKey<String>('drawer_settings_row'),
                     icon: Icons.settings_outlined,
                     title: 'Settings and privacy',
-                    onTap: () {},
+                    onTap: () => _onSettingsTapped(context),
                   ),
                   _SpotifyDrawerRow(
                     icon: Icons.tune_rounded,

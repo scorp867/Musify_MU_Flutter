@@ -60,6 +60,36 @@ class MusifyFfiBindings {
               'musify_engine_stop',
             )
             .asFunction(isLeaf: true),
+        _setPlaybackSpeed = lib
+            .lookup<NativeFunction<Int32 Function(Pointer<Void>, Double)>>(
+              'musify_engine_set_playback_speed',
+            )
+            .asFunction(),
+        _getPlaybackSpeed = lib
+            .lookup<NativeFunction<Double Function(Pointer<Void>)>>(
+              'musify_engine_get_playback_speed',
+            )
+            .asFunction(isLeaf: true),
+        _setCrossfadeDurationMs = lib
+            .lookup<NativeFunction<Void Function(Pointer<Void>, Int32)>>(
+              'musify_engine_set_crossfade_duration_ms',
+            )
+            .asFunction(),
+        _getCrossfadeDurationMs = lib
+            .lookup<NativeFunction<Int32 Function(Pointer<Void>)>>(
+              'musify_engine_get_crossfade_duration_ms',
+            )
+            .asFunction(isLeaf: true),
+        _setDuckGain = lib
+            .lookup<NativeFunction<Void Function(Pointer<Void>, Float)>>(
+              'musify_engine_set_duck_gain',
+            )
+            .asFunction(),
+        _notifyBecomingNoisy = lib
+            .lookup<NativeFunction<Void Function(Pointer<Void>)>>(
+              'musify_engine_notify_becoming_noisy',
+            )
+            .asFunction(),
         _getPositionMs = lib
             .lookup<NativeFunction<Int64 Function(Pointer<Void>)>>(
               'musify_engine_get_position_ms',
@@ -137,6 +167,33 @@ class MusifyFfiBindings {
         _resetUserCaches = lib
             .lookup<NativeFunction<Void Function()>>(
               'musify_reset_user_caches',
+            )
+            .asFunction(),
+        _setAudioQualitySettings = lib
+            .lookup<
+                NativeFunction<
+                    Void Function(Int32, Int32, Int32, Int32)>>(
+              'musify_set_audio_quality_settings',
+            )
+            .asFunction(),
+        _setNetworkTransport = lib
+            .lookup<NativeFunction<Void Function(Int32, Int32)>>(
+              'musify_set_network_transport',
+            )
+            .asFunction(),
+        _prefetchTrackHead = lib
+            .lookup<NativeFunction<Void Function(Pointer<Utf8>)>>(
+              'musify_prefetch_track_head',
+            )
+            .asFunction(),
+        _getNativeAudioCacheBytes = lib
+            .lookup<NativeFunction<Int64 Function()>>(
+              'musify_get_native_audio_cache_bytes',
+            )
+            .asFunction(),
+        _clearNativeAudioCache = lib
+            .lookup<NativeFunction<Void Function()>>(
+              'musify_clear_native_audio_cache',
             )
             .asFunction(),
         _cpCreate = lib
@@ -271,6 +328,23 @@ class MusifyFfiBindings {
                       Pointer<Uint8>,
                       Int32,
                     )>>('musify_cpi_handle_command')
+            .asFunction(),
+        _cpiHandleCommandAsync = lib
+            .lookup<
+                NativeFunction<
+                    Int32 Function(
+                      Pointer<Void>,
+                      Pointer<Utf8>,
+                      Pointer<Uint8>,
+                      Int32,
+                      Int64,
+                      Int64,
+                    )>>('musify_cpi_handle_command_async')
+            .asFunction(),
+        _cpiNotifyBecomingNoisy = lib
+            .lookup<NativeFunction<Void Function(Pointer<Void>)>>(
+              'musify_cpi_notify_becoming_noisy',
+            )
             .asFunction(),
         _cpiAdvanceToNextTrack = lib
             .lookup<NativeFunction<Void Function(Pointer<Void>)>>(
@@ -517,6 +591,12 @@ class MusifyFfiBindings {
   final int Function(Pointer<Void>) _pause;
   final int Function(Pointer<Void>, int) _seekMs;
   final void Function(Pointer<Void>) _stop;
+  final int Function(Pointer<Void>, double) _setPlaybackSpeed;
+  final double Function(Pointer<Void>) _getPlaybackSpeed;
+  final void Function(Pointer<Void>, int) _setCrossfadeDurationMs;
+  final int Function(Pointer<Void>) _getCrossfadeDurationMs;
+  final void Function(Pointer<Void>, double) _setDuckGain;
+  final void Function(Pointer<Void>) _notifyBecomingNoisy;
   final int Function(Pointer<Void>) _getPositionMs;
   final int Function(Pointer<Void>) _getDurationMs;
   final int Function(Pointer<Void>) _getState;
@@ -546,6 +626,11 @@ class MusifyFfiBindings {
   final void Function(int, Pointer<Utf8>, Pointer<Uint8>, int)
       _metadataSeedExtension;
   final void Function() _resetUserCaches;
+  final void Function(int, int, int, int) _setAudioQualitySettings;
+  final void Function(int, int) _setNetworkTransport;
+  final void Function(Pointer<Utf8>) _prefetchTrackHead;
+  final int Function() _getNativeAudioCacheBytes;
+  final void Function() _clearNativeAudioCache;
 
   final Pointer<Void> Function() _cpCreate;
   final void Function(Pointer<Void>) _cpDestroy;
@@ -586,6 +671,15 @@ class MusifyFfiBindings {
   final void Function(Pointer<Void>, Pointer<Void>) _cpiSetAudioEngine;
   final int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Uint8>, int)
       _cpiHandleCommand;
+  final int Function(
+    Pointer<Void>,
+    Pointer<Utf8>,
+    Pointer<Uint8>,
+    int,
+    int,
+    int,
+  ) _cpiHandleCommandAsync;
+  final void Function(Pointer<Void>) _cpiNotifyBecomingNoisy;
   final void Function(Pointer<Void>) _cpiAdvanceToNextTrack;
   final Pointer<Uint8> Function(Pointer<Void>, Pointer<Int32>) _cpiGetState;
   final Pointer<Uint8> Function(Pointer<Void>, Pointer<Int32>) _cpiGetQueue;
@@ -662,6 +756,14 @@ class MusifyFfiBindings {
   int pause(Pointer<Void> h) => _pause(h);
   int seekMs(Pointer<Void> h, int positionMs) => _seekMs(h, positionMs);
   void stop(Pointer<Void> h) => _stop(h);
+  int setPlaybackSpeed(Pointer<Void> h, double speed) =>
+      _setPlaybackSpeed(h, speed);
+  double getPlaybackSpeed(Pointer<Void> h) => _getPlaybackSpeed(h);
+  void setCrossfadeDurationMs(Pointer<Void> h, int durationMs) =>
+      _setCrossfadeDurationMs(h, durationMs);
+  int getCrossfadeDurationMs(Pointer<Void> h) => _getCrossfadeDurationMs(h);
+  void setDuckGain(Pointer<Void> h, double gain) => _setDuckGain(h, gain);
+  void notifyBecomingNoisy(Pointer<Void> h) => _notifyBecomingNoisy(h);
   int getPositionMs(Pointer<Void> h) => _getPositionMs(h);
   int getDurationMs(Pointer<Void> h) => _getDurationMs(h);
   int getState(Pointer<Void> h) => _getState(h);
@@ -718,6 +820,35 @@ class MusifyFfiBindings {
       _metadataSeedExtension(extensionKind, entityUri, payload, payloadLen);
 
   void resetUserCaches() => _resetUserCaches();
+
+  void setAudioQualitySettings({
+    required int wifiTier,
+    required int cellularTier,
+    required bool allowAutoAdjust,
+    required bool backgroundCompleteActive,
+  }) =>
+      _setAudioQualitySettings(
+        wifiTier,
+        cellularTier,
+        allowAutoAdjust ? 1 : 0,
+        backgroundCompleteActive ? 1 : 0,
+      );
+
+  void setNetworkTransport({
+    required int transportKind,
+    required bool offlineModeActive,
+  }) =>
+      _setNetworkTransport(
+        transportKind,
+        offlineModeActive ? 1 : 0,
+      );
+
+  void prefetchTrackHead(Pointer<Utf8> trackUri) =>
+      _prefetchTrackHead(trackUri);
+
+  int getNativeAudioCacheBytes() => _getNativeAudioCacheBytes();
+
+  void clearNativeAudioCache() => _clearNativeAudioCache();
 
   Pointer<Void> cpCreate() => _cpCreate();
   void cpDestroy(Pointer<Void> h) => _cpDestroy(h);
@@ -783,6 +914,23 @@ class MusifyFfiBindings {
     int payloadLen,
   ) =>
       _cpiHandleCommand(h, method, payload, payloadLen);
+  int cpiHandleCommandAsync(
+    Pointer<Void> h,
+    Pointer<Utf8> method,
+    Pointer<Uint8> payload,
+    int payloadLen,
+    int requestId,
+    int replyPort,
+  ) =>
+      _cpiHandleCommandAsync(
+        h,
+        method,
+        payload,
+        payloadLen,
+        requestId,
+        replyPort,
+      );
+  void cpiNotifyBecomingNoisy(Pointer<Void> h) => _cpiNotifyBecomingNoisy(h);
   void cpiAdvanceToNextTrack(Pointer<Void> h) => _cpiAdvanceToNextTrack(h);
   Pointer<Uint8> cpiGetState(Pointer<Void> h, Pointer<Int32> outLen) =>
       _cpiGetState(h, outLen);

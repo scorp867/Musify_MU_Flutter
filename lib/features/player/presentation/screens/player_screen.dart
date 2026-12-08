@@ -288,6 +288,13 @@ class _PlayerScreenState extends State<PlayerScreen>
   final ValueNotifier<Duration?> _dragNotifier = ValueNotifier<Duration?>(null);
   final ValueNotifier<Duration> _positionNotifier =
       ValueNotifier<Duration>(Duration.zero);
+  Duration? _pendingSeekTarget;
+  String? _pendingSeekTrackUri;
+  int? _pendingSeekRequestedEpochMs;
+  int? _pendingSeekBaselineTimestamp;
+  int? _pendingSeekBaselinePositionAsOfTimestamp;
+  String? _pendingSeekBaselineErrorMessage;
+  Timer? _pendingSeekExpiryTimer;
   final ValueNotifier<bool> _showStickyVideoHeaderNotifier =
       ValueNotifier<bool>(false);
   Ticker? _positionTicker;
@@ -648,7 +655,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         _lastTick = elapsed;
         if (_dragNotifier.value == null && mounted) {
           if (_boundQueueBloc case final activeBloc?) {
-            final nextPos = _sampleQueuePosition(activeBloc.state);
+            final nextPos = _resolveAuthoritativePosition(activeBloc.state);
             if (_positionNotifier.value != nextPos) {
               _positionNotifier.value = nextPos;
             }
@@ -684,7 +691,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       final reboundVm = _computeViewModel(nextQueueBloc?.state);
       _transportPhase = reboundVm.transportPhase;
       if (_dragNotifier.value == null) {
-        _positionNotifier.value = reboundVm.position;
+        _positionNotifier.value = _resolveAuthoritativePosition(
+          nextQueueBloc?.state,
+        );
       }
       _syncTickerForTransportPhase(reboundVm.transportPhase);
     }
@@ -752,6 +761,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       _ownedScrollBloc = null;
       unawaited(owned.close());
     }
+    _pendingSeekExpiryTimer?.cancel();
+    _pendingSeekExpiryTimer = null;
     _positionNotifier.removeListener(_onPositionChanged);
     _positionTicker?.dispose();
     _positionTicker = null;
@@ -839,7 +850,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
       _syncTickerForTransportPhase(vm.transportPhase);
       if (_dragNotifier.value == null) {
-        _positionNotifier.value = vm.position;
+        _positionNotifier.value = _resolveAuthoritativePosition(bloc.state);
       }
       if (_scrollBloc case final scrollCtrl?) {
         final bufferingJustFinished =
@@ -1776,13 +1787,78 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
+  void _clearPendingSeek() {
+    _pendingSeekTarget = null;
+    _pendingSeekTrackUri = null;
+    _pendingSeekRequestedEpochMs = null;
+    _pendingSeekBaselineTimestamp = null;
+    _pendingSeekBaselinePositionAsOfTimestamp = null;
+    _pendingSeekBaselineErrorMessage = null;
+    _pendingSeekExpiryTimer?.cancel();
+    _pendingSeekExpiryTimer = null;
+  }
+
+  Duration _resolveAuthoritativePosition(PlayerQueueState? queueState) {
+    final sampled = _sampleQueuePosition(queueState);
+    final pendingTarget = _pendingSeekTarget;
+    if (pendingTarget == null) {
+      return sampled;
+    }
+
+    final ps = queueState?.playerState;
+    final currentTrackUri = ps?.track?.uri;
+    final requestedAtMs = _pendingSeekRequestedEpochMs;
+    final elapsedMs = requestedAtMs != null
+        ? (widget.nowEpochMsProvider() - requestedAtMs)
+        : 0;
+    final trackChanged = currentTrackUri != _pendingSeekTrackUri;
+    final errMsg = queueState?.errorMessage;
+    final errorArrived = errMsg != null &&
+        errMsg.isNotEmpty &&
+        errMsg != _pendingSeekBaselineErrorMessage;
+    final statePositionMoved = ps != null &&
+        ps.positionAsOfTimestamp != _pendingSeekBaselinePositionAsOfTimestamp;
+    final stateTimestampMoved =
+        ps != null && ps.timestamp != _pendingSeekBaselineTimestamp;
+    final delta = (sampled - pendingTarget).abs();
+    final nearTarget =
+        (statePositionMoved && delta <= const Duration(milliseconds: 400)) ||
+            (stateTimestampMoved && delta <= const Duration(milliseconds: 250));
+    final timedOut = elapsedMs >= 2500;
+
+    if (trackChanged || errorArrived || nearTarget || timedOut) {
+      _clearPendingSeek();
+      return sampled;
+    }
+    return pendingTarget;
+  }
+
   void _handleSeek(Duration pos) {
-    _dragNotifier.value = null;
     final lp = _logPlayerInteraction('seek_bar', 'drag');
     if (_boundQueueBloc case final bloc?) {
+      final ps = bloc.state.playerState;
+      _pendingSeekExpiryTimer?.cancel();
+      _pendingSeekTarget = pos;
+      _pendingSeekTrackUri = ps?.track?.uri;
+      _pendingSeekRequestedEpochMs = widget.nowEpochMsProvider();
+      _pendingSeekBaselineTimestamp = ps?.timestamp;
+      _pendingSeekBaselinePositionAsOfTimestamp = ps?.positionAsOfTimestamp;
+      _pendingSeekBaselineErrorMessage = bloc.state.errorMessage;
+      _pendingSeekExpiryTimer = Timer(const Duration(milliseconds: 2500), () {
+        if (!mounted || _pendingSeekTarget == null) return;
+        _clearPendingSeek();
+        if (_dragNotifier.value == null) {
+          if (_boundQueueBloc case final activeBloc?) {
+            _positionNotifier.value = _sampleQueuePosition(activeBloc.state);
+          }
+        }
+      });
+      _positionNotifier.value = pos;
+      _dragNotifier.value = null;
       bloc.dispatch(SeekToPositionEvent(pos, loggingParams: lp));
     } else {
       _positionNotifier.value = pos;
+      _dragNotifier.value = null;
     }
   }
 

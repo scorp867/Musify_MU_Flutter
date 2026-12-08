@@ -322,6 +322,31 @@ void main() {
       expect(find.text('Unmounted'), findsOneWidget);
       // If controller was not disposed cleanly, the framework throws an active Ticker exception here.
     });
+
+    testWidgets('onChangeEnd commits onSeek strictly before clearing onDragPositionChanged', (tester) async {
+      final events = <String>[];
+      await tester.pumpWidget(
+        buildBoilerplate(
+          PlayerSeekBar(
+            position: const Duration(seconds: 10),
+            duration: const Duration(seconds: 120),
+            onSeek: (pos) => events.add('seek:${pos.inSeconds}'),
+            onDragPositionChanged: (pos) =>
+                events.add(pos == null ? 'drag:null' : 'drag:${pos.inSeconds}'),
+          ),
+        ),
+      );
+
+      final slider = tester.widget<Slider>(find.byType(Slider));
+      slider.onChangeStart?.call(10000);
+      slider.onChanged?.call(75000);
+      slider.onChangeEnd?.call(75000);
+
+      final seekIndex = events.indexOf('seek:75');
+      final clearIndex = events.indexOf('drag:null');
+      expect(seekIndex, isNonNegative);
+      expect(clearIndex, greaterThan(seekIndex));
+    });
   });
 
   group('Item 163: PlayerPlaybackControls Adversarial Stress Tests', () {

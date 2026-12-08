@@ -26,6 +26,7 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import um.musify.mu.musify_mu.media.MediaSessionArbiter
 
 /**
  * Local Audio Output Route & Peripheral Monitor for Spotify Connect.
@@ -105,6 +106,9 @@ class AudioRouteMonitor(private val context: Context) :
     private val bluetoothAndRouteReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             if (intent == null) return
+            if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                MediaSessionArbiter.notifyAudioBecomingNoisy()
+            }
             mainHandler.post {
                 notifyPeripheralsIfChanged()
             }
@@ -215,6 +219,7 @@ class AudioRouteMonitor(private val context: Context) :
                     )
                 }
                 isReceiverRegistered = true
+                MediaSessionArbiter.setRouteMonitorNoisyActive(true)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to register audio route BroadcastReceiver: ${e.message}")
             }
@@ -237,6 +242,7 @@ class AudioRouteMonitor(private val context: Context) :
                 Log.w(TAG, "Failed to unregister audio route BroadcastReceiver: ${e.message}")
             }
             isReceiverRegistered = false
+            MediaSessionArbiter.setRouteMonitorNoisyActive(false)
         }
     }
 

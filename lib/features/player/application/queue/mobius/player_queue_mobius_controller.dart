@@ -29,6 +29,7 @@ import '../../../domain/commands/options/prepare_play_options.dart';
 import '../../../domain/commands/play_command.dart';
 import '../../../domain/models/context.dart';
 import '../../../domain/models/play_origin.dart';
+import '../../../domain/models/player_error.dart';
 import '../../../domain/models/player_queue.dart';
 import '../../../domain/models/player_response.dart';
 import '../../../domain/policies/spotify_track_eligibility_policy.dart';
@@ -95,6 +96,8 @@ class PlayerQueueMobiusController extends ChangeNotifier
 
   final QueueMobiusEffectHandler _effectHandler;
   final MobiusLoop<QueueModel, QueueEvent, QueueEffect> _loop;
+  final StreamController<PlayerError> _playerErrorsController =
+      StreamController<PlayerError>.broadcast();
   final List<StreamSubscription> _subscriptions = [];
   PlayerQueue? _deferredEngineQueue;
   bool _isClosed = false;
@@ -220,6 +223,28 @@ class PlayerQueueMobiusController extends ChangeNotifier
           },
         ),
       );
+      _subscriptions.add(
+        stateClient.getErrorStream().listen(
+          (playerError) {
+            if (!_playerErrorsController.isClosed) {
+              _playerErrorsController.add(playerError);
+            }
+            final message = playerError.reasons.isNotEmpty
+                ? '${playerError.error.name}: ${playerError.reasons}'
+                : playerError.error.name;
+            dispatch(QueueErrorEvent(message));
+          },
+          onError: (Object err, StackTrace stackTrace) {
+            dev.log(
+              'PlayerQueueMobiusController: errorStream error: $err',
+              name: 'PlayerQueueMobiusController',
+              error: err,
+              stackTrace: stackTrace,
+            );
+            dispatch(QueueErrorEvent(err.toString()));
+          },
+        ),
+      );
     }
   }
 
@@ -240,6 +265,9 @@ class PlayerQueueMobiusController extends ChangeNotifier
 
   @override
   Stream<QueueModel> get stream => _loop.models;
+
+  /// Broadcast stream of domain [PlayerError]s emitted by native playback.
+  Stream<PlayerError> get playerErrors => _playerErrorsController.stream;
 
   void dispatch(QueueEvent event) {
     if (!_isClosed) {
@@ -290,15 +318,33 @@ class PlayerQueueMobiusController extends ChangeNotifier
       builder.commandOptions(existing);
     }
     final command = builder.build();
-    final response = await pc.play(command);
-    switch (response) {
-      case PlayerResponseSuccess():
-        break;
-      case PlayerResponseFailure(:final reasons):
-        dev.log(
-          '[PLAYBACK][CONNECT] playContext failed for ${context.uri}: $reasons',
-          name: 'PlayerQueueMobiusController',
-        );
+    try {
+      final response = await pc.play(command);
+      switch (response) {
+        case PlayerResponseSuccess():
+          break;
+        case PlayerResponseFailure(:final reasons):
+          dev.log(
+            '[PLAYBACK][CONNECT] playContext failed for ${context.uri}: $reasons',
+            name: 'PlayerQueueMobiusController',
+          );
+          dispatch(
+            QueueErrorEvent(
+              reasons.isNotEmpty
+                  ? reasons
+                  : 'Playback failed for ${context.uri}',
+            ),
+          );
+      }
+    } catch (err, stackTrace) {
+      dev.log(
+        '[PLAYBACK][CONNECT] playContext threw for ${context.uri}: $err',
+        name: 'PlayerQueueMobiusController',
+        error: err,
+        stackTrace: stackTrace,
+      );
+      dispatch(QueueErrorEvent(err.toString()));
+      rethrow;
     }
   }
 
@@ -313,6 +359,7 @@ class PlayerQueueMobiusController extends ChangeNotifier
       await sub.cancel();
     }
     _subscriptions.clear();
+    await _playerErrorsController.close();
     _loop.dispose();
   }
 

@@ -3243,6 +3243,60 @@ const char* map_track_player_error_code_to_name(int32_t code) noexcept {
     }
 }
 
+std::vector<uint8_t> encode_response_with_reasons_bytes(
+    EsperantoResponseError err,
+    const std::string& reasons) {
+    std::vector<uint8_t> out;
+    // Field 1: error enum (varint, wire type 0). Always emitted so payload is never empty.
+    encode_varint(out, (1U << 3) | 0U);
+    encode_varint(out, static_cast<uint64_t>(err));
+    if (!reasons.empty()) {
+        encode_string_field(out, 2, reasons);
+    }
+    return out;
+}
+
+std::vector<uint8_t> encode_session_response_bytes(const std::string& session_id) {
+    std::vector<uint8_t> out;
+    // Field 1: session_id (string, wire type 2).
+    encode_varint(out, (1U << 3) | 2U);
+    encode_varint(out, session_id.size());
+    out.insert(out.end(), session_id.begin(), session_id.end());
+    return out;
+}
+
+std::vector<std::string> extract_repeated_strings_field(
+    const std::vector<uint8_t>& bytes,
+    uint32_t target_field_num) {
+    std::vector<std::string> out;
+    const uint8_t* ptr = bytes.data();
+    const uint8_t* end = ptr + bytes.size();
+    while (ptr < end) {
+        uint64_t tag = 0;
+        if (!decode_varint(ptr, end, tag)) break;
+        const uint32_t f = static_cast<uint32_t>(tag >> 3);
+        const uint32_t w = static_cast<uint32_t>(tag & 0x07);
+        if (f == target_field_num && w == 2) {
+            uint64_t len = 0;
+            if (!decode_varint(ptr, end, len) || !has_bytes(ptr, end, len)) break;
+            out.emplace_back(reinterpret_cast<const char*>(ptr), static_cast<size_t>(len));
+            ptr += static_cast<size_t>(len);
+        } else {
+            if (!skip_field(ptr, end, w)) break;
+        }
+    }
+    return out;
+}
+
+std::string join_reasons(const std::vector<std::string>& reasons) {
+    std::string joined;
+    for (size_t i = 0; i < reasons.size(); ++i) {
+        if (i > 0) joined.push_back(',');
+        joined += reasons[i];
+    }
+    return joined;
+}
+
 }  // anonymous namespace
 
 ContextPlayerImpl::SessionPlaybackPhase ContextPlayerImpl::map_track_player_state_to_phase(
@@ -3345,6 +3399,7 @@ ContextPlayerImpl::ContextPlayerImpl(
     LOGI("ContextPlayerImpl initialized (track_player=%p track_info_provider=%p)",
          track_player_.get(),
          static_cast<void*>(track_info_provider_));
+    start_actor_thread();
     if (track_player_) {
         bind_track_player_callbacks(track_player_);
     }
@@ -3362,17 +3417,235 @@ ContextPlayerImpl::ContextPlayerImpl(
 }
 
 ContextPlayerImpl::~ContextPlayerImpl() {
-    alive_flag_->store(false, std::memory_order_release);
+    shutdown();
+    LOGI("ContextPlayerImpl destroying session_id=%s", session_id_.c_str());
+}
+
+void ContextPlayerImpl::shutdown() {
+    if (!alive_flag_->exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
     if (track_info_provider_ != nullptr && metadata_listener_id_ != 0) {
         track_info_provider_->removeBatchListener(metadata_listener_id_);
         metadata_listener_id_ = 0;
     }
-    stop_sleep_timer_thread();
-    if (track_player_) {
-        track_player_->setCallbacks(rendering::TrackPlayerCallbacks{});
-        track_player_->stop(rendering::StopReason::SessionDeleted);
+    std::shared_ptr<rendering::TrackPlayer> tp;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tp = track_player_;
     }
-    LOGI("ContextPlayerImpl destroying session_id=%s", session_id_.c_str());
+    if (tp) {
+        tp->setCallbacks(rendering::TrackPlayerCallbacks{});
+        tp->stop(rendering::StopReason::SessionDeleted);
+    }
+    stop_sleep_timer_thread();
+    stop_actor_thread();
+    std::lock_guard<std::mutex> lock(mutex_);
+    state_changed_callback_ = nullptr;
+    queue_changed_callback_ = nullptr;
+    error_callback_ = nullptr;
+    playback_quality_provider_ = nullptr;
+    player_state_listeners_.clear();
+}
+
+void ContextPlayerImpl::start_actor_thread() {
+    actor_thread_ = std::thread(&ContextPlayerImpl::actor_worker_loop, this);
+}
+
+void ContextPlayerImpl::stop_actor_thread() {
+    std::deque<ActorQueueItem> pending;
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lock(actor_mutex_);
+        actor_stop_ = true;
+        pending.swap(actor_queue_);
+        if (actor_thread_.joinable() &&
+            actor_thread_.get_id() != std::this_thread::get_id()) {
+            to_join = std::move(actor_thread_);
+        }
+    }
+    actor_cv_.notify_all();
+    for (auto& item : pending) {
+        if (item.on_cancel) {
+            item.on_cancel();
+        }
+    }
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+    actor_thread_id_.store(std::thread::id{}, std::memory_order_release);
+}
+
+void ContextPlayerImpl::actor_worker_loop() {
+    actor_thread_id_.store(std::this_thread::get_id(), std::memory_order_release);
+    while (true) {
+        ActorQueueItem item;
+        {
+            std::unique_lock<std::mutex> lock(actor_mutex_);
+            actor_cv_.wait(lock, [this]() {
+                return actor_stop_ || !actor_queue_.empty();
+            });
+            if (actor_queue_.empty()) {
+                if (actor_stop_) {
+                    return;
+                }
+                continue;
+            }
+            item = std::move(actor_queue_.front());
+            actor_queue_.pop_front();
+        }
+        if (item.run) {
+            item.run();
+        }
+    }
+}
+
+void ContextPlayerImpl::post_actor_task(
+    std::function<void()> task,
+    std::function<void()> on_cancel) {
+    {
+        std::lock_guard<std::mutex> lock(actor_mutex_);
+        if (!actor_stop_) {
+            actor_queue_.push_back(ActorQueueItem{std::move(task), std::move(on_cancel)});
+            actor_cv_.notify_one();
+            return;
+        }
+    }
+    if (on_cancel) {
+        on_cancel();
+    }
+}
+
+void ContextPlayerImpl::run_on_actor_sync(std::function<void()> task) {
+    if (!task) return;
+    if (std::this_thread::get_id() == actor_thread_id_.load(std::memory_order_acquire)) {
+        task();
+        return;
+    }
+
+    struct SyncWaitState {
+        std::mutex m;
+        std::condition_variable cv;
+        bool done{false};
+    };
+    auto waiter = std::make_shared<SyncWaitState>();
+    {
+        std::lock_guard<std::mutex> lock(actor_mutex_);
+        if (actor_stop_) {
+            return;
+        }
+        actor_queue_.push_back(ActorQueueItem{
+            [task = std::move(task), waiter]() {
+                task();
+                {
+                    std::lock_guard<std::mutex> lk(waiter->m);
+                    waiter->done = true;
+                }
+                waiter->cv.notify_all();
+            },
+            [waiter]() {
+                {
+                    std::lock_guard<std::mutex> lk(waiter->m);
+                    waiter->done = true;
+                }
+                waiter->cv.notify_all();
+            }});
+    }
+    actor_cv_.notify_one();
+
+    std::unique_lock<std::mutex> lk(waiter->m);
+    waiter->cv.wait(lk, [&waiter]() { return waiter->done; });
+}
+
+ContextPlayerImpl::TrackPlayerSnapshot
+ContextPlayerImpl::snapshot_track_player_unlocked() const {
+    std::shared_ptr<rendering::TrackPlayer> tp;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tp = track_player_;
+    }
+    TrackPlayerSnapshot snap;
+    if (tp) {
+        snap.track = tp->getCurrentTrack();
+        snap.has_track = snap.track.has_value();
+        snap.state = tp->getState();
+    }
+    return snap;
+}
+
+void ContextPlayerImpl::invalidate_next_track_unlocked() const {
+    std::shared_ptr<rendering::TrackPlayer> tp;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tp = track_player_;
+    }
+    if (tp) {
+        tp->invalidateNext();
+    }
+}
+
+EsperantoCommandResult ContextPlayerImpl::make_response_result(
+    bool command_accepted,
+    EsperantoResponseError err,
+    const std::string& reasons) const {
+    EsperantoCommandResult res;
+    res.ok = true;
+    res.command_accepted = command_accepted;
+    res.payload = encode_response_with_reasons_bytes(err, reasons);
+    if (err != EsperantoResponseError::Ok) {
+        res.error_message = reasons;
+    }
+    return res;
+}
+
+EsperantoCommandResult ContextPlayerImpl::make_session_response_result(
+    const std::string& session_id) const {
+    EsperantoCommandResult res;
+    res.ok = true;
+    res.command_accepted = true;
+    res.payload = encode_session_response_bytes(session_id);
+    return res;
+}
+
+std::vector<std::string> ContextPlayerImpl::evaluate_disallow_reasons_locked(
+    uint32_t restrictions_field_number) const {
+    const auto next_tracks = context_processor_.get_next_tracks(1);
+    const bool has_next = !next_tracks.empty();
+    const auto prev_tracks = explicit_prev_tracks_.has_value()
+                                 ? *explicit_prev_tracks_
+                                 : context_processor_.get_prev_tracks();
+    const bool has_prev = !prev_tracks.empty();
+    const bool has_queue = !user_queue_.empty();
+    const bool playing_flag = is_phase_playing(playback_phase_);
+    const bool paused_flag = is_phase_paused(playback_phase_);
+    const bool repeating_ctx_flag =
+        repeat_mode_ == SessionRepeatMode::Context ||
+        repeat_mode_ == SessionRepeatMode::Track;
+    const bool repeating_trk_flag =
+        repeat_mode_ == SessionRepeatMode::Track;
+    const bool supports_playback_speed =
+        current_track_.has_value() &&
+        (current_track_->uri.rfind("spotify:episode:", 0) == 0 ||
+         current_track_->uri.rfind("spotify:show:", 0) == 0);
+    const bool has_active_sleep_timer = (sleep_timer_.mode != SleepTimerMode::kOff);
+
+    std::vector<std::string> effective_signals;
+    std::unordered_map<std::string, std::vector<std::string>> disallow_signals;
+    evaluate_video_signals_and_restrictions_locked(effective_signals, disallow_signals);
+
+    const auto restrictions_bytes = restrictions_engine_.evaluate(
+        playing_flag,
+        paused_flag,
+        has_prev,
+        has_next,
+        shuffling_,
+        repeating_ctx_flag,
+        repeating_trk_flag,
+        has_queue,
+        supports_playback_speed,
+        has_active_sleep_timer,
+        disallow_signals);
+    return extract_repeated_strings_field(restrictions_bytes, restrictions_field_number);
 }
 
 void ContextPlayerImpl::set_track_player(std::shared_ptr<rendering::TrackPlayer> track_player) {
@@ -3381,7 +3654,7 @@ void ContextPlayerImpl::set_track_player(std::shared_ptr<rendering::TrackPlayer>
         std::lock_guard<std::mutex> lock(mutex_);
         previous = std::move(track_player_);
         track_player_ = track_player;
-        pending_player_sync_token_ = 0;
+        ++command_seq_;
     }
     if (previous) {
         previous->setCallbacks(rendering::TrackPlayerCallbacks{});
@@ -3536,106 +3809,126 @@ std::optional<rendering::VideoStartContext> ContextPlayerImpl::build_video_start
 }
 
 void ContextPlayerImpl::set_video_policy(bool mixed_video_enabled, bool video_network_available) {
-    std::shared_ptr<rendering::TrackPlayer> tp;
-    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
-    std::optional<rendering::VideoStartContext> video_start_ctx;
-    context_view::Entry handover_track;
-    int64_t handover_pos_ms = 0;
-    bool handover_paused = false;
-    bool should_handover = false;
-    uint64_t sync_token = 0;
-    StateChangedCallback sc_cb;
-    QueueChangedCallback qc_cb;
-    std::vector<uint8_t> sc_bytes;
-    std::vector<uint8_t> qc_bytes;
-    ConnectDispatchBundle connect_bundle;
+    run_on_actor_sync([this, mixed_video_enabled, video_network_available]() {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+        std::shared_ptr<rendering::TrackPlayer> tp;
+        std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+        std::optional<rendering::VideoStartContext> video_start_ctx;
+        context_view::Entry handover_track;
+        int64_t handover_pos_ms = 0;
+        bool handover_paused = false;
+        bool should_handover = false;
+        uint64_t cmd_seq = 0;
+        StateChangedCallback sc_cb;
+        QueueChangedCallback qc_cb;
+        std::vector<uint8_t> sc_bytes;
+        std::vector<uint8_t> qc_bytes;
+        ConnectDispatchBundle connect_bundle;
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const bool policy_changed =
-            (video_policy_.mixed_video_enabled != mixed_video_enabled) ||
-            (video_policy_.video_network_available != video_network_available);
-        video_policy_.mixed_video_enabled = mixed_video_enabled;
-        video_policy_.video_network_available = video_network_available;
-        if (!policy_changed || origin_ != PlaybackOrigin::kLocal || !current_track_.has_value()) {
-            return;
-        }
-        if (SpotifyPlaybackPolicy::is_vault_entry(*current_track_) ||
-            SpotifyPlaybackPolicy::is_local_entry(*current_track_)) {
-            return;
-        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const bool policy_changed =
+                (video_policy_.mixed_video_enabled != mixed_video_enabled) ||
+                (video_policy_.video_network_available != video_network_available);
+            video_policy_.mixed_video_enabled = mixed_video_enabled;
+            video_policy_.video_network_available = video_network_available;
+            if (!policy_changed || origin_ != PlaybackOrigin::kLocal || !current_track_.has_value()) {
+                return;
+            }
+            if (SpotifyPlaybackPolicy::is_vault_entry(*current_track_) ||
+                SpotifyPlaybackPolicy::is_local_entry(*current_track_)) {
+                return;
+            }
 
-        const std::string prev_player = meta_value_or_empty(*current_track_, "track_player");
-        classify_and_stamp_track_locked(*current_track_);
-        const std::string next_player = meta_value_or_empty(*current_track_, "track_player");
+            const std::string prev_player = meta_value_or_empty(*current_track_, "track_player");
+            classify_and_stamp_track_locked(*current_track_);
+            const std::string next_player = meta_value_or_empty(*current_track_, "track_player");
 
-        if (prev_player != next_player &&
-            playback_phase_ != SessionPlaybackPhase::Idle &&
-            playback_phase_ != SessionPlaybackPhase::Halted) {
-            tp = track_player_;
-            cosmos = cosmos_track_player_;
-            if (tp && pending_player_sync_token_ == 0) {
-                const int64_t live_pos = tp->getPosition();
-                if (live_pos >= 0) {
-                    position_ms_ = live_pos;
+            if (prev_player != next_player &&
+                playback_phase_ != SessionPlaybackPhase::Idle &&
+                playback_phase_ != SessionPlaybackPhase::Halted) {
+                tp = track_player_;
+                cosmos = cosmos_track_player_;
+                if (snap.has_track && snap.track->uri == current_track_->uri &&
+                    snap.state.position_ms >= 0) {
+                    position_ms_ = snap.state.position_ms;
                 }
+                handover_pos_ms = position_ms_ > 0 ? position_ms_ : 0;
+                handover_paused = is_phase_paused(playback_phase_);
+                playback_id_ = generate_playback_id_32hex();
+                playback_phase_ = handover_paused ? SessionPlaybackPhase::Paused
+                                                  : SessionPlaybackPhase::BufferingPlay;
+                handover_track = *current_track_;
+                video_start_ctx = build_video_start_context_locked(
+                    handover_track,
+                    next_player == "video" ? "switched_to_video" : "switched_to_audio");
+                should_handover = true;
+                cmd_seq = ++command_seq_;
             }
-            handover_pos_ms = position_ms_ > 0 ? position_ms_ : 0;
-            handover_paused = is_phase_paused(playback_phase_);
-            playback_id_ = generate_playback_id_32hex();
-            playback_phase_ = handover_paused ? SessionPlaybackPhase::Paused
-                                              : SessionPlaybackPhase::BufferingPlay;
-            handover_track = *current_track_;
-            video_start_ctx = build_video_start_context_locked(
-                handover_track,
-                next_player == "video" ? "switched_to_video" : "switched_to_audio");
-            should_handover = true;
-            if (tp) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
-            }
+
+            emit_state_locked(!should_handover, &snap);
+            emit_queue_locked();
+            sc_cb = state_changed_callback_;
+            qc_cb = queue_changed_callback_;
+            sc_bytes = cached_state_bytes_;
+            qc_bytes = cached_queue_bytes_;
+            capture_connect_dispatch_locked(connect_bundle);
         }
 
-        emit_state_locked(!should_handover);
-        emit_queue_locked();
-        sc_cb = state_changed_callback_;
-        qc_cb = queue_changed_callback_;
-        sc_bytes = cached_state_bytes_;
-        qc_bytes = cached_queue_bytes_;
-        capture_connect_dispatch_locked(connect_bundle);
-    }
-
-    if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-    if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
-    dispatch_connect_listeners(connect_bundle);
-    if (should_handover && tp) {
-        if (cosmos && video_start_ctx.has_value()) {
-            cosmos->setNextStartContext(std::move(*video_start_ctx));
+        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+        if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+        dispatch_connect_listeners(connect_bundle);
+        if (should_handover && tp) {
+            tp->setCommandSequence(cmd_seq);
+            if (cosmos && video_start_ctx.has_value()) {
+                cosmos->setNextStartContext(std::move(*video_start_ctx));
+            }
+            tp->start(handover_track, rendering::StartReason::PlayCommand, handover_pos_ms, handover_paused);
         }
-        tp->start(handover_track, rendering::StartReason::PlayCommand, handover_pos_ms, handover_paused);
-        clear_pending_player_sync(sync_token);
-    }
+    });
 }
 
 void ContextPlayerImpl::set_video_config(
     float playback_speed,
     const std::string& subtitle_lang,
     bool closed_captions) {
-    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
-    rendering::VideoPlayerConfig cfg;
-    cfg.playback_speed = playback_speed > 0.0f ? static_cast<double>(playback_speed) : 1.0;
-    cfg.subtitle_language = subtitle_lang;
-    cfg.closed_captions = closed_captions;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (playback_speed > 0.0f) {
-            playback_speed_ = static_cast<double>(playback_speed);
+    run_on_actor_sync([this, playback_speed, subtitle_lang, closed_captions]() {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+        std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+        std::shared_ptr<rendering::TrackPlayer> tp;
+        rendering::VideoPlayerConfig cfg;
+        cfg.playback_speed = playback_speed > 0.0f ? static_cast<double>(playback_speed) : 1.0;
+        cfg.subtitle_language = subtitle_lang;
+        cfg.closed_captions = closed_captions;
+        StateChangedCallback sc_cb;
+        std::vector<uint8_t> sc_bytes;
+        ConnectDispatchBundle connect_bundle;
+        bool speed_changed = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (playback_speed > 0.0f) {
+                const double next_speed = static_cast<double>(playback_speed);
+                speed_changed = (next_speed != playback_speed_);
+                playback_speed_ = next_speed;
+            }
+            cosmos = cosmos_track_player_;
+            tp = track_player_;
+            if (speed_changed && origin_ == PlaybackOrigin::kLocal) {
+                emit_state_locked(true, &snap);
+                sc_cb = state_changed_callback_;
+                sc_bytes = cached_state_bytes_;
+                capture_connect_dispatch_locked(connect_bundle);
+            }
         }
-        cosmos = cosmos_track_player_;
-    }
-    if (cosmos) {
-        cosmos->setConfig(cfg);
-    }
+        if (cosmos) {
+            cosmos->setConfig(cfg);
+        }
+        if (tp && speed_changed) {
+            tp->setPlaybackSpeed(cfg.playback_speed);
+        }
+        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+        if (speed_changed) dispatch_connect_listeners(connect_bundle);
+    });
 }
 
 void ContextPlayerImpl::evaluate_video_signals_and_restrictions_locked(
@@ -3735,29 +4028,31 @@ void ContextPlayerImpl::evaluate_video_signals_and_restrictions_locked(
 }
 
 bool ContextPlayerImpl::handle_video_switch_signal(bool switch_to_video) {
-    // 1:1 with `liborbit-jni-spotify.so` signal execution (`0x0e364c0..0x0e36800`).
-    const std::string signal_id = switch_to_video ? "switch-to-video" : "switch-to-audio";
+    bool ok = false;
+    run_on_actor_sync([this, switch_to_video, &ok]() {
+        const std::string signal_id = switch_to_video ? "switch-to-video" : "switch-to-audio";
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
 
-    std::shared_ptr<rendering::TrackPlayer> tp;
-    std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
-    std::optional<rendering::VideoStartContext> video_start_ctx;
-    context_view::Entry track_to_play;
-    std::string pending_assoc_video_uri;
-    bool defer_start_until_manifest = false;
-    int64_t handover_pos_ms = 0;
-    bool handover_paused = false;
-    uint64_t sync_token = 0;
-    StateChangedCallback sc_cb;
-    QueueChangedCallback qc_cb;
-    ErrorCallback err_cb;
-    std::string err_message;
-    std::vector<uint8_t> sc_bytes;
-    std::vector<uint8_t> qc_bytes;
-    ConnectDispatchBundle connect_bundle;
+        std::shared_ptr<rendering::TrackPlayer> tp;
+        std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
+        std::optional<rendering::VideoStartContext> video_start_ctx;
+        context_view::Entry track_to_play;
+        std::string pending_assoc_video_uri;
+        bool defer_start_until_manifest = false;
+        int64_t handover_pos_ms = 0;
+        bool handover_paused = false;
+        uint64_t cmd_seq = 0;
+        StateChangedCallback sc_cb;
+        QueueChangedCallback qc_cb;
+        ErrorCallback err_cb;
+        std::string err_message;
+        std::vector<uint8_t> sc_bytes;
+        std::vector<uint8_t> qc_bytes;
+        ConnectDispatchBundle connect_bundle;
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        transition_to_local_locked();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            transition_to_local_locked();
 
         if (!current_track_.has_value() ||
             SpotifyPlaybackPolicy::is_vault_entry(*current_track_) ||
@@ -3801,11 +4096,9 @@ bool ContextPlayerImpl::handle_video_switch_signal(bool switch_to_video) {
             } else {
                 tp = track_player_;
                 cosmos = cosmos_track_player_;
-                if (tp && pending_player_sync_token_ == 0) {
-                    const int64_t live_pos = tp->getPosition();
-                    if (live_pos >= 0) {
-                        position_ms_ = live_pos;
-                    }
+                if (snap.has_track && current_track_.has_value() &&
+                    snap.track->uri == current_track_->uri && snap.state.position_ms >= 0) {
+                    position_ms_ = snap.state.position_ms;
                 }
                 handover_pos_ms = position_ms_ > 0 ? position_ms_ : 0;
                 handover_paused = is_phase_paused(playback_phase_);
@@ -3889,13 +4182,10 @@ bool ContextPlayerImpl::handle_video_switch_signal(bool switch_to_video) {
                     video_start_ctx = build_video_start_context_locked(
                         track_to_play,
                         switch_to_video ? "switched_to_video" : "switched_to_audio");
-                    if (tp) {
-                        sync_token = ++next_player_sync_token_;
-                        pending_player_sync_token_ = sync_token;
-                    }
+                    cmd_seq = ++command_seq_;
                 }
 
-                emit_state_locked(false);
+                emit_state_locked(false, &snap);
                 emit_queue_locked();
                 sc_cb = state_changed_callback_;
                 qc_cb = queue_changed_callback_;
@@ -3908,10 +4198,12 @@ bool ContextPlayerImpl::handle_video_switch_signal(bool switch_to_video) {
 
     if (err_cb) {
         err_cb("SIGNAL_NOT_AVAILABLE", err_message);
-        return false;
+        ok = false;
+        return;
     }
     if (!err_message.empty()) {
-        return false;
+        ok = false;
+        return;
     }
 
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
@@ -3923,16 +4215,19 @@ bool ContextPlayerImpl::handle_video_switch_signal(bool switch_to_video) {
                 pending_assoc_video_uri,
                 network::AcquisitionIntent::InteractivePlayback);
         }
-        return true;
+        ok = true;
+        return;
     }
     if (tp) {
+        tp->setCommandSequence(cmd_seq);
         if (cosmos && video_start_ctx.has_value()) {
             cosmos->setNextStartContext(std::move(*video_start_ctx));
         }
         tp->start(track_to_play, rendering::StartReason::PlayCommand, handover_pos_ms, handover_paused);
-        clear_pending_player_sync(sync_token);
     }
-    return true;
+    ok = true;
+    });
+    return ok;
 }
 
 void ContextPlayerImpl::set_remote_playback_delegate(IRemotePlaybackDelegate* delegate) {
@@ -3944,132 +4239,125 @@ void ContextPlayerImpl::set_remote_playback_delegate(IRemotePlaybackDelegate* de
 }
 
 void ContextPlayerImpl::apply_remote_mirrored_state(const MirroredRemotePlaybackState& state) {
-    if (state.active_device_id.empty()) {
-        clear_remote_mirrored_state();
-        return;
-    }
+    run_on_actor_sync([this, state]() {
+        if (state.active_device_id.empty()) {
+            clear_remote_mirrored_state();
+            return;
+        }
 
-    StateChangedCallback sc_cb;
-    QueueChangedCallback qc_cb;
-    std::vector<uint8_t> sc_bytes;
-    std::vector<uint8_t> qc_bytes;
-    std::vector<PendingMetadataRequest> pending_metadata;
-    bool log_transition = false;
-    std::string track_uri;
+        StateChangedCallback sc_cb;
+        QueueChangedCallback qc_cb;
+        std::vector<uint8_t> sc_bytes;
+        std::vector<uint8_t> qc_bytes;
+        std::vector<PendingMetadataRequest> pending_metadata;
+        bool log_transition = false;
+        std::string track_uri;
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const bool device_changed =
-            (origin_ != PlaybackOrigin::kRemoteMirrored) ||
-            (mirrored_state_.active_device_id != state.active_device_id);
-        const std::string prev_track_uri =
-            mirrored_state_.current_track.has_value() ? mirrored_state_.current_track->uri : std::string{};
-        track_uri = state.current_track.has_value() ? state.current_track->uri : std::string{};
-        log_transition = device_changed || (prev_track_uri != track_uri);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const bool device_changed =
+                (origin_ != PlaybackOrigin::kRemoteMirrored) ||
+                (mirrored_state_.active_device_id != state.active_device_id);
+            const std::string prev_track_uri =
+                mirrored_state_.current_track.has_value() ? mirrored_state_.current_track->uri : std::string{};
+            track_uri = state.current_track.has_value() ? state.current_track->uri : std::string{};
+            log_transition = device_changed || (prev_track_uri != track_uri);
 
-        origin_ = PlaybackOrigin::kRemoteMirrored;
-        mirrored_state_ = state;
-        decorate_mirrored_state_locked(pending_metadata);
-        emit_state_locked(false);
-        emit_queue_locked();
-        sc_cb = state_changed_callback_;
-        qc_cb = queue_changed_callback_;
-        sc_bytes = cached_state_bytes_;
-        qc_bytes = cached_queue_bytes_;
-    }
+            origin_ = PlaybackOrigin::kRemoteMirrored;
+            mirrored_state_ = state;
+            decorate_mirrored_state_locked(pending_metadata);
+            emit_state_locked(false);
+            emit_queue_locked();
+            sc_cb = state_changed_callback_;
+            qc_cb = queue_changed_callback_;
+            sc_bytes = cached_state_bytes_;
+            qc_bytes = cached_queue_bytes_;
+        }
 
-    dispatch_metadata_requests(pending_metadata);
+        dispatch_metadata_requests(pending_metadata);
 
-    if (log_transition) {
-        PLAYER_REMOTE_LOGI(
-            "Mirrored remote playback active_device=%s playing=%d paused=%d track=%s pos=%lldms",
-            state.active_device_id.c_str(),
-            state.is_playing ? 1 : 0,
-            state.is_paused ? 1 : 0,
-            track_uri.c_str(),
-            static_cast<long long>(state.position_as_of_timestamp_ms));
-    }
+        if (log_transition) {
+            PLAYER_REMOTE_LOGI(
+                "Mirrored remote playback active_device=%s playing=%d paused=%d track=%s pos=%lldms",
+                state.active_device_id.c_str(),
+                state.is_playing ? 1 : 0,
+                state.is_paused ? 1 : 0,
+                track_uri.c_str(),
+                static_cast<long long>(state.position_as_of_timestamp_ms));
+        }
 
-    // Emit strictly to Dart UI subscribers; NEVER dispatch PlayerStateListener (prevents PutState echo).
-    if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-    if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+        if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+    });
 }
 
 void ContextPlayerImpl::clear_remote_mirrored_state() {
-    StateChangedCallback sc_cb;
-    QueueChangedCallback qc_cb;
-    std::vector<uint8_t> sc_bytes;
-    std::vector<uint8_t> qc_bytes;
-    bool was_mirrored = false;
+    run_on_actor_sync([this]() {
+        StateChangedCallback sc_cb;
+        QueueChangedCallback qc_cb;
+        std::vector<uint8_t> sc_bytes;
+        std::vector<uint8_t> qc_bytes;
+        bool was_mirrored = false;
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (origin_ != PlaybackOrigin::kRemoteMirrored) {
-            return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (origin_ != PlaybackOrigin::kRemoteMirrored) {
+                return;
+            }
+            was_mirrored = true;
+            origin_ = PlaybackOrigin::kLocal;
+            mirrored_state_ = MirroredRemotePlaybackState{};
+            emit_state_locked(false);
+            emit_queue_locked();
+            sc_cb = state_changed_callback_;
+            qc_cb = queue_changed_callback_;
+            sc_bytes = cached_state_bytes_;
+            qc_bytes = cached_queue_bytes_;
         }
-        was_mirrored = true;
-        origin_ = PlaybackOrigin::kLocal;
-        mirrored_state_ = MirroredRemotePlaybackState{};
-        emit_state_locked(false);
-        emit_queue_locked();
-        sc_cb = state_changed_callback_;
-        qc_cb = queue_changed_callback_;
-        sc_bytes = cached_state_bytes_;
-        qc_bytes = cached_queue_bytes_;
-    }
 
-    if (was_mirrored) {
-        PLAYER_REMOTE_LOGI("Cleared remote mirrored playback state -> origin=kLocal");
-        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-        if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
-    }
+        if (was_mirrored) {
+            PLAYER_REMOTE_LOGI("Cleared remote mirrored playback state -> origin=kLocal");
+            if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+            if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+        }
+    });
 }
 
 void ContextPlayerImpl::pause_for_remote_takeover() {
-    // 1:1 with liborbit ConnectStateImpl::onClusterChanged (0xdb6a38..0xdb6b74):
-    // 1. Call ConnectProxyPlayer::becomeInactive() (0xdaaa2c -> setLocalActive(false)
-    //    @ 0xdaa404 + lock local player state subscriptions @ 0xdaaa3c..0xdaaa7c)
-    //    BEFORE pausing local playback.
-    // 2. Only after origin_ == PlaybackOrigin::kRemoteMirrored, pause TrackPlayer
-    //    (0xdb6afc..0xdb6b5c). Local is_paused=true is NEVER forwarded to Esperanto/UI
-    //    or Connect PutState listeners.
-    std::shared_ptr<rendering::TrackPlayer> tp;
-    uint64_t sync_token = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        origin_ = PlaybackOrigin::kRemoteMirrored;
-        paused_for_remote_takeover_ = true;
-        tp = track_player_;
+    run_on_actor_sync([this]() {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+        std::shared_ptr<rendering::TrackPlayer> tp;
+        uint64_t cmd_seq = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            origin_ = PlaybackOrigin::kRemoteMirrored;
+            paused_for_remote_takeover_ = true;
+            tp = track_player_;
+            cmd_seq = ++command_seq_;
+            if (snap.has_track && current_track_.has_value() &&
+                snap.track->uri == current_track_->uri && snap.state.position_ms >= 0) {
+                position_ms_ = snap.state.position_ms;
+            }
+            if (is_phase_playing(playback_phase_) ||
+                playback_phase_ == SessionPlaybackPhase::BufferingPaused) {
+                playback_phase_ = SessionPlaybackPhase::Paused;
+            }
+        }
+
         if (tp) {
-            sync_token = ++next_player_sync_token_;
-            pending_player_sync_token_ = sync_token;
-        }
-    }
-
-    if (tp) {
-        tp->pause();
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (pending_player_sync_token_ == sync_token) {
-            pending_player_sync_token_ = 0;
-        }
-        if (track_player_) {
-            const int64_t pos = track_player_->getPosition();
+            tp->setCommandSequence(cmd_seq);
+            tp->pause();
+            const int64_t pos = tp->getPosition();
             if (pos >= 0) {
+                std::lock_guard<std::mutex> lock(mutex_);
                 position_ms_ = pos;
             }
         }
-        if (is_phase_playing(playback_phase_) ||
-            playback_phase_ == SessionPlaybackPhase::BufferingPaused) {
-            playback_phase_ = SessionPlaybackPhase::Paused;
-        }
-    }
 
-    PLAYER_REMOTE_LOGI(
-        "Became inactive (origin=kRemoteMirrored) and paused local audio for remote takeover "
-        "(local UI & PutState emissions suppressed)");
+        PLAYER_REMOTE_LOGI(
+            "Became inactive (origin=kRemoteMirrored) and paused local audio for remote takeover "
+            "(local UI & PutState emissions suppressed)");
+    });
 }
 
 void ContextPlayerImpl::set_spclient_base_url(const std::string& url) {
@@ -4126,23 +4414,15 @@ void ContextPlayerImpl::sleep_timer_worker_loop() {
         {
             std::unique_lock<std::mutex> slock(sleep_timer_mutex_);
             sleep_timer_cv_.wait(slock, [this]() {
-                if (sleep_timer_stop_) return true;
-                std::lock_guard<std::mutex> plock(mutex_);
-                return sleep_timer_.mode == SleepTimerMode::kDuration &&
-                       sleep_timer_.expires_at_ms > 0;
+                return sleep_timer_stop_ ||
+                       (sleep_timer_mirror_.mode == SleepTimerMode::kDuration &&
+                        sleep_timer_mirror_.expires_at_ms > 0);
             });
             if (sleep_timer_stop_) {
                 break;
             }
             observed_epoch = sleep_timer_epoch_;
-            {
-                std::lock_guard<std::mutex> plock(mutex_);
-                if (sleep_timer_.mode != SleepTimerMode::kDuration ||
-                    sleep_timer_.expires_at_ms <= 0) {
-                    continue;
-                }
-                target_ms = sleep_timer_.expires_at_ms;
-            }
+            target_ms = sleep_timer_mirror_.expires_at_ms;
 
             const auto deadline =
                 std::chrono::system_clock::time_point(std::chrono::milliseconds(target_ms));
@@ -4155,30 +4435,58 @@ void ContextPlayerImpl::sleep_timer_worker_loop() {
             if (sleep_timer_epoch_ != observed_epoch) {
                 continue;
             }
+            if (sleep_timer_mirror_.mode != SleepTimerMode::kDuration ||
+                sleep_timer_mirror_.expires_at_ms != target_ms ||
+                get_current_timestamp_ms() < target_ms) {
+                continue;
+            }
+            sleep_timer_mirror_ = SleepTimerState{};
         }
 
-        bool should_pause_local = false;
-        {
-            std::lock_guard<std::mutex> plock(mutex_);
-            if (sleep_timer_.mode == SleepTimerMode::kDuration &&
-                sleep_timer_.expires_at_ms == target_ms &&
-                get_current_timestamp_ms() >= target_ms) {
-                sleep_timer_ = SleepTimerState{};
-                should_pause_local =
-                    (origin_ == PlaybackOrigin::kLocal) &&
-                    is_phase_playing(playback_phase_);
-            }
-        }
-        if (should_pause_local) {
-            PLAYER_REMOTE_LOGI("Sleep timer expired -> pausing local playback");
-            if (!pause()) {
-                PLAYER_REMOTE_LOGW("Sleep timer expired: pause() returned false");
-            }
+        if (alive_flag_->load(std::memory_order_acquire)) {
+            run_on_actor_sync([this, target_ms]() {
+                handle_sleep_timer_expired_actor(target_ms);
+            });
         }
     }
 }
 
+void ContextPlayerImpl::handle_sleep_timer_expired_actor(int64_t target_ms) {
+    bool should_pause_local = false;
+    {
+        std::lock_guard<std::mutex> plock(mutex_);
+        if (sleep_timer_.mode == SleepTimerMode::kDuration &&
+            sleep_timer_.expires_at_ms == target_ms &&
+            get_current_timestamp_ms() >= target_ms) {
+            sleep_timer_ = SleepTimerState{};
+            should_pause_local =
+                (origin_ == PlaybackOrigin::kLocal) &&
+                is_phase_playing(playback_phase_);
+        }
+    }
+    if (should_pause_local) {
+        PLAYER_REMOTE_LOGI("Sleep timer expired -> pausing local playback");
+        std::string reason;
+        (void)pause_actor(reason);
+    } else {
+        StateChangedCallback sc_cb;
+        std::vector<uint8_t> sc_bytes;
+        ConnectDispatchBundle connect_bundle;
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+        {
+            std::lock_guard<std::mutex> plock(mutex_);
+            emit_state_locked(true, &snap);
+            sc_cb = state_changed_callback_;
+            sc_bytes = cached_state_bytes_;
+            capture_connect_dispatch_locked(connect_bundle);
+        }
+        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+        dispatch_connect_listeners(connect_bundle);
+    }
+}
+
 void ContextPlayerImpl::apply_sleep_timer_state(const SleepTimerState& next_timer) {
+    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
     StateChangedCallback sc_cb;
     std::vector<uint8_t> sc_bytes;
     ConnectDispatchBundle connect_bundle;
@@ -4186,19 +4494,21 @@ void ContextPlayerImpl::apply_sleep_timer_state(const SleepTimerState& next_time
         std::lock_guard<std::mutex> plock(mutex_);
         transition_to_local_locked();
         sleep_timer_ = next_timer;
-        emit_state_locked();
+        emit_state_locked(true, &snap);
         sc_cb = state_changed_callback_;
         sc_bytes = cached_state_bytes_;
         capture_connect_dispatch_locked(connect_bundle);
     }
     {
         std::lock_guard<std::mutex> slock(sleep_timer_mutex_);
+        sleep_timer_mirror_ = next_timer;
         ++sleep_timer_epoch_;
         if (next_timer.mode == SleepTimerMode::kDuration && next_timer.expires_at_ms > 0) {
             ensure_sleep_timer_thread_locked();
         }
     }
     sleep_timer_cv_.notify_all();
+    invalidate_next_track_unlocked();
 
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
@@ -4207,9 +4517,16 @@ void ContextPlayerImpl::apply_sleep_timer_state(const SleepTimerState& next_time
 void ContextPlayerImpl::bind_track_player_callbacks(
     const std::shared_ptr<rendering::TrackPlayer>& tp) {
     rendering::TrackPlayerCallbacks cbs;
-    cbs.peek_track = [this](bool /*playable_only*/) -> std::optional<context_view::Entry> {
+    std::shared_ptr<std::atomic<bool>> alive_guard = alive_flag_;
+
+    cbs.peek_track = [this, alive_guard](bool /*playable_only*/) -> std::optional<context_view::Entry> {
+        if (!alive_guard->load(std::memory_order_acquire)) {
+            return std::nullopt;
+        }
         std::lock_guard<std::mutex> lock(mutex_);
-        if (origin_ == PlaybackOrigin::kRemoteMirrored) {
+        if (origin_ == PlaybackOrigin::kRemoteMirrored ||
+            repeat_mode_ == SessionRepeatMode::Track ||
+            sleep_timer_.mode == SleepTimerMode::kEndOfTrack) {
             return std::nullopt;
         }
         if (!user_queue_.empty()) {
@@ -4221,31 +4538,104 @@ void ContextPlayerImpl::bind_track_player_callbacks(
         }
         return std::nullopt;
     };
-    cbs.advance_track = [this](rendering::AdvanceReason reason) {
-        advance_to_next_track(reason);
+
+    cbs.advance_track = [this, alive_guard](rendering::AdvanceReason reason) {
+        if (!alive_guard->load(std::memory_order_acquire)) return;
+        post_actor_task([this, alive_guard, reason]() {
+            if (!alive_guard->load(std::memory_order_acquire)) return;
+            advance_to_next_track_actor(reason, 0);
+        });
     };
-    cbs.on_state_changed = [this](const rendering::TrackPlayerState& state) {
-        on_track_player_state_changed(state);
+
+    cbs.advance_track_sequenced =
+        [this, alive_guard](rendering::AdvanceReason reason, uint64_t event_command_seq) {
+            if (!alive_guard->load(std::memory_order_acquire)) return;
+            post_actor_task([this, alive_guard, reason, event_command_seq]() {
+                if (!alive_guard->load(std::memory_order_acquire)) return;
+                advance_to_next_track_actor(reason, event_command_seq);
+            });
+        };
+
+    cbs.on_state_changed = [this, alive_guard](const rendering::TrackPlayerState& state) {
+        if (!alive_guard->load(std::memory_order_acquire)) return;
+        post_actor_task([this, alive_guard, state]() {
+            if (!alive_guard->load(std::memory_order_acquire)) return;
+            on_track_player_state_changed_actor(state);
+        });
     };
-    cbs.on_track_metadata_resolved = [this](const std::string& uri, const metadata::TrackInfo& info) {
-        on_track_metadata_resolved(uri, info);
+
+    cbs.on_track_metadata_resolved =
+        [this, alive_guard](const std::string& uri, const metadata::TrackInfo& info) {
+            if (!alive_guard->load(std::memory_order_acquire)) return;
+            post_actor_task([this, alive_guard, uri, info]() {
+                if (!alive_guard->load(std::memory_order_acquire)) return;
+                if (!uri.empty()) {
+                    on_tracks_metadata_resolved_actor({{uri, info}});
+                }
+            });
+        };
+
+    cbs.on_error = [this, alive_guard](int32_t code, const std::string& message) {
+        if (!alive_guard->load(std::memory_order_acquire)) return;
+        post_actor_task([this, alive_guard, code, message]() {
+            if (!alive_guard->load(std::memory_order_acquire)) return;
+            on_track_player_error_actor(code, message, 0);
+        });
     };
-    cbs.on_error = [this](int32_t code, const std::string& message) {
-        on_track_player_error(code, message);
-    };
+
+    cbs.on_error_sequenced =
+        [this, alive_guard](int32_t code, const std::string& message, uint64_t event_command_seq) {
+            if (!alive_guard->load(std::memory_order_acquire)) return;
+            post_actor_task([this, alive_guard, code, message, event_command_seq]() {
+                if (!alive_guard->load(std::memory_order_acquire)) return;
+                on_track_player_error_actor(code, message, event_command_seq);
+            });
+        };
+
     tp->setCallbacks(std::move(cbs));
 }
 
 void ContextPlayerImpl::on_track_player_state_changed(const rendering::TrackPlayerState& state) {
+    run_on_actor_sync([this, state]() {
+        on_track_player_state_changed_actor(state);
+    });
+}
+
+void ContextPlayerImpl::on_track_player_state_changed_actor(
+    const rendering::TrackPlayerState& state) {
     StateChangedCallback sc_cb;
     std::vector<uint8_t> sc_bytes;
     ConnectDispatchBundle connect_bundle;
+    bool notify_connect = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (origin_ == PlaybackOrigin::kRemoteMirrored || pending_player_sync_token_ != 0) {
+        if (origin_ == PlaybackOrigin::kRemoteMirrored) {
             return;
         }
-        const SessionPlaybackPhase mapped = map_track_player_state_to_phase(state);
+        if (state.command_seq != 0 && state.command_seq < command_seq_) {
+            return;
+        }
+        if (!state.track_uri.empty() &&
+            (!current_track_.has_value() || current_track_->uri != state.track_uri)) {
+            return;
+        }
+
+        SessionPlaybackPhase mapped = map_track_player_state_to_phase(state);
+        if (playback_phase_ == SessionPlaybackPhase::Idle &&
+            mapped != SessionPlaybackPhase::Idle) {
+            return;
+        }
+        if (mapped == SessionPlaybackPhase::BufferingPlay &&
+            is_phase_paused(playback_phase_)) {
+            mapped = SessionPlaybackPhase::BufferingPaused;
+        }
+
+        const bool phase_or_track_changed =
+            (mapped != playback_phase_) ||
+            (state.reason == rendering::TrackPlayerEventReason::TrackTransition) ||
+            (state.reason == rendering::TrackPlayerEventReason::SeekLanded) ||
+            (state.reason == rendering::TrackPlayerEventReason::SpeedChanged);
+
         playback_phase_ = mapped;
         if (state.position_ms >= 0) {
             position_ms_ = state.position_ms;
@@ -4253,16 +4643,34 @@ void ContextPlayerImpl::on_track_player_state_changed(const rendering::TrackPlay
         if (state.duration_ms > 0) {
             duration_ms_ = state.duration_ms;
         }
-        emit_state_locked();
+        emit_state_locked(false);
         sc_cb = state_changed_callback_;
         sc_bytes = cached_state_bytes_;
+
+        const int64_t now_ms = get_current_timestamp_ms();
+        bool significant_drift = false;
+        if (state.reason == rendering::TrackPlayerEventReason::DriftSync &&
+            last_connect_emitted_timestamp_ms_ > 0 &&
+            last_connect_emitted_position_ms_ >= 0) {
+            const double expected_pos = static_cast<double>(last_connect_emitted_position_ms_) +
+                                        (playback_speed_ * static_cast<double>(
+                                            std::max<int64_t>(0, now_ms - last_connect_emitted_timestamp_ms_)));
+            significant_drift = std::abs(expected_pos - static_cast<double>(position_ms_)) > 500.0;
+        }
+
         if (!(paused_for_remote_takeover_ &&
-              (mapped == SessionPlaybackPhase::Paused || mapped == SessionPlaybackPhase::Idle))) {
+              (mapped == SessionPlaybackPhase::Paused || mapped == SessionPlaybackPhase::Idle)) &&
+            (phase_or_track_changed || significant_drift || last_connect_emitted_timestamp_ms_ == 0)) {
             capture_connect_dispatch_locked(connect_bundle);
+            last_connect_emitted_position_ms_ = position_ms_;
+            last_connect_emitted_timestamp_ms_ = now_ms;
+            notify_connect = true;
         }
     }
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-    dispatch_connect_listeners(connect_bundle);
+    if (notify_connect) {
+        dispatch_connect_listeners(connect_bundle);
+    }
 }
 
 bool ContextPlayerImpl::apply_track_info_locked(
@@ -4529,6 +4937,18 @@ void ContextPlayerImpl::on_track_metadata_resolved(
 
 void ContextPlayerImpl::on_tracks_metadata_resolved(
     const std::vector<std::pair<std::string, metadata::TrackInfo>>& updates) {
+    if (updates.empty() || !alive_flag_->load(std::memory_order_acquire)) {
+        return;
+    }
+    std::shared_ptr<std::atomic<bool>> alive_guard = alive_flag_;
+    post_actor_task([this, alive_guard, updates]() {
+        if (!alive_guard->load(std::memory_order_acquire)) return;
+        on_tracks_metadata_resolved_actor(updates);
+    });
+}
+
+void ContextPlayerImpl::on_tracks_metadata_resolved_actor(
+    const std::vector<std::pair<std::string, metadata::TrackInfo>>& updates) {
     if (updates.empty()) {
         return;
     }
@@ -4548,6 +4968,7 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
         return;
     }
 
+    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
     StateChangedCallback sc_cb;
     QueueChangedCallback qc_cb;
     std::vector<uint8_t> sc_bytes;
@@ -4560,7 +4981,7 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
     int64_t handover_pos_ms = 0;
     bool handover_paused = false;
     bool should_handover = false;
-    uint64_t sync_token = 0;
+    uint64_t cmd_seq = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -4641,9 +5062,10 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
                             playback_phase_ != SessionPlaybackPhase::Halted) {
                             tp = track_player_;
                             cosmos = cosmos_track_player_;
-                            if (tp && pending_player_sync_token_ == 0) {
-                                const int64_t live_pos = tp->getPosition();
-                                if (live_pos >= 0) position_ms_ = live_pos;
+                            if (snap.has_track && current_track_.has_value() &&
+                                snap.track->uri == current_track_->uri &&
+                                snap.state.position_ms >= 0) {
+                                position_ms_ = snap.state.position_ms;
                             }
                             handover_pos_ms = position_ms_ > 0 ? position_ms_ : 0;
                             handover_paused = is_phase_paused(playback_phase_);
@@ -4651,10 +5073,7 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
                             handover_track = *current_track_;
                             video_start_ctx = build_video_start_context_locked(handover_track);
                             should_handover = true;
-                            if (tp) {
-                                sync_token = ++next_player_sync_token_;
-                                pending_player_sync_token_ = sync_token;
-                            }
+                            cmd_seq = ++command_seq_;
                         }
                     }
                     if (info.duration_ms > 0) {
@@ -4688,9 +5107,10 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
                             music_video_node_.video_gid = resolved_vid_manifest;
                             tp = track_player_;
                             cosmos = cosmos_track_player_;
-                            if (tp && pending_player_sync_token_ == 0) {
-                                const int64_t live_pos = tp->getPosition();
-                                if (live_pos >= 0) position_ms_ = live_pos;
+                            if (snap.has_track && current_track_.has_value() &&
+                                snap.track->uri == current_track_->uri &&
+                                snap.state.position_ms >= 0) {
+                                position_ms_ = snap.state.position_ms;
                             }
                             handover_pos_ms = position_ms_ > 0 ? position_ms_ : 0;
                             handover_paused = is_phase_paused(playback_phase_);
@@ -4701,10 +5121,7 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
                                 "switched_to_video");
                             should_handover = true;
                             current_changed = true;
-                            if (tp) {
-                                sync_token = ++next_player_sync_token_;
-                                pending_player_sync_token_ = sync_token;
-                            }
+                            cmd_seq = ++command_seq_;
                         }
                     }
                 }
@@ -4753,7 +5170,7 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
                 return;
             }
 
-            emit_state_locked(!should_handover);
+            emit_state_locked(!should_handover, &snap);
             emit_queue_locked();
             sc_cb = state_changed_callback_;
             qc_cb = queue_changed_callback_;
@@ -4766,15 +5183,23 @@ void ContextPlayerImpl::on_tracks_metadata_resolved(
     if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
     if (should_handover && tp) {
+        tp->setCommandSequence(cmd_seq);
         if (cosmos && video_start_ctx.has_value()) {
             cosmos->setNextStartContext(std::move(*video_start_ctx));
         }
         tp->start(handover_track, rendering::StartReason::PlayCommand, handover_pos_ms, handover_paused);
-        clear_pending_player_sync(sync_token);
     }
 }
 
 void ContextPlayerImpl::on_track_player_error(int32_t code, const std::string& message) {
+    run_on_actor_sync([this, code, message]() {
+        on_track_player_error_actor(code, message, 0);
+    });
+}
+
+void ContextPlayerImpl::on_track_player_error_actor(
+    int32_t code, const std::string& message, uint64_t event_command_seq) {
+    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
     ErrorCallback err_cb;
     StateChangedCallback sc_cb;
     std::vector<uint8_t> sc_bytes;
@@ -4785,10 +5210,16 @@ void ContextPlayerImpl::on_track_player_error(int32_t code, const std::string& m
         if (origin_ == PlaybackOrigin::kRemoteMirrored) {
             return;
         }
+        if (event_command_seq != 0 && event_command_seq < command_seq_) {
+            LOGI("ContextPlayerImpl.onError ignoring stale error seq=%llu < current=%llu",
+                 static_cast<unsigned long long>(event_command_seq),
+                 static_cast<unsigned long long>(command_seq_));
+            return;
+        }
         playback_phase_ = SessionPlaybackPhase::Halted;
         last_error_ = err_code_name;
         err_cb = error_callback_;
-        emit_state_locked();
+        emit_state_locked(true, &snap);
         sc_cb = state_changed_callback_;
         sc_bytes = cached_state_bytes_;
         capture_connect_dispatch_locked(connect_bundle);
@@ -4811,6 +5242,11 @@ void ContextPlayerImpl::set_queue_changed_callback(QueueChangedCallback cb) {
 void ContextPlayerImpl::set_error_callback(ErrorCallback cb) {
     std::lock_guard<std::mutex> lock(mutex_);
     error_callback_ = std::move(cb);
+}
+
+void ContextPlayerImpl::set_playback_quality_provider(PlaybackQualityProvider provider) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    playback_quality_provider_ = std::move(provider);
 }
 
 ContextPlayerImpl::OutboundForwardOutcome ContextPlayerImpl::try_forward_remote_command(
@@ -5243,23 +5679,24 @@ ContextPlayerImpl::OutboundForwardOutcome ContextPlayerImpl::try_forward_remote_
         }
         if (method_name == "Pause" || method_name == "Stop") {
             std::shared_ptr<rendering::TrackPlayer> tp;
-            uint64_t sync_token = 0;
+            uint64_t cmd_seq = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 tp = track_player_;
-                if (tp) {
-                    sync_token = ++next_player_sync_token_;
-                    pending_player_sync_token_ = sync_token;
-                }
+                cmd_seq = ++command_seq_;
             }
             if (tp) {
+                tp->setCommandSequence(cmd_seq);
                 if (method_name == "Pause") {
                     tp->pause();
                 } else {
                     tp->stop(rendering::StopReason::ExplicitStop);
                 }
-                clear_pending_player_sync(sync_token);
             }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_error_ = "NOT_PLAYING_LOCALLY";
         }
         PLAYER_REMOTE_LOGI(
             "Command %s marked only_for_local_device=true while remote active -> not_playing_locally",
@@ -5296,7 +5733,76 @@ ContextPlayerImpl::OutboundForwardOutcome ContextPlayerImpl::try_forward_remote_
     return OutboundForwardOutcome{.intercepted = true, .ok = ok};
 }
 
+void ContextPlayerImpl::submit_command_async(
+        std::string method,
+        std::vector<uint8_t> payload,
+        AsyncCommandCallback on_complete) {
+    post_actor_task(
+        [this,
+         method = std::move(method),
+         payload = std::move(payload),
+         on_complete = std::move(on_complete)]() mutable {
+            EsperantoCommandResult res =
+                handle_command_actor(method, payload.data(), payload.size());
+            if (on_complete) {
+                on_complete(std::move(res));
+            }
+        },
+        [on_complete]() {
+            if (on_complete) {
+                EsperantoCommandResult cancelled;
+                cancelled.ok = false;
+                cancelled.command_accepted = false;
+                cancelled.error_message = "CONTEXT_PLAYER_DESTROYED";
+                on_complete(std::move(cancelled));
+            }
+        });
+}
+
+EsperantoCommandResult ContextPlayerImpl::handle_command_with_result(
+        const std::string& method,
+        const uint8_t* payload,
+        size_t payload_len) {
+    EsperantoCommandResult out;
+    std::vector<uint8_t> payload_copy;
+    if (payload != nullptr && payload_len > 0) {
+        payload_copy.assign(payload, payload + payload_len);
+    }
+    run_on_actor_sync([this, &method, &payload_copy, &out]() {
+        out = handle_command_actor(
+            method,
+            payload_copy.empty() ? nullptr : payload_copy.data(),
+            payload_copy.size());
+    });
+    return out;
+}
+
 bool ContextPlayerImpl::handle_command(
+        const std::string& method,
+        const uint8_t* payload,
+        size_t payload_len) {
+    const EsperantoCommandResult res =
+        handle_command_with_result(method, payload, payload_len);
+    return res.command_accepted;
+}
+
+void ContextPlayerImpl::notify_becoming_noisy() {
+    run_on_actor_sync([this]() {
+        bool should_pause_local = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            should_pause_local =
+                (origin_ == PlaybackOrigin::kLocal) &&
+                is_phase_playing(playback_phase_);
+        }
+        if (should_pause_local) {
+            std::string reason;
+            (void)pause_actor(reason);
+        }
+    });
+}
+
+EsperantoCommandResult ContextPlayerImpl::handle_command_actor(
         const std::string& method,
         const uint8_t* payload,
         size_t payload_len) {
@@ -5311,48 +5817,239 @@ bool ContextPlayerImpl::handle_command(
         }
     }
 
-    // Outbound Connect routing: when a remote device is active and CommandOptions does not
-    // force `only_for_local_device = true`, forward directly to the active remote device.
     const OutboundForwardOutcome remote_outcome =
         try_forward_remote_command(method_name, payload, payload_len);
     if (remote_outcome.intercepted) {
-        return remote_outcome.ok;
+        if (method_name == "PreparePlay") {
+            if (remote_outcome.ok) {
+                return make_session_response_result("remote");
+            }
+            EsperantoCommandResult fail;
+            fail.ok = false;
+            fail.command_accepted = false;
+            std::lock_guard<std::mutex> lock(mutex_);
+            fail.error_message =
+                last_error_.empty() ? "REMOTE_COMMAND_FAILED" : last_error_;
+            return fail;
+        }
+        if (remote_outcome.ok) {
+            return make_response_result(true, EsperantoResponseError::Ok, "");
+        }
+        std::string err_msg;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            err_msg = last_error_;
+        }
+        if (err_msg == "NOT_PLAYING_LOCALLY") {
+            return make_response_result(
+                false, EsperantoResponseError::Ignoring, "not_playing_locally");
+        }
+        return make_response_result(
+            false,
+            EsperantoResponseError::Failed,
+            err_msg.empty() ? "REMOTE_COMMAND_FAILED" : err_msg);
     }
 
-    if (method_name == "Play") return play(payload, payload_len);
-    if (method_name == "Pause") return pause();
-    if (method_name == "Resume") return resume();
-    if (method_name == "SeekTo") return seek_to(payload, payload_len);
-    if (method_name == "SkipNext") return skip_next(payload, payload_len);
-    if (method_name == "SkipPrev") return skip_prev(payload, payload_len);
-    if (method_name == "SetOptions") return set_options(payload, payload_len);
-    if (method_name == "SetShufflingContext") return set_shuffling_context(payload, payload_len);
-    if (method_name == "SetRepeatingContext") return set_repeating_context(payload, payload_len);
-    if (method_name == "SetRepeatingTrack") return set_repeating_track(payload, payload_len);
-    if (method_name == "AddToQueue") return add_to_queue(payload, payload_len);
-    if (method_name == "SetQueue") return set_queue(payload, payload_len);
-    if (method_name == "PlayAsNextInQueue") return play_as_next_in_queue(payload, payload_len);
-    if (method_name == "Stop") return stop();
-    if (method_name == "PreparePlay") return prepare_play(payload, payload_len);
-    if (method_name == "PlayPrepared") return play_prepared(payload, payload_len);
-    if (method_name == "UpdateContext") return update_context(payload, payload_len);
-    if (method_name == "UpdateTrack") return update_track(payload, payload_len);
-    if (method_name == "UpdatePage") return update_page(payload, payload_len);
-    if (method_name == "UpdateViewUri") return update_view_uri(payload, payload_len);
-    if (method_name == "Signal") return signal(payload, payload_len);
-    if (method_name == "SetSleepTimer") return set_sleep_timer(payload, payload_len);
-    if (method_name == "DeleteSession") return delete_session(payload, payload_len);
+    if (method_name == "Play") {
+        const bool ok = play_actor(payload, payload_len);
+        std::string reason;
+        if (!ok) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            reason = last_error_;
+        }
+        return make_response_result(
+            ok,
+            ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed,
+            ok ? std::string{} : (reason.empty() ? "PLAY_FAILED" : reason));
+    }
+    if (method_name == "Pause") {
+        std::string reason;
+        const EsperantoResponseError err = pause_actor(reason);
+        return make_response_result(err == EsperantoResponseError::Ok, err, reason);
+    }
+    if (method_name == "Resume") {
+        std::string reason;
+        const bool ok = resume_actor(reason);
+        return make_response_result(
+            ok,
+            ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed,
+            reason);
+    }
+    if (method_name == "SeekTo") {
+        std::string reason;
+        const bool ok = seek_to_payload_actor(payload, payload_len, reason);
+        return make_response_result(
+            ok,
+            ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed,
+            reason);
+    }
+    if (method_name == "SkipNext") {
+        DecodedSkipNextRequest req;
+        if (payload && payload_len > 0 && !decode_skip_next_request_full(payload, payload_len, req)) {
+            LOGW("ContextPlayerImpl.skipNext: failed to decode payload len=%zu", payload_len);
+        }
+        std::string reason;
+        const EsperantoResponseError err =
+            skip_next_impl_actor(req.options.override_restrictions, req.target_track, reason);
+        return make_response_result(err == EsperantoResponseError::Ok, err, reason);
+    }
+    if (method_name == "SkipPrev") {
+        DecodedSkipPrevRequest req;
+        if (payload && payload_len > 0 && !decode_skip_prev_request_full(payload, payload_len, req)) {
+            LOGW("ContextPlayerImpl.skipPrev: failed to decode payload len=%zu", payload_len);
+        }
+        std::string reason;
+        const EsperantoResponseError err = skip_prev_impl_actor(
+            req.options.override_restrictions, req.allow_seeking, req.target_track, reason);
+        return make_response_result(err == EsperantoResponseError::Ok, err, reason);
+    }
+    if (method_name == "SetOptions") {
+        const bool ok = set_options_actor(payload, payload_len);
+        return make_response_result(
+            ok,
+            ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed,
+            ok ? std::string{} : "INVALID_SET_OPTIONS_REQUEST");
+    }
+    if (method_name == "SetShufflingContext") {
+        DecodedBoolCommandRequest req;
+        if (!decode_bool_command_request(payload, payload_len, req)) {
+            return make_response_result(
+                false, EsperantoResponseError::Failed, "INVALID_SET_SHUFFLING_REQUEST");
+        }
+        set_shuffling_context_actor(req.value);
+        return make_response_result(true, EsperantoResponseError::Ok, "");
+    }
+    if (method_name == "SetRepeatingContext") {
+        DecodedBoolCommandRequest req;
+        if (!decode_bool_command_request(payload, payload_len, req)) {
+            return make_response_result(
+                false, EsperantoResponseError::Failed, "INVALID_SET_REPEATING_CONTEXT_REQUEST");
+        }
+        set_repeating_context_actor(req.value);
+        return make_response_result(true, EsperantoResponseError::Ok, "");
+    }
+    if (method_name == "SetRepeatingTrack") {
+        DecodedBoolCommandRequest req;
+        if (!decode_bool_command_request(payload, payload_len, req)) {
+            return make_response_result(
+                false, EsperantoResponseError::Failed, "INVALID_SET_REPEATING_TRACK_REQUEST");
+        }
+        set_repeating_track_actor(req.value);
+        return make_response_result(true, EsperantoResponseError::Ok, "");
+    }
+    if (method_name == "AddToQueue") {
+        std::string reason;
+        const EsperantoResponseError err = add_to_queue_actor(payload, payload_len, reason);
+        return make_response_result(err == EsperantoResponseError::Ok, err, reason);
+    }
+    if (method_name == "SetQueue") {
+        std::string reason;
+        const EsperantoResponseError err = set_queue_actor(payload, payload_len, reason);
+        return make_response_result(err == EsperantoResponseError::Ok, err, reason);
+    }
+    if (method_name == "PlayAsNextInQueue") {
+        std::string reason;
+        const EsperantoResponseError err = play_as_next_in_queue_actor(payload, payload_len, reason);
+        return make_response_result(err == EsperantoResponseError::Ok, err, reason);
+    }
+    if (method_name == "Stop") {
+        std::string reason;
+        const EsperantoResponseError err = stop_actor(reason);
+        return make_response_result(err == EsperantoResponseError::Ok, err, reason);
+    }
+    if (method_name == "PreparePlay") {
+        const bool ok = prepare_play_actor(payload, payload_len);
+        if (!ok) {
+            EsperantoCommandResult fail;
+            fail.ok = false;
+            fail.command_accepted = false;
+            std::lock_guard<std::mutex> lock(mutex_);
+            fail.error_message =
+                last_error_.empty() ? "INVALID_PREPARE_PLAY_REQUEST" : last_error_;
+            return fail;
+        }
+        std::string sid;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sid = session_id_;
+        }
+        return make_session_response_result(sid);
+    }
+    if (method_name == "PlayPrepared") {
+        std::string reason;
+        const EsperantoResponseError err = play_prepared_actor(payload, payload_len, reason);
+        return make_response_result(err == EsperantoResponseError::Ok, err, reason);
+    }
+    if (method_name == "UpdateContext") {
+        const bool ok = update_context_actor(payload, payload_len);
+        return make_response_result(
+            ok,
+            ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed,
+            ok ? std::string{} : "INVALID_UPDATE_CONTEXT_REQUEST");
+    }
+    if (method_name == "UpdateTrack") {
+        const bool ok = update_track_actor(payload, payload_len);
+        return make_response_result(
+            ok,
+            ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed,
+            ok ? std::string{} : "INVALID_UPDATE_TRACK_REQUEST");
+    }
+    if (method_name == "UpdatePage") {
+        const bool ok = update_page_actor(payload, payload_len);
+        return make_response_result(
+            ok,
+            ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed,
+            ok ? std::string{} : "INVALID_UPDATE_PAGE_REQUEST");
+    }
+    if (method_name == "UpdateViewUri") {
+        const bool ok = update_view_uri_actor(payload, payload_len);
+        return make_response_result(
+            ok,
+            ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed,
+            ok ? std::string{} : "INVALID_UPDATE_VIEW_URI_REQUEST");
+    }
+    if (method_name == "Signal") {
+        const bool ok = signal_actor(payload, payload_len);
+        std::string reason;
+        if (!ok) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            reason = last_error_.empty() ? "SIGNAL_NOT_AVAILABLE" : last_error_;
+        }
+        return make_response_result(
+            ok,
+            ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed,
+            reason);
+    }
+    if (method_name == "SetSleepTimer") {
+        const bool ok = set_sleep_timer_actor(payload, payload_len);
+        return make_response_result(
+            ok,
+            ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed,
+            ok ? std::string{} : "INVALID_SLEEP_TIMER_REQUEST");
+    }
+    if (method_name == "DeleteSession") {
+        const bool ok = delete_session_actor(payload, payload_len);
+        return make_response_result(
+            ok,
+            ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed,
+            ok ? std::string{} : "INVALID_DELETE_SESSION_REQUEST");
+    }
     if (method_name == "GetState") {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
         StateChangedCallback sc_cb;
         std::vector<uint8_t> sc_bytes;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            emit_state_locked();
+            emit_state_locked(true, &snap);
             sc_cb = state_changed_callback_;
             sc_bytes = cached_state_bytes_;
         }
         if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-        return true;
+        EsperantoCommandResult res;
+        res.ok = true;
+        res.command_accepted = true;
+        res.payload = std::move(sc_bytes);
+        return res;
     }
     if (method_name == "GetQueue") {
         QueueChangedCallback qc_cb;
@@ -5364,26 +6061,47 @@ bool ContextPlayerImpl::handle_command(
             qc_bytes = cached_queue_bytes_;
         }
         if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
-        return true;
+        EsperantoCommandResult res;
+        res.ok = true;
+        res.command_accepted = true;
+        res.payload = std::move(qc_bytes);
+        return res;
     }
-    if (method_name == "GetError") return true;
+    if (method_name == "GetError") {
+        return make_response_result(true, EsperantoResponseError::Ok, get_error());
+    }
 
     LOGW("ContextPlayer: unhandled command method=%s", method.c_str());
     {
         std::lock_guard<std::mutex> lock(mutex_);
         last_error_ = "UNHANDLED_METHOD";
     }
-    return false;
+    return make_response_result(false, EsperantoResponseError::Failed, "UNHANDLED_METHOD");
 }
 
 bool ContextPlayerImpl::play(const uint8_t* payload, size_t len) {
+    bool ok = false;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &ok]() {
+        ok = play_actor(copy.empty() ? nullptr : copy.data(), copy.size());
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::play_actor(const uint8_t* payload, size_t len) {
     if (!payload || len == 0) {
+        bool has_cur = false;
         bool paused = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            has_cur = current_track_.has_value();
             paused = is_phase_paused(playback_phase_);
         }
-        if (paused) return resume();
+        if (paused && has_cur) {
+            std::string reason;
+            return resume_actor(reason);
+        }
         return false;
     }
 
@@ -5406,7 +6124,7 @@ bool ContextPlayerImpl::play(const uint8_t* payload, size_t len) {
     context_view::Entry track_to_play;
     bool should_stop_player = false;
     std::optional<double> updated_speed;
-    uint64_t sync_token = 0;
+    uint64_t cmd_seq = 0;
     StateChangedCallback sc_cb;
     QueueChangedCallback qc_cb;
     std::vector<uint8_t> sc_bytes, qc_bytes;
@@ -5416,6 +6134,7 @@ bool ContextPlayerImpl::play(const uint8_t* payload, size_t len) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         transition_to_local_locked();
+        last_error_.clear();
 
         context_uri_ = parsed.context_uri;
         context_url_ = parsed.context_url;
@@ -5484,10 +6203,7 @@ bool ContextPlayerImpl::play(const uint8_t* payload, size_t len) {
             tp = track_player_;
             cosmos = cosmos_track_player_;
             video_start_ctx = build_video_start_context_locked(track_to_play);
-            if (tp) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
-            }
+            cmd_seq = ++command_seq_;
         } else {
             current_track_.reset();
             explicit_prev_tracks_.reset();
@@ -5498,10 +6214,7 @@ bool ContextPlayerImpl::play(const uint8_t* payload, size_t len) {
             decorate_local_queue_locked(pending_metadata);
             tp = track_player_;
             should_stop_player = true;
-            if (tp) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
-            }
+            cmd_seq = ++command_seq_;
         }
 
         emit_state_locked(false);
@@ -5516,13 +6229,14 @@ bool ContextPlayerImpl::play(const uint8_t* payload, size_t len) {
     dispatch_metadata_requests(pending_metadata);
 
     if (tp && should_stop_player) {
+        tp->setCommandSequence(cmd_seq);
         tp->stop(rendering::StopReason::ContextEnded);
-        clear_pending_player_sync(sync_token);
     }
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
     if (tp && !should_stop_player && !track_to_play.uri.empty()) {
+        tp->setCommandSequence(cmd_seq);
         if (updated_speed.has_value()) {
             tp->setPlaybackSpeed(*updated_speed);
         }
@@ -5530,36 +6244,40 @@ bool ContextPlayerImpl::play(const uint8_t* payload, size_t len) {
             cosmos->setNextStartContext(std::move(*video_start_ctx));
         }
         tp->start(track_to_play, rendering::StartReason::PlayCommand, seek_to_ms, start_paused);
-        clear_pending_player_sync(sync_token);
     }
     return true;
 }
 
 bool ContextPlayerImpl::pause() {
+    EsperantoResponseError err = EsperantoResponseError::Failed;
+    run_on_actor_sync([this, &err]() {
+        std::string reason;
+        err = pause_actor(reason);
+    });
+    return err == EsperantoResponseError::Ok;
+}
+
+EsperantoResponseError ContextPlayerImpl::pause_actor(std::string& out_reason) {
+    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
     std::shared_ptr<rendering::TrackPlayer> tp;
-    uint64_t sync_token = 0;
+    uint64_t cmd_seq = 0;
     bool is_remote_mirrored = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (origin_ == PlaybackOrigin::kRemoteMirrored) {
-            // 1:1 with liborbit ConnectProxyPlayer::pause (0xda73a0, &not_playing_locally @ 0xdaa08c):
-            // Never destroy remote mirrored state or emit local is_paused=true when a local
-            // or delayed inbound Dealer pause arrives while mirroring a remote device.
             is_remote_mirrored = true;
             tp = track_player_;
-            if (tp) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
-            }
+            cmd_seq = ++command_seq_;
         } else {
             transition_to_local_locked();
             tp = track_player_;
+            cmd_seq = ++command_seq_;
         }
     }
     if (is_remote_mirrored) {
         if (tp) {
+            tp->setCommandSequence(cmd_seq);
             tp->pause();
-            clear_pending_player_sync(sync_token);
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -5568,12 +6286,16 @@ bool ContextPlayerImpl::pause() {
                 playback_phase_ = SessionPlaybackPhase::Paused;
             }
         }
+        out_reason = "not_playing_locally";
         PLAYER_REMOTE_LOGI("pause(): ignoring while origin=kRemoteMirrored (not_playing_locally)");
-        return false;
+        return EsperantoResponseError::Ignoring;
     }
+
     if (tp) {
+        tp->setCommandSequence(cmd_seq);
         tp->pause();
     }
+    const int64_t post_pause_pos = tp ? tp->getPosition() : snap.state.position_ms;
 
     StateChangedCallback sc_cb;
     std::vector<uint8_t> sc_bytes;
@@ -5582,55 +6304,66 @@ bool ContextPlayerImpl::pause() {
         std::lock_guard<std::mutex> lock(mutex_);
         LOGI("ContextPlayer RoutingTrackPlayer: PauseOrAwaitPause active");
         playback_phase_ = SessionPlaybackPhase::Paused;
-        if (track_player_ && pending_player_sync_token_ == 0) {
-            const int64_t pos = track_player_->getPosition();
-            if (pos >= 0) {
-                position_ms_ = pos;
-            }
+        if (post_pause_pos >= 0) {
+            position_ms_ = post_pause_pos;
         }
-        emit_state_locked();
+        emit_state_locked(false, &snap);
         sc_cb = state_changed_callback_;
         sc_bytes = cached_state_bytes_;
         capture_connect_dispatch_locked(connect_bundle);
     }
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
-    return true;
+    return EsperantoResponseError::Ok;
 }
 
 bool ContextPlayerImpl::resume() {
+    bool ok = false;
+    run_on_actor_sync([this, &ok]() {
+        std::string reason;
+        ok = resume_actor(reason);
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::resume_actor(std::string& out_reason) {
+    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
     std::shared_ptr<rendering::TrackPlayer> tp;
     std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
     std::optional<rendering::VideoStartContext> video_start_ctx;
     std::optional<context_view::Entry> fallback_track;
     int64_t resume_pos = 0;
-    uint64_t sync_token = 0;
+    double speed_to_apply = 1.0;
+    uint64_t cmd_seq = 0;
     StateChangedCallback sc_cb;
     std::vector<uint8_t> sc_bytes;
     ConnectDispatchBundle connect_bundle;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         transition_to_local_locked();
+        if (!current_track_.has_value()) {
+            out_reason = "NO_CURRENT_TRACK";
+            last_error_ = out_reason;
+            return false;
+        }
         tp = track_player_;
         cosmos = cosmos_track_player_;
-        if (current_track_.has_value()) {
-            classify_and_stamp_track_locked(*current_track_);
-            fallback_track = current_track_;
-            video_start_ctx = build_video_start_context_locked(*current_track_);
+        classify_and_stamp_track_locked(*current_track_);
+        fallback_track = current_track_;
+        video_start_ctx = build_video_start_context_locked(*current_track_);
+        if (snap.has_track && snap.track->uri == current_track_->uri && snap.state.position_ms >= 0) {
+            position_ms_ = snap.state.position_ms;
         }
         if (position_ms_ < 0) {
             position_ms_ = 0;
         }
         resume_pos = position_ms_;
+        speed_to_apply = playback_speed_;
         LOGI("ContextPlayer RoutingTrackPlayer: PauseOrAwaitPause not active");
-        playback_phase_ = (playback_phase_ == SessionPlaybackPhase::BufferingPaused)
-            ? SessionPlaybackPhase::BufferingPlay
-            : SessionPlaybackPhase::Playing;
-        if (tp) {
-            sync_token = ++next_player_sync_token_;
-            pending_player_sync_token_ = sync_token;
-        }
-        emit_state_locked(false);
+        // Keep BufferingPlay until TrackPlayer confirms Playing to avoid optimistic progress drift.
+        playback_phase_ = SessionPlaybackPhase::BufferingPlay;
+        cmd_seq = ++command_seq_;
+        emit_state_locked(false, &snap);
         sc_cb = state_changed_callback_;
         sc_bytes = cached_state_bytes_;
         capture_connect_dispatch_locked(connect_bundle);
@@ -5639,7 +6372,9 @@ bool ContextPlayerImpl::resume() {
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
     if (tp) {
-        if (!tp->getCurrentTrack().has_value() && fallback_track.has_value()) {
+        tp->setCommandSequence(cmd_seq);
+        tp->setPlaybackSpeed(speed_to_apply);
+        if (!snap.has_track && fallback_track.has_value()) {
             if (cosmos && video_start_ctx.has_value()) {
                 cosmos->setNextStartContext(std::move(*video_start_ctx));
             }
@@ -5647,32 +6382,41 @@ bool ContextPlayerImpl::resume() {
         } else {
             tp->resume();
         }
-        clear_pending_player_sync(sync_token);
     }
     return true;
 }
 
 bool ContextPlayerImpl::seek_to(int64_t position_ms) {
+    bool ok = false;
+    run_on_actor_sync([this, position_ms, &ok]() {
+        ok = seek_to_actor(position_ms);
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::seek_to_actor(int64_t position_ms) {
     if (position_ms < 0) {
         position_ms = 0;
     }
 
+    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
     std::shared_ptr<rendering::TrackPlayer> tp;
-    uint64_t sync_token = 0;
+    uint64_t cmd_seq = 0;
     StateChangedCallback sc_cb;
     std::vector<uint8_t> sc_bytes;
     ConnectDispatchBundle connect_bundle;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         transition_to_local_locked();
+        if (!current_track_.has_value()) {
+            last_error_ = "NO_CURRENT_TRACK";
+            return false;
+        }
         tp = track_player_;
         LOGI("ContextPlayer RoutingTrackPlayer: Seeking to %lld ms", static_cast<long long>(position_ms));
         position_ms_ = position_ms;
-        if (tp) {
-            sync_token = ++next_player_sync_token_;
-            pending_player_sync_token_ = sync_token;
-        }
-        emit_state_locked(false);
+        cmd_seq = ++command_seq_;
+        emit_state_locked(false, &snap);
         sc_cb = state_changed_callback_;
         sc_bytes = cached_state_bytes_;
         capture_connect_dispatch_locked(connect_bundle);
@@ -5680,45 +6424,81 @@ bool ContextPlayerImpl::seek_to(int64_t position_ms) {
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
     if (tp) {
+        tp->setCommandSequence(cmd_seq);
         tp->seek(position_ms, rendering::SeekOrigin::User);
-        clear_pending_player_sync(sync_token);
     }
     return true;
 }
 
 bool ContextPlayerImpl::seek_to(const uint8_t* payload, size_t len) {
+    bool ok = false;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &ok]() {
+        std::string reason;
+        ok = seek_to_payload_actor(
+            copy.empty() ? nullptr : copy.data(), copy.size(), reason);
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::seek_to_payload_actor(
+    const uint8_t* payload, size_t len, std::string& out_reason) {
     int64_t pos = 0;
     if (payload && len > 0) {
         DecodedSeekToRequest req;
-        if (decode_seek_to_request_full(payload, len, req) && req.has_position) {
-            if (req.relative.has_value() && *req.relative == 1) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                const int64_t base =
-                    (track_player_ && pending_player_sync_token_ == 0)
-                        ? std::max<int64_t>(0, track_player_->getPosition())
-                        : position_ms_;
-                pos = std::max<int64_t>(0, base + req.position_ms);
-            } else if (req.relative.has_value() && *req.relative == 2) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                pos = std::max<int64_t>(0, duration_ms_ + req.position_ms);
-            } else {
-                pos = req.position_ms;
-            }
+        if (!decode_seek_to_request_full(payload, len, req) || !req.has_position) {
+            out_reason = "INVALID_SEEK_TO_REQUEST";
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_error_ = out_reason;
+            return false;
+        }
+        if (req.relative.has_value() && *req.relative == 1) {
+            const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+            std::lock_guard<std::mutex> lock(mutex_);
+            const int64_t base =
+                (snap.has_track && current_track_.has_value() &&
+                 snap.track->uri == current_track_->uri && snap.state.position_ms >= 0)
+                    ? snap.state.position_ms
+                    : position_ms_;
+            pos = std::max<int64_t>(0, base + req.position_ms);
+        } else if (req.relative.has_value() && *req.relative == 2) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pos = std::max<int64_t>(0, duration_ms_ + req.position_ms);
+        } else {
+            pos = req.position_ms;
         }
     }
-    return seek_to(pos);
+    const bool ok = seek_to_actor(pos);
+    if (!ok) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        out_reason = last_error_.empty() ? "SEEK_FAILED" : last_error_;
+    }
+    return ok;
 }
 
 bool ContextPlayerImpl::skip_next_impl(
         bool override_restrictions,
         const context_view::Entry& target_track) {
+    EsperantoResponseError err = EsperantoResponseError::Failed;
+    run_on_actor_sync([this, override_restrictions, &target_track, &err]() {
+        std::string reason;
+        err = skip_next_impl_actor(override_restrictions, target_track, reason);
+    });
+    return err == EsperantoResponseError::Ok;
+}
+
+EsperantoResponseError ContextPlayerImpl::skip_next_impl_actor(
+        bool override_restrictions,
+        const context_view::Entry& target_track,
+        std::string& out_reason) {
     std::shared_ptr<rendering::TrackPlayer> tp;
     std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
     std::optional<rendering::VideoStartContext> video_start_ctx;
     context_view::Entry next_track;
     bool should_play = false;
     bool should_stop_context = false;
-    uint64_t sync_token = 0;
+    uint64_t cmd_seq = 0;
     StateChangedCallback sc_cb;
     QueueChangedCallback qc_cb;
     ErrorCallback err_cb;
@@ -5732,6 +6512,8 @@ bool ContextPlayerImpl::skip_next_impl(
         if (!override_restrictions && !restrictions_engine_.get_custom_disallow_skipping_next().empty()) {
             LOGW("ContextPlayer: SkipNext restricted by custom policy");
             last_error_ = "SKIP_TO_NEXT_RESTRICTED";
+            out_reason = join_reasons(restrictions_engine_.get_custom_disallow_skipping_next());
+            if (out_reason.empty()) out_reason = "SKIP_TO_NEXT_RESTRICTED";
             err_cb = error_callback_;
         } else {
             LOGI("ContextPlayer RoutingTrackPlayer: pause/stop player while advancing");
@@ -5839,8 +6621,7 @@ bool ContextPlayerImpl::skip_next_impl(
             }
 
             if (tp && (should_play || should_stop_context)) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
+                cmd_seq = ++command_seq_;
             }
             emit_state_locked(false);
             emit_queue_locked();
@@ -5856,13 +6637,14 @@ bool ContextPlayerImpl::skip_next_impl(
 
     if (err_cb) {
         err_cb("SKIP_TO_NEXT_RESTRICTED", "Skipping to next track is restricted");
-        return false;
+        return EsperantoResponseError::Restricted;
     }
 
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
     if (tp) {
+        tp->setCommandSequence(cmd_seq);
         if (should_play) {
             if (cosmos && video_start_ctx.has_value()) {
                 cosmos->setNextStartContext(std::move(*video_start_ctx));
@@ -5871,9 +6653,12 @@ bool ContextPlayerImpl::skip_next_impl(
         } else if (should_stop_context) {
             tp->stop(rendering::StopReason::ContextEnded);
         }
-        clear_pending_player_sync(sync_token);
     }
-    return should_play;
+    if (!should_play && !should_stop_context) {
+        out_reason = "NO_NEXT_TRACK";
+        return EsperantoResponseError::Failed;
+    }
+    return EsperantoResponseError::Ok;
 }
 
 bool ContextPlayerImpl::skip_next(const uint8_t* payload, size_t len) {
@@ -5891,13 +6676,28 @@ bool ContextPlayerImpl::skip_prev_impl(
         bool override_restrictions,
         bool allow_seeking,
         const context_view::Entry& target_track) {
+    EsperantoResponseError err = EsperantoResponseError::Failed;
+    run_on_actor_sync([this, override_restrictions, allow_seeking, &target_track, &err]() {
+        std::string reason;
+        err = skip_prev_impl_actor(
+            override_restrictions, allow_seeking, target_track, reason);
+    });
+    return err == EsperantoResponseError::Ok;
+}
+
+EsperantoResponseError ContextPlayerImpl::skip_prev_impl_actor(
+        bool override_restrictions,
+        bool allow_seeking,
+        const context_view::Entry& target_track,
+        std::string& out_reason) {
+    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
     std::shared_ptr<rendering::TrackPlayer> tp;
     std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
     std::optional<rendering::VideoStartContext> video_start_ctx;
     context_view::Entry prev_track;
     bool should_play = false;
     bool should_seek_zero = false;
-    uint64_t sync_token = 0;
+    uint64_t cmd_seq = 0;
     StateChangedCallback sc_cb;
     QueueChangedCallback qc_cb;
     ErrorCallback err_cb;
@@ -5912,13 +6712,18 @@ bool ContextPlayerImpl::skip_prev_impl(
         if (!override_restrictions && !restrictions_engine_.get_custom_disallow_skipping_prev().empty()) {
             LOGW("ContextPlayer: SkipPrev restricted by custom policy");
             last_error_ = "SKIP_TO_PREV_RESTRICTED";
+            out_reason = join_reasons(restrictions_engine_.get_custom_disallow_skipping_prev());
+            if (out_reason.empty()) out_reason = "SKIP_TO_PREV_RESTRICTED";
             err_cb = error_callback_;
         } else {
             tp = track_player_;
             const bool has_explicit_target =
                 !target_track.uid.empty() || !target_track.uri.empty();
             const int64_t current_pos =
-                (tp && pending_player_sync_token_ == 0) ? tp->getPosition() : position_ms_;
+                (snap.has_track && current_track_.has_value() &&
+                 snap.track->uri == current_track_->uri && snap.state.position_ms >= 0)
+                    ? snap.state.position_ms
+                    : position_ms_;
             if (!has_explicit_target && allow_seeking && current_track_.has_value() && current_pos > 3000) {
                 LOGI("ContextPlayer RoutingTrackPlayer: Seeking to 0 ms (skip_prev restart pos=%lld)",
                      static_cast<long long>(current_pos));
@@ -5961,10 +6766,9 @@ bool ContextPlayerImpl::skip_prev_impl(
                 position_ms_ = 0;
             }
             if (tp && (should_seek_zero || should_play)) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
+                cmd_seq = ++command_seq_;
             }
-            emit_state_locked(false);
+            emit_state_locked(false, &snap);
             if (!restart_track_only) {
                 emit_queue_locked();
                 qc_cb = queue_changed_callback_;
@@ -5980,25 +6784,28 @@ bool ContextPlayerImpl::skip_prev_impl(
 
     if (err_cb) {
         err_cb("SKIP_TO_PREV_RESTRICTED", "Skipping to previous track is restricted");
-        return false;
+        return EsperantoResponseError::Restricted;
     }
 
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
     if (tp) {
+        tp->setCommandSequence(cmd_seq);
         if (should_seek_zero) {
             tp->seek(0, rendering::SeekOrigin::User);
-            clear_pending_player_sync(sync_token);
         } else if (should_play) {
             if (cosmos && video_start_ctx.has_value()) {
                 cosmos->setNextStartContext(std::move(*video_start_ctx));
             }
             tp->start(prev_track, rendering::StartReason::SkipPrev, 0, false);
-            clear_pending_player_sync(sync_token);
         }
     }
-    return should_play || should_seek_zero;
+    if (!should_play && !should_seek_zero) {
+        out_reason = "NO_PREV_TRACK";
+        return EsperantoResponseError::Failed;
+    }
+    return EsperantoResponseError::Ok;
 }
 
 bool ContextPlayerImpl::skip_prev(const uint8_t* payload, size_t len) {
@@ -6016,6 +6823,13 @@ bool ContextPlayerImpl::skip_prev(const uint8_t* payload, size_t len) {
 }
 
 void ContextPlayerImpl::advance_to_next_track(rendering::AdvanceReason reason) {
+    run_on_actor_sync([this, reason]() {
+        advance_to_next_track_actor(reason, 0);
+    });
+}
+
+void ContextPlayerImpl::advance_to_next_track_actor(
+    rendering::AdvanceReason reason, uint64_t event_command_seq) {
     std::shared_ptr<rendering::TrackPlayer> tp;
     std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
     std::optional<rendering::VideoStartContext> video_start_ctx;
@@ -6024,7 +6838,7 @@ void ContextPlayerImpl::advance_to_next_track(rendering::AdvanceReason reason) {
     bool should_repeat_current = false;
     bool should_stop_context = false;
     bool sleep_timer_end_of_track_fired = false;
-    uint64_t sync_token = 0;
+    uint64_t cmd_seq = 0;
     StateChangedCallback sc_cb;
     QueueChangedCallback qc_cb;
     std::vector<uint8_t> sc_bytes, qc_bytes;
@@ -6034,6 +6848,12 @@ void ContextPlayerImpl::advance_to_next_track(rendering::AdvanceReason reason) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (origin_ == PlaybackOrigin::kRemoteMirrored) {
+            return;
+        }
+        if (event_command_seq != 0 && event_command_seq < command_seq_) {
+            LOGI("ContextPlayerImpl.advanceToNextTrack ignoring stale seq=%llu < current=%llu",
+                 static_cast<unsigned long long>(event_command_seq),
+                 static_cast<unsigned long long>(command_seq_));
             return;
         }
         tp = track_player_;
@@ -6046,10 +6866,7 @@ void ContextPlayerImpl::advance_to_next_track(rendering::AdvanceReason reason) {
             playback_phase_ = SessionPlaybackPhase::Paused;
             position_ms_ = 0;
             sleep_timer_end_of_track_fired = true;
-            if (tp) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
-            }
+            cmd_seq = ++command_seq_;
             emit_state_locked(false);
             sc_cb = state_changed_callback_;
             sc_bytes = cached_state_bytes_;
@@ -6058,12 +6875,9 @@ void ContextPlayerImpl::advance_to_next_track(rendering::AdvanceReason reason) {
                    reason == rendering::AdvanceReason::EndOfTrack &&
                    current_track_.has_value()) {
             position_ms_ = 0;
-            playback_phase_ = SessionPlaybackPhase::Playing;
+            playback_phase_ = SessionPlaybackPhase::BufferingPlay;
             should_repeat_current = true;
-            if (tp) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
-            }
+            cmd_seq = ++command_seq_;
             emit_state_locked(false);
             sc_cb = state_changed_callback_;
             sc_bytes = cached_state_bytes_;
@@ -6117,11 +6931,72 @@ void ContextPlayerImpl::advance_to_next_track(rendering::AdvanceReason reason) {
                 video_start_ctx = build_video_start_context_locked(next_track);
             }
 
-            if (tp && (should_play || should_stop_context)) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
+            if (should_play || should_stop_context) {
+                cmd_seq = ++command_seq_;
             }
-            emit_state_locked(false);
+            if (!should_play) {
+                emit_state_locked(false);
+                emit_queue_locked();
+                sc_cb = state_changed_callback_;
+                qc_cb = queue_changed_callback_;
+                sc_bytes = cached_state_bytes_;
+                qc_bytes = cached_queue_bytes_;
+                capture_connect_dispatch_locked(connect_bundle);
+            }
+        }
+    }
+
+    dispatch_metadata_requests(pending_metadata);
+
+    if (sleep_timer_end_of_track_fired) {
+        {
+            std::lock_guard<std::mutex> slock(sleep_timer_mutex_);
+            sleep_timer_mirror_ = SleepTimerState{};
+            ++sleep_timer_epoch_;
+        }
+        sleep_timer_cv_.notify_all();
+        PLAYER_REMOTE_LOGI("End-of-track sleep timer triggered -> pausing playback");
+        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+        dispatch_connect_listeners(connect_bundle);
+        if (tp) {
+            tp->setCommandSequence(cmd_seq);
+            tp->pause();
+        }
+        return;
+    }
+
+    if (should_repeat_current) {
+        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+        dispatch_connect_listeners(connect_bundle);
+        if (tp) {
+            tp->setCommandSequence(cmd_seq);
+            tp->seek(0, rendering::SeekOrigin::Internal);
+            tp->resume();
+        }
+        return;
+    }
+
+    if (should_play && tp) {
+        tp->setCommandSequence(cmd_seq);
+        if (cosmos && video_start_ctx.has_value()) {
+            cosmos->setNextStartContext(std::move(*video_start_ctx));
+        }
+        tp->advance(next_track, 0);
+        const TrackPlayerSnapshot snap_after = snapshot_track_player_unlocked();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (snap_after.has_track && current_track_.has_value() &&
+                snap_after.track->uri == current_track_->uri &&
+                snap_after.state.phase == rendering::TrackPlayerPhase::Playing) {
+                playback_phase_ = SessionPlaybackPhase::Playing;
+                if (snap_after.state.position_ms >= 0) {
+                    position_ms_ = snap_after.state.position_ms;
+                }
+                if (snap_after.state.duration_ms > 0) {
+                    duration_ms_ = snap_after.state.duration_ms;
+                }
+            }
+            emit_state_locked(false, &snap_after);
             emit_queue_locked();
             sc_cb = state_changed_callback_;
             qc_cb = queue_changed_callback_;
@@ -6129,47 +7004,43 @@ void ContextPlayerImpl::advance_to_next_track(rendering::AdvanceReason reason) {
             qc_bytes = cached_queue_bytes_;
             capture_connect_dispatch_locked(connect_bundle);
         }
-    }
-
-    dispatch_metadata_requests(pending_metadata);
-
-    if (sleep_timer_end_of_track_fired) {
-        PLAYER_REMOTE_LOGI("End-of-track sleep timer triggered -> pausing playback");
-        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-        dispatch_connect_listeners(connect_bundle);
-        if (tp) {
-            tp->pause();
-            clear_pending_player_sync(sync_token);
-        }
-        return;
+    } else if (should_play) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        emit_state_locked(false);
+        emit_queue_locked();
+        sc_cb = state_changed_callback_;
+        qc_cb = queue_changed_callback_;
+        sc_bytes = cached_state_bytes_;
+        qc_bytes = cached_queue_bytes_;
+        capture_connect_dispatch_locked(connect_bundle);
+    } else if (tp && should_stop_context) {
+        tp->setCommandSequence(cmd_seq);
+        tp->stop(rendering::StopReason::ContextEnded);
     }
 
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
-    if (tp && should_repeat_current) {
-        tp->seek(0, rendering::SeekOrigin::Internal);
-        tp->resume();
-        clear_pending_player_sync(sync_token);
-    } else if (tp && !should_repeat_current) {
-        if (should_play) {
-            if (cosmos && video_start_ctx.has_value()) {
-                cosmos->setNextStartContext(std::move(*video_start_ctx));
-            }
-            tp->advance(next_track, 0);
-        } else if (should_stop_context) {
-            tp->stop(rendering::StopReason::ContextEnded);
-        }
-        clear_pending_player_sync(sync_token);
-    }
 }
 
 bool ContextPlayerImpl::set_options(const uint8_t* payload, size_t len) {
+    bool ok = false;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &ok]() {
+        ok = set_options_actor(copy.empty() ? nullptr : copy.data(), copy.size());
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::set_options_actor(const uint8_t* payload, size_t len) {
     if (!payload || len == 0) return false;
     DecodedSetOptionsRequest req;
     if (decode_set_options_request_full(payload, len, req)) {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
         std::shared_ptr<rendering::TrackPlayer> tp;
         std::optional<double> updated_speed;
+        bool queue_order_or_repeat_changed = false;
         StateChangedCallback sc_cb;
         QueueChangedCallback qc_cb;
         std::vector<uint8_t> sc_bytes, qc_bytes;
@@ -6178,18 +7049,28 @@ bool ContextPlayerImpl::set_options(const uint8_t* payload, size_t len) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             transition_to_local_locked();
+            // Sample live position before changing playback_speed_ so UI anchor never jumps.
+            if (snap.has_track && current_track_.has_value() &&
+                snap.track->uri == current_track_->uri && snap.state.position_ms >= 0) {
+                position_ms_ = snap.state.position_ms;
+            }
             if (req.overrides.shuffling_context.has_value()) {
                 const bool shuffle_changed = (shuffling_ != *req.overrides.shuffling_context);
                 shuffling_ = *req.overrides.shuffling_context;
                 context_processor_.set_shuffling(shuffling_);
                 if (shuffle_changed) {
+                    queue_order_or_repeat_changed = true;
                     bump_queue_revision_locked();
                     decorate_local_queue_locked(pending_metadata);
                 }
             }
+            const auto prev_repeat = repeat_mode_;
             apply_repeat_overrides_locked(
                 req.overrides.repeating_context,
                 req.overrides.repeating_track);
+            if (repeat_mode_ != prev_repeat) {
+                queue_order_or_repeat_changed = true;
+            }
             if (req.overrides.playback_speed.has_value() && *req.overrides.playback_speed > 0.0) {
                 playback_speed_ = *req.overrides.playback_speed;
                 updated_speed = playback_speed_;
@@ -6198,7 +7079,7 @@ bool ContextPlayerImpl::set_options(const uint8_t* payload, size_t len) {
             for (const auto& [mk, mv] : req.overrides.modes) {
                 modes_[mk] = mv;
             }
-            emit_state_locked();
+            emit_state_locked(false, &snap);
             emit_queue_locked();
             sc_cb = state_changed_callback_;
             qc_cb = queue_changed_callback_;
@@ -6207,6 +7088,9 @@ bool ContextPlayerImpl::set_options(const uint8_t* payload, size_t len) {
             capture_connect_dispatch_locked(connect_bundle);
         }
         dispatch_metadata_requests(pending_metadata);
+        if (queue_order_or_repeat_changed) {
+            invalidate_next_track_unlocked();
+        }
         if (tp && updated_speed.has_value()) {
             tp->setPlaybackSpeed(*updated_speed);
         }
@@ -6228,6 +7112,14 @@ bool ContextPlayerImpl::set_shuffling_context(const uint8_t* payload, size_t len
 }
 
 void ContextPlayerImpl::set_shuffling_context(bool shuffling) {
+    run_on_actor_sync([this, shuffling]() {
+        set_shuffling_context_actor(shuffling);
+    });
+}
+
+void ContextPlayerImpl::set_shuffling_context_actor(bool shuffling) {
+    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+    bool changed = false;
     StateChangedCallback sc_cb;
     QueueChangedCallback qc_cb;
     std::vector<uint8_t> sc_bytes, qc_bytes;
@@ -6236,14 +7128,14 @@ void ContextPlayerImpl::set_shuffling_context(bool shuffling) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         transition_to_local_locked();
-        const bool shuffle_changed = (shuffling_ != shuffling);
+        changed = (shuffling_ != shuffling);
         shuffling_ = shuffling;
         context_processor_.set_shuffling(shuffling);
-        if (shuffle_changed) {
+        if (changed) {
             bump_queue_revision_locked();
             decorate_local_queue_locked(pending_metadata);
         }
-        emit_state_locked();
+        emit_state_locked(true, &snap);
         emit_queue_locked();
         sc_cb = state_changed_callback_;
         qc_cb = queue_changed_callback_;
@@ -6252,6 +7144,9 @@ void ContextPlayerImpl::set_shuffling_context(bool shuffling) {
         capture_connect_dispatch_locked(connect_bundle);
     }
     dispatch_metadata_requests(pending_metadata);
+    if (changed) {
+        invalidate_next_track_unlocked();
+    }
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
@@ -6267,17 +7162,30 @@ bool ContextPlayerImpl::set_repeating_context(const uint8_t* payload, size_t len
 }
 
 void ContextPlayerImpl::set_repeating_context(bool repeating) {
+    run_on_actor_sync([this, repeating]() {
+        set_repeating_context_actor(repeating);
+    });
+}
+
+void ContextPlayerImpl::set_repeating_context_actor(bool repeating) {
+    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+    bool changed = false;
     StateChangedCallback sc_cb;
     std::vector<uint8_t> sc_bytes;
     ConnectDispatchBundle connect_bundle;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         transition_to_local_locked();
+        const auto prev = repeat_mode_;
         apply_repeat_overrides_locked(repeating, std::nullopt);
-        emit_state_locked();
+        changed = (repeat_mode_ != prev);
+        emit_state_locked(true, &snap);
         sc_cb = state_changed_callback_;
         sc_bytes = cached_state_bytes_;
         capture_connect_dispatch_locked(connect_bundle);
+    }
+    if (changed) {
+        invalidate_next_track_unlocked();
     }
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
@@ -6293,26 +7201,56 @@ bool ContextPlayerImpl::set_repeating_track(const uint8_t* payload, size_t len) 
 }
 
 void ContextPlayerImpl::set_repeating_track(bool repeating) {
+    run_on_actor_sync([this, repeating]() {
+        set_repeating_track_actor(repeating);
+    });
+}
+
+void ContextPlayerImpl::set_repeating_track_actor(bool repeating) {
+    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+    bool changed = false;
     StateChangedCallback sc_cb;
     std::vector<uint8_t> sc_bytes;
     ConnectDispatchBundle connect_bundle;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         transition_to_local_locked();
+        const auto prev = repeat_mode_;
         apply_repeat_overrides_locked(std::nullopt, repeating);
-        emit_state_locked();
+        changed = (repeat_mode_ != prev);
+        emit_state_locked(true, &snap);
         sc_cb = state_changed_callback_;
         sc_bytes = cached_state_bytes_;
         capture_connect_dispatch_locked(connect_bundle);
+    }
+    if (changed) {
+        invalidate_next_track_unlocked();
     }
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
 }
 
 bool ContextPlayerImpl::add_to_queue(const uint8_t* payload, size_t len) {
-    if (!payload || len == 0) return false;
+    EsperantoResponseError err = EsperantoResponseError::Failed;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &err]() {
+        std::string reason;
+        err = add_to_queue_actor(
+            copy.empty() ? nullptr : copy.data(), copy.size(), reason);
+    });
+    return err == EsperantoResponseError::Ok;
+}
+
+EsperantoResponseError ContextPlayerImpl::add_to_queue_actor(
+        const uint8_t* payload, size_t len, std::string& out_reason) {
+    if (!payload || len == 0) {
+        out_reason = "INVALID_ADD_TO_QUEUE_REQUEST";
+        return EsperantoResponseError::Failed;
+    }
     DecodedAddToQueueRequest req;
     if (decode_add_to_queue_request_full(payload, len, req)) {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
         QueueChangedCallback qc_cb;
         std::vector<uint8_t> qc_bytes;
         StateChangedCallback sc_cb;
@@ -6322,6 +7260,14 @@ bool ContextPlayerImpl::add_to_queue(const uint8_t* payload, size_t len) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             transition_to_local_locked();
+            if (!req.options.override_restrictions) {
+                const auto reasons = evaluate_disallow_reasons_locked(22);
+                if (!reasons.empty()) {
+                    out_reason = join_reasons(reasons);
+                    last_error_ = "ADD_TO_QUEUE_RESTRICTED";
+                    return EsperantoResponseError::Restricted;
+                }
+            }
             req.track.uid = generate_hex_track_uid_20();
             req.track.metadata["is_queued"] = "true";
             req.track.provider = "queue";
@@ -6336,26 +7282,45 @@ bool ContextPlayerImpl::add_to_queue(const uint8_t* payload, size_t len) {
             bump_queue_revision_locked();
             decorate_local_queue_locked(pending_metadata);
             emit_queue_locked();
-            emit_state_locked();
+            emit_state_locked(true, &snap);
             qc_cb = queue_changed_callback_;
             qc_bytes = cached_queue_bytes_;
             sc_cb = state_changed_callback_;
             sc_bytes = cached_state_bytes_;
             capture_connect_dispatch_locked(connect_bundle);
         }
+        invalidate_next_track_unlocked();
         dispatch_metadata_requests(pending_metadata);
         if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
         if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
         dispatch_connect_listeners(connect_bundle);
-        return true;
+        return EsperantoResponseError::Ok;
     }
-    return false;
+    out_reason = "INVALID_ADD_TO_QUEUE_REQUEST";
+    return EsperantoResponseError::Failed;
 }
 
 bool ContextPlayerImpl::set_queue(const uint8_t* payload, size_t len) {
-    if (!payload || len == 0) return false;
+    EsperantoResponseError err = EsperantoResponseError::Failed;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &err]() {
+        std::string reason;
+        err = set_queue_actor(
+            copy.empty() ? nullptr : copy.data(), copy.size(), reason);
+    });
+    return err == EsperantoResponseError::Ok;
+}
+
+EsperantoResponseError ContextPlayerImpl::set_queue_actor(
+        const uint8_t* payload, size_t len, std::string& out_reason) {
+    if (!payload || len == 0) {
+        out_reason = "INVALID_SET_QUEUE_REQUEST";
+        return EsperantoResponseError::Failed;
+    }
     DecodedSetQueueRequest req;
     if (decode_set_queue_request_full(payload, len, req)) {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
         QueueChangedCallback qc_cb;
         std::vector<uint8_t> qc_bytes;
         StateChangedCallback sc_cb;
@@ -6365,6 +7330,22 @@ bool ContextPlayerImpl::set_queue(const uint8_t* payload, size_t len) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             transition_to_local_locked();
+            if (!req.options.override_restrictions) {
+                const auto reasons = evaluate_disallow_reasons_locked(11);
+                if (!reasons.empty()) {
+                    out_reason = join_reasons(reasons);
+                    last_error_ = "SET_QUEUE_RESTRICTED";
+                    return EsperantoResponseError::Restricted;
+                }
+            }
+            if (req.has_queue_revision && req.queue_revision != queue_revision_) {
+                LOGW("ContextPlayerImpl.setQueue rejected stale revision=%llu current=%llu",
+                     static_cast<unsigned long long>(req.queue_revision),
+                     static_cast<unsigned long long>(queue_revision_));
+                out_reason = "QUEUE_REVISION_MISMATCH";
+                last_error_ = "QUEUE_REVISION_MISMATCH";
+                return EsperantoResponseError::Failed;
+            }
             user_queue_.clear();
             std::vector<context_view::Entry> remaining_context;
             for (auto& t : req.next_tracks) {
@@ -6401,26 +7382,45 @@ bool ContextPlayerImpl::set_queue(const uint8_t* payload, size_t len) {
             bump_queue_revision_locked();
             decorate_local_queue_locked(pending_metadata);
             emit_queue_locked();
-            emit_state_locked();
+            emit_state_locked(true, &snap);
             qc_cb = queue_changed_callback_;
             qc_bytes = cached_queue_bytes_;
             sc_cb = state_changed_callback_;
             sc_bytes = cached_state_bytes_;
             capture_connect_dispatch_locked(connect_bundle);
         }
+        invalidate_next_track_unlocked();
         dispatch_metadata_requests(pending_metadata);
         if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
         if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
         dispatch_connect_listeners(connect_bundle);
-        return true;
+        return EsperantoResponseError::Ok;
     }
-    return false;
+    out_reason = "INVALID_SET_QUEUE_REQUEST";
+    return EsperantoResponseError::Failed;
 }
 
 bool ContextPlayerImpl::play_as_next_in_queue(const uint8_t* payload, size_t len) {
-    if (!payload || len == 0) return false;
+    EsperantoResponseError err = EsperantoResponseError::Failed;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &err]() {
+        std::string reason;
+        err = play_as_next_in_queue_actor(
+            copy.empty() ? nullptr : copy.data(), copy.size(), reason);
+    });
+    return err == EsperantoResponseError::Ok;
+}
+
+EsperantoResponseError ContextPlayerImpl::play_as_next_in_queue_actor(
+        const uint8_t* payload, size_t len, std::string& out_reason) {
+    if (!payload || len == 0) {
+        out_reason = "INVALID_PLAY_AS_NEXT_REQUEST";
+        return EsperantoResponseError::Failed;
+    }
     DecodedPlayAsNextRequest req;
     if (decode_play_as_next_request_full(payload, len, req)) {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
         QueueChangedCallback qc_cb;
         std::vector<uint8_t> qc_bytes;
         StateChangedCallback sc_cb;
@@ -6430,6 +7430,14 @@ bool ContextPlayerImpl::play_as_next_in_queue(const uint8_t* payload, size_t len
         {
             std::lock_guard<std::mutex> lock(mutex_);
             transition_to_local_locked();
+            if (!req.options.override_restrictions) {
+                const auto reasons = evaluate_disallow_reasons_locked(26);
+                if (!reasons.empty()) {
+                    out_reason = join_reasons(reasons);
+                    last_error_ = "PLAY_AS_NEXT_RESTRICTED";
+                    return EsperantoResponseError::Restricted;
+                }
+            }
             for (auto& t : req.tracks) {
                 t.uid = generate_hex_track_uid_20();
                 t.metadata["is_queued"] = "true";
@@ -6446,25 +7454,36 @@ bool ContextPlayerImpl::play_as_next_in_queue(const uint8_t* payload, size_t len
             bump_queue_revision_locked();
             decorate_local_queue_locked(pending_metadata);
             emit_queue_locked();
-            emit_state_locked();
+            emit_state_locked(true, &snap);
             qc_cb = queue_changed_callback_;
             qc_bytes = cached_queue_bytes_;
             sc_cb = state_changed_callback_;
             sc_bytes = cached_state_bytes_;
             capture_connect_dispatch_locked(connect_bundle);
         }
+        invalidate_next_track_unlocked();
         dispatch_metadata_requests(pending_metadata);
         if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
         if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
         dispatch_connect_listeners(connect_bundle);
-        return true;
+        return EsperantoResponseError::Ok;
     }
-    return false;
+    out_reason = "INVALID_PLAY_AS_NEXT_REQUEST";
+    return EsperantoResponseError::Failed;
 }
 
 bool ContextPlayerImpl::stop() {
+    EsperantoResponseError err = EsperantoResponseError::Failed;
+    run_on_actor_sync([this, &err]() {
+        std::string reason;
+        err = stop_actor(reason);
+    });
+    return err == EsperantoResponseError::Ok;
+}
+
+EsperantoResponseError ContextPlayerImpl::stop_actor(std::string& out_reason) {
     std::shared_ptr<rendering::TrackPlayer> tp;
-    uint64_t sync_token = 0;
+    uint64_t cmd_seq = 0;
     bool is_remote_mirrored = false;
     StateChangedCallback sc_cb;
     QueueChangedCallback qc_cb;
@@ -6474,15 +7493,9 @@ bool ContextPlayerImpl::stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (origin_ == PlaybackOrigin::kRemoteMirrored) {
-            // 1:1 with liborbit ConnectProxyPlayer (&not_playing_locally @ 0xdaa08c):
-            // Local/delayed stop while mirroring a remote device must NOT wipe origin_ or
-            // emit local idle state over active remote playback.
             is_remote_mirrored = true;
             tp = track_player_;
-            if (tp) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
-            }
+            cmd_seq = ++command_seq_;
         } else {
             transition_to_local_locked();
             tp = track_player_;
@@ -6495,12 +7508,7 @@ bool ContextPlayerImpl::stop() {
             explicit_prev_tracks_.reset();
             context_processor_.clear();
             context_processor_.set_shuffling(shuffling_);
-            if (tp) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
-            } else {
-                pending_player_sync_token_ = 0;
-            }
+            cmd_seq = ++command_seq_;
             context_uri_.clear();
             context_url_.clear();
             context_metadata_.clear();
@@ -6526,32 +7534,44 @@ bool ContextPlayerImpl::stop() {
     }
     if (is_remote_mirrored) {
         if (tp) {
+            tp->setCommandSequence(cmd_seq);
             tp->stop(rendering::StopReason::ExplicitStop);
-            clear_pending_player_sync(sync_token);
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             playback_phase_ = SessionPlaybackPhase::Idle;
         }
+        out_reason = "not_playing_locally";
         PLAYER_REMOTE_LOGI("stop(): ignoring while origin=kRemoteMirrored (not_playing_locally)");
-        return false;
+        return EsperantoResponseError::Ignoring;
     }
     {
         std::lock_guard<std::mutex> slock(sleep_timer_mutex_);
+        sleep_timer_mirror_ = SleepTimerState{};
         ++sleep_timer_epoch_;
     }
     sleep_timer_cv_.notify_all();
     if (tp) {
+        tp->setCommandSequence(cmd_seq);
         tp->stop(rendering::StopReason::ExplicitStop);
-        clear_pending_player_sync(sync_token);
     }
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
-    return true;
+    return EsperantoResponseError::Ok;
 }
 
 bool ContextPlayerImpl::prepare_play(const uint8_t* payload, size_t len) {
+    bool ok = false;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &ok]() {
+        ok = prepare_play_actor(copy.empty() ? nullptr : copy.data(), copy.size());
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::prepare_play_actor(const uint8_t* payload, size_t len) {
     if (!payload || len == 0) return false;
     DecodedPreparePlay parsed;
     if (!parse_prepare_play_request(payload, len, parsed)) {
@@ -6572,7 +7592,7 @@ bool ContextPlayerImpl::prepare_play(const uint8_t* payload, size_t len) {
     std::optional<rendering::VideoStartContext> video_start_ctx;
     std::optional<context_view::Entry> track_to_prepare;
     bool should_stop_player = false;
-    uint64_t sync_token = 0;
+    uint64_t cmd_seq = 0;
     StateChangedCallback sc_cb;
     QueueChangedCallback qc_cb;
     std::vector<uint8_t> sc_bytes, qc_bytes;
@@ -6582,6 +7602,7 @@ bool ContextPlayerImpl::prepare_play(const uint8_t* payload, size_t len) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         transition_to_local_locked();
+        last_error_.clear();
         tp = track_player_;
         context_uri_ = parsed.context_uri;
         context_url_ = parsed.context_url;
@@ -6637,10 +7658,7 @@ bool ContextPlayerImpl::prepare_play(const uint8_t* payload, size_t len) {
                 const int64_t d = std::strtoll(dur_it->second.c_str(), &end, 10);
                 if (end != dur_it->second.c_str() && d > 0) duration_ms_ = d;
             }
-            if (tp) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
-            }
+            cmd_seq = ++command_seq_;
         } else {
             current_track_.reset();
             explicit_prev_tracks_.reset();
@@ -6650,10 +7668,7 @@ bool ContextPlayerImpl::prepare_play(const uint8_t* payload, size_t len) {
             duration_ms_ = 0;
             decorate_local_queue_locked(pending_metadata);
             should_stop_player = true;
-            if (tp) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
-            }
+            cmd_seq = ++command_seq_;
         }
 
         LOGI("ContextPlayerImpl.preparePlay: context_uri=%s (ready to play)", context_uri_.c_str());
@@ -6670,8 +7685,8 @@ bool ContextPlayerImpl::prepare_play(const uint8_t* payload, size_t len) {
     dispatch_metadata_requests(pending_metadata);
 
     if (tp && should_stop_player) {
+        tp->setCommandSequence(cmd_seq);
         tp->stop(rendering::StopReason::ContextEnded);
-        clear_pending_player_sync(sync_token);
     }
 
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
@@ -6679,29 +7694,85 @@ bool ContextPlayerImpl::prepare_play(const uint8_t* payload, size_t len) {
     dispatch_connect_listeners(connect_bundle);
 
     if (tp && track_to_prepare.has_value()) {
+        tp->setCommandSequence(cmd_seq);
         if (cosmos && video_start_ctx.has_value()) {
             cosmos->setNextStartContext(std::move(*video_start_ctx));
         }
         tp->start(*track_to_prepare, rendering::StartReason::PreparePlay, seek_to_ms, true);
-        clear_pending_player_sync(sync_token);
     }
     return true;
 }
 
 bool ContextPlayerImpl::play_prepared(const uint8_t* payload, size_t len) {
-    if (payload && len > 0) {
-        LOGI("ContextPlayerImpl.playPrepared: payload_len=%zu", len);
+    EsperantoResponseError err = EsperantoResponseError::Failed;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &err]() {
+        std::string reason;
+        err = play_prepared_actor(
+            copy.empty() ? nullptr : copy.data(), copy.size(), reason);
+    });
+    return err == EsperantoResponseError::Ok;
+}
+
+EsperantoResponseError ContextPlayerImpl::play_prepared_actor(
+        const uint8_t* payload, size_t len, std::string& out_reason) {
+    DecodedPlayPreparedRequest req;
+    if (payload != nullptr && len > 0 && !decode_play_prepared_request_full(payload, len, req)) {
+        out_reason = "INVALID_PLAY_PREPARED_REQUEST";
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_error_ = out_reason;
+        return EsperantoResponseError::Failed;
     }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!req.session_id.empty() && !session_id_.empty() && req.session_id != session_id_) {
+            LOGW("ContextPlayerImpl.playPrepared session mismatch: incoming=%s active=%s",
+                 req.session_id.c_str(), session_id_.c_str());
+            out_reason = "SESSION_MISMATCH";
+            last_error_ = out_reason;
+            return EsperantoResponseError::Failed;
+        }
+        if (session_id_.empty() && !current_track_.has_value()) {
+            out_reason = "NO_PREPARED_SESSION";
+            last_error_ = out_reason;
+            return EsperantoResponseError::Failed;
+        }
+        if (req.play_options.playback_speed.has_value() && *req.play_options.playback_speed > 0.0) {
+            playback_speed_ = *req.play_options.playback_speed;
+        }
+        if (!req.logging_params.interaction_ids.empty()) {
+            session_interaction_id_ = req.logging_params.interaction_ids.front();
+        }
+        if (!req.logging_params.page_instance_ids.empty()) {
+            session_page_instance_id_ = req.logging_params.page_instance_ids.front();
+        }
+    }
+
     LOGI("ContextPlayerImpl.playPrepared");
-    return resume();
+    const bool ok = resume_actor(out_reason);
+    return ok ? EsperantoResponseError::Ok : EsperantoResponseError::Failed;
 }
 
 bool ContextPlayerImpl::update_context(const uint8_t* payload, size_t len) {
+    bool ok = false;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &ok]() {
+        ok = update_context_actor(copy.empty() ? nullptr : copy.data(), copy.size());
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::update_context_actor(const uint8_t* payload, size_t len) {
     if (!payload || len == 0) return false;
     DecodedPreparePlay parsed;
     if (decode_context_submessage(payload, len, parsed) &&
         (!parsed.context_uri.empty() || !parsed.context_url.empty() ||
          !parsed.tracks.empty() || !parsed.context_metadata.empty())) {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+        bool tracks_updated = false;
         StateChangedCallback sc_cb;
         QueueChangedCallback qc_cb;
         std::vector<uint8_t> sc_bytes, qc_bytes;
@@ -6716,6 +7787,7 @@ bool ContextPlayerImpl::update_context(const uint8_t* payload, size_t len) {
                 context_metadata_[k] = v;
             }
             if (!parsed.tracks.empty()) {
+                tracks_updated = true;
                 context_processor_.set_context(
                     context_uri_,
                     parsed.page_url,
@@ -6725,13 +7797,16 @@ bool ContextPlayerImpl::update_context(const uint8_t* payload, size_t len) {
             }
             bump_queue_revision_locked();
             decorate_local_queue_locked(pending_metadata);
-            emit_state_locked();
+            emit_state_locked(true, &snap);
             emit_queue_locked();
             sc_cb = state_changed_callback_;
             qc_cb = queue_changed_callback_;
             sc_bytes = cached_state_bytes_;
             qc_bytes = cached_queue_bytes_;
             capture_connect_dispatch_locked(connect_bundle);
+        }
+        if (tracks_updated) {
+            invalidate_next_track_unlocked();
         }
         dispatch_metadata_requests(pending_metadata);
         if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
@@ -6743,9 +7818,20 @@ bool ContextPlayerImpl::update_context(const uint8_t* payload, size_t len) {
 }
 
 bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
+    bool ok = false;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &ok]() {
+        ok = update_track_actor(copy.empty() ? nullptr : copy.data(), copy.size());
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::update_track_actor(const uint8_t* payload, size_t len) {
     if (!payload || len == 0) return false;
     context_view::Entry entry;
     if (decode_track_or_provided_track(payload, len, entry)) {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
         std::shared_ptr<rendering::TrackPlayer> tp;
         std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
         std::optional<rendering::VideoStartContext> video_start_ctx;
@@ -6753,7 +7839,7 @@ bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
         int64_t handover_pos_ms = 0;
         bool handover_paused = false;
         bool should_handover = false;
-        uint64_t sync_token = 0;
+        uint64_t cmd_seq = 0;
         StateChangedCallback sc_cb;
         QueueChangedCallback qc_cb;
         std::vector<uint8_t> sc_bytes;
@@ -6829,9 +7915,9 @@ bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
                         playback_phase_ != SessionPlaybackPhase::Halted) {
                         tp = track_player_;
                         cosmos = cosmos_track_player_;
-                        if (tp && pending_player_sync_token_ == 0) {
-                            const int64_t live_pos = tp->getPosition();
-                            if (live_pos >= 0) position_ms_ = live_pos;
+                        if (snap.has_track && current_track_.has_value() &&
+                            snap.track->uri == current_track_->uri && snap.state.position_ms >= 0) {
+                            position_ms_ = snap.state.position_ms;
                         }
                         handover_pos_ms = position_ms_ > 0 ? position_ms_ : 0;
                         handover_paused = is_phase_paused(playback_phase_);
@@ -6841,10 +7927,7 @@ bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
                         handover_track = *current_track_;
                         video_start_ctx = build_video_start_context_locked(handover_track);
                         should_handover = true;
-                        if (tp) {
-                            sync_token = ++next_player_sync_token_;
-                            pending_player_sync_token_ = sync_token;
-                        }
+                        cmd_seq = ++command_seq_;
                     }
                 }
                 updated = true;
@@ -6868,7 +7951,7 @@ bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
 
             if (updated && origin_ == PlaybackOrigin::kLocal) {
                 bump_queue_revision_locked();
-                emit_state_locked(!should_handover);
+                emit_state_locked(!should_handover, &snap);
                 emit_queue_locked();
                 sc_cb = state_changed_callback_;
                 qc_cb = queue_changed_callback_;
@@ -6881,11 +7964,11 @@ bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
         if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
         dispatch_connect_listeners(connect_bundle);
         if (should_handover && tp) {
+            tp->setCommandSequence(cmd_seq);
             if (cosmos && video_start_ctx.has_value()) {
                 cosmos->setNextStartContext(std::move(*video_start_ctx));
             }
             tp->start(handover_track, rendering::StartReason::PlayCommand, handover_pos_ms, handover_paused);
-            clear_pending_player_sync(sync_token);
         }
         return true;
     }
@@ -6893,10 +7976,21 @@ bool ContextPlayerImpl::update_track(const uint8_t* payload, size_t len) {
 }
 
 bool ContextPlayerImpl::update_page(const uint8_t* payload, size_t len) {
+    bool ok = false;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &ok]() {
+        ok = update_page_actor(copy.empty() ? nullptr : copy.data(), copy.size());
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::update_page_actor(const uint8_t* payload, size_t len) {
     if (!payload || len == 0) return false;
     std::string page_url, next_page_url;
     std::vector<context_view::Entry> tracks;
     if (decode_context_page(payload, len, page_url, next_page_url, tracks)) {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
         StateChangedCallback sc_cb;
         QueueChangedCallback qc_cb;
         std::vector<uint8_t> sc_bytes;
@@ -6910,7 +8004,7 @@ bool ContextPlayerImpl::update_page(const uint8_t* payload, size_t len) {
             bump_queue_revision_locked();
             if (origin_ == PlaybackOrigin::kLocal) {
                 decorate_local_queue_locked(pending_metadata);
-                emit_state_locked();
+                emit_state_locked(true, &snap);
                 emit_queue_locked();
                 sc_cb = state_changed_callback_;
                 qc_cb = queue_changed_callback_;
@@ -6919,6 +8013,7 @@ bool ContextPlayerImpl::update_page(const uint8_t* payload, size_t len) {
                 capture_connect_dispatch_locked(connect_bundle);
             }
         }
+        invalidate_next_track_unlocked();
         dispatch_metadata_requests(pending_metadata);
         if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
         if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
@@ -6929,9 +8024,20 @@ bool ContextPlayerImpl::update_page(const uint8_t* payload, size_t len) {
 }
 
 bool ContextPlayerImpl::update_view_uri(const uint8_t* payload, size_t len) {
+    bool ok = false;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &ok]() {
+        ok = update_view_uri_actor(copy.empty() ? nullptr : copy.data(), copy.size());
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::update_view_uri_actor(const uint8_t* payload, size_t len) {
     if (!payload || len == 0) return false;
     std::string uri;
     if (decode_single_string(payload, len, uri)) {
+        const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
         StateChangedCallback sc_cb;
         std::vector<uint8_t> sc_bytes;
         ConnectDispatchBundle connect_bundle;
@@ -6939,7 +8045,7 @@ bool ContextPlayerImpl::update_view_uri(const uint8_t* payload, size_t len) {
             std::lock_guard<std::mutex> lock(mutex_);
             view_uri_ = uri;
             if (origin_ == PlaybackOrigin::kLocal) {
-                emit_state_locked();
+                emit_state_locked(true, &snap);
                 sc_cb = state_changed_callback_;
                 sc_bytes = cached_state_bytes_;
                 capture_connect_dispatch_locked(connect_bundle);
@@ -6963,7 +8069,6 @@ bool ContextPlayerImpl::apply_signal_value(
         signal_id.c_str(),
         parameters.empty() ? 0 : 1);
 
-    // Handle well-known playback control signals cleanly while recording signal metadata.
     if (signal_id == "pause" || signal_id == "interrupt" || signal_id == "fade-out") {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -6975,7 +8080,8 @@ bool ContextPlayerImpl::apply_signal_value(
                 signals_.push_back(signal_id);
             }
         }
-        return pause();
+        std::string reason;
+        return pause_actor(reason) == EsperantoResponseError::Ok;
     }
     if (signal_id == "resume") {
         {
@@ -6988,7 +8094,8 @@ bool ContextPlayerImpl::apply_signal_value(
                 signals_.push_back(signal_id);
             }
         }
-        return resume();
+        std::string reason;
+        return resume_actor(reason);
     }
     if (signal_id == "switch-to-video") {
         return handle_video_switch_signal(true);
@@ -6997,6 +8104,7 @@ bool ContextPlayerImpl::apply_signal_value(
         return handle_video_switch_signal(false);
     }
 
+    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
     StateChangedCallback sc_cb;
     std::vector<uint8_t> sc_bytes;
     ConnectDispatchBundle connect_bundle;
@@ -7012,7 +8120,7 @@ bool ContextPlayerImpl::apply_signal_value(
         if (!parameters.empty()) {
             context_metadata_["signal." + signal_id] = parameters;
         }
-        emit_state_locked();
+        emit_state_locked(true, &snap);
         sc_cb = state_changed_callback_;
         sc_bytes = cached_state_bytes_;
         capture_connect_dispatch_locked(connect_bundle);
@@ -7023,6 +8131,16 @@ bool ContextPlayerImpl::apply_signal_value(
 }
 
 bool ContextPlayerImpl::signal(const uint8_t* payload, size_t len) {
+    bool ok = false;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &ok]() {
+        ok = signal_actor(copy.empty() ? nullptr : copy.data(), copy.size());
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::signal_actor(const uint8_t* payload, size_t len) {
     if (!payload || len == 0) return false;
     DecodedSignalRequest req;
     if (!decode_signal_request_full(payload, len, req)) {
@@ -7032,6 +8150,16 @@ bool ContextPlayerImpl::signal(const uint8_t* payload, size_t len) {
 }
 
 bool ContextPlayerImpl::set_sleep_timer(const uint8_t* payload, size_t len) {
+    bool ok = false;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &ok]() {
+        ok = set_sleep_timer_actor(copy.empty() ? nullptr : copy.data(), copy.size());
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::set_sleep_timer_actor(const uint8_t* payload, size_t len) {
     if (!payload || len == 0) return false;
     DecodedSleepTimerRequest req;
     if (!decode_set_sleep_timer_request_full(payload, len, req)) {
@@ -7073,6 +8201,16 @@ bool ContextPlayerImpl::set_sleep_timer(const uint8_t* payload, size_t len) {
 }
 
 bool ContextPlayerImpl::delete_session(const uint8_t* payload, size_t len) {
+    bool ok = false;
+    std::vector<uint8_t> copy;
+    if (payload && len > 0) copy.assign(payload, payload + len);
+    run_on_actor_sync([this, &copy, &ok]() {
+        ok = delete_session_actor(copy.empty() ? nullptr : copy.data(), copy.size());
+    });
+    return ok;
+}
+
+bool ContextPlayerImpl::delete_session_actor(const uint8_t* payload, size_t len) {
     std::string target_session_id;
     if (!decode_delete_session_request(payload, len, target_session_id)) {
         LOGW("ContextPlayerImpl.deleteSession rejected malformed payload len=%zu", len);
@@ -7080,7 +8218,7 @@ bool ContextPlayerImpl::delete_session(const uint8_t* payload, size_t len) {
     }
 
     std::shared_ptr<rendering::TrackPlayer> tp;
-    uint64_t sync_token = 0;
+    uint64_t cmd_seq = 0;
     StateChangedCallback sc_cb;
     QueueChangedCallback qc_cb;
     std::vector<uint8_t> sc_bytes;
@@ -7088,6 +8226,11 @@ bool ContextPlayerImpl::delete_session(const uint8_t* payload, size_t len) {
     ConnectDispatchBundle connect_bundle;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!target_session_id.empty() && target_session_id != session_id_) {
+            LOGI("ContextPlayerImpl.deleteSession ignoring mismatched target=%s current=%s",
+                 target_session_id.c_str(), session_id_.c_str());
+            return true;
+        }
         transition_to_local_locked();
         if (!target_session_id.empty()) {
             LOGI("ContextPlayerImpl.deleteSession target=%s current=%s",
@@ -7115,12 +8258,7 @@ bool ContextPlayerImpl::delete_session(const uint8_t* payload, size_t len) {
         explicit_prev_tracks_.reset();
         context_processor_.clear();
         context_processor_.set_shuffling(shuffling_);
-        if (tp) {
-            sync_token = ++next_player_sync_token_;
-            pending_player_sync_token_ = sync_token;
-        } else {
-            pending_player_sync_token_ = 0;
-        }
+        cmd_seq = ++command_seq_;
         context_uri_.clear();
         context_url_.clear();
         context_metadata_.clear();
@@ -7136,13 +8274,14 @@ bool ContextPlayerImpl::delete_session(const uint8_t* payload, size_t len) {
     }
     {
         std::lock_guard<std::mutex> slock(sleep_timer_mutex_);
+        sleep_timer_mirror_ = SleepTimerState{};
         ++sleep_timer_epoch_;
     }
     sleep_timer_cv_.notify_all();
 
     if (tp) {
+        tp->setCommandSequence(cmd_seq);
         tp->stop(rendering::StopReason::SessionDeleted);
-        clear_pending_player_sync(sync_token);
     }
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
@@ -7177,79 +8316,25 @@ std::string ContextPlayerImpl::get_error() const {
     return last_error_;
 }
 
-void ContextPlayerImpl::clear_pending_player_sync(uint64_t sync_token) {
-    if (sync_token == 0) {
-        return;
-    }
-    StateChangedCallback sc_cb;
-    std::vector<uint8_t> sc_bytes;
-    ConnectDispatchBundle connect_bundle;
-    bool should_emit = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (pending_player_sync_token_ != sync_token) {
-            return;
+void ContextPlayerImpl::update_position_and_duration_locked(
+        bool sync_position,
+        const TrackPlayerSnapshot* player_snap) {
+    if (player_snap != nullptr && player_snap->has_track && current_track_.has_value()) {
+        const auto& tp_track = *player_snap->track;
+        bool player_matches_current = false;
+        if (tp_track.uri == current_track_->uri) {
+            player_matches_current =
+                tp_track.uid.empty() || current_track_->uid.empty() ||
+                tp_track.uid == current_track_->uid;
         }
-        pending_player_sync_token_ = 0;
-        if (origin_ == PlaybackOrigin::kRemoteMirrored) {
-            return;
-        }
-
-        if (track_player_ && current_track_.has_value()) {
-            const auto tp_track = track_player_->getCurrentTrack();
-            const bool player_matches_current =
-                tp_track.has_value() &&
-                tp_track->uri == current_track_->uri &&
-                (tp_track->uid.empty() || current_track_->uid.empty() ||
-                 tp_track->uid == current_track_->uid);
-            if (player_matches_current) {
-                const rendering::TrackPlayerState tp_state = track_player_->getState();
-                const bool should_reconcile =
-                    (is_phase_buffering(playback_phase_) &&
-                     tp_state.phase == rendering::TrackPlayerPhase::Playing) ||
-                    tp_state.phase == rendering::TrackPlayerPhase::Faulted;
-                if (should_reconcile) {
-                    const SessionPlaybackPhase mapped =
-                        map_track_player_state_to_phase(tp_state);
-                    if (tp_state.duration_ms > 0 && duration_ms_ <= 0) {
-                        duration_ms_ = tp_state.duration_ms;
-                    }
-                    if (mapped != playback_phase_) {
-                        playback_phase_ = mapped;
-                        emit_state_locked(false);
-                        sc_cb = state_changed_callback_;
-                        sc_bytes = cached_state_bytes_;
-                        capture_connect_dispatch_locked(connect_bundle);
-                        should_emit = true;
-                    }
-                }
+        if (player_matches_current) {
+            if (sync_position && player_snap->state.position_ms >= 0) {
+                position_ms_ = player_snap->state.position_ms;
+            }
+            if (player_snap->state.duration_ms > 0) {
+                duration_ms_ = player_snap->state.duration_ms;
             }
         }
-    }
-    if (should_emit) {
-        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-        dispatch_connect_listeners(connect_bundle);
-    }
-}
-
-void ContextPlayerImpl::update_position_and_duration_locked(bool sync_position) {
-    bool player_matches_current = false;
-    if (track_player_ && current_track_.has_value()) {
-        const auto tp_track = track_player_->getCurrentTrack();
-        if (tp_track.has_value() && tp_track->uri == current_track_->uri) {
-            player_matches_current =
-                tp_track->uid.empty() || current_track_->uid.empty() ||
-                tp_track->uid == current_track_->uid;
-        }
-    }
-
-    if (player_matches_current) {
-        if (sync_position && pending_player_sync_token_ == 0) {
-            const int64_t player_pos = track_player_->getPosition();
-            if (player_pos >= 0) position_ms_ = player_pos;
-        }
-        const int64_t player_dur = track_player_->getDuration();
-        if (player_dur > 0) duration_ms_ = player_dur;
     }
     if (duration_ms_ <= 0 && current_track_.has_value()) {
         auto it = current_track_->metadata.find("duration");
@@ -7267,7 +8352,9 @@ void ContextPlayerImpl::update_position_and_duration_locked(bool sync_position) 
     }
 }
 
-void ContextPlayerImpl::emit_state_locked(bool sync_player_position) {
+void ContextPlayerImpl::emit_state_locked(
+        bool sync_player_position,
+        const TrackPlayerSnapshot* player_snap) {
     const int64_t now_ms = get_current_timestamp_ms();
 
     if (origin_ == PlaybackOrigin::kRemoteMirrored) {
@@ -7357,7 +8444,7 @@ void ContextPlayerImpl::emit_state_locked(bool sync_player_position) {
         return;
     }
 
-    update_position_and_duration_locked(sync_player_position);
+    update_position_and_duration_locked(sync_player_position, player_snap);
 
     const auto next_tracks = context_processor_.get_next_tracks(1);
     const bool has_next = !next_tracks.empty();
@@ -7430,6 +8517,9 @@ void ContextPlayerImpl::emit_state_locked(bool sync_player_position) {
     data.page_index = 0;
     data.track_index = context_processor_.get_current_index();
     data.queue_revision = queue_revision_;
+    const PlaybackQualityData resolved_quality =
+        playback_quality_provider_ ? playback_quality_provider_() : PlaybackQualityData{};
+    data.playback_quality = resolved_quality;
 
     cached_state_bytes_ = StateEmitter::encode_player_state(data);
     if (!playback_id_.empty()) {
@@ -7519,6 +8609,7 @@ void ContextPlayerImpl::emit_state_locked(bool sync_player_position) {
     latest_connect_snapshot_.modes = modes_;
     latest_connect_snapshot_.signals = std::move(effective_signals);
     latest_connect_snapshot_.sleep_timer = sleep_timer_;
+    latest_connect_snapshot_.playback_quality = resolved_quality;
     latest_connect_snapshot_.has_player_state =
         !context_uri_.empty() || !context_url_.empty() || current_track_.has_value();
 }
@@ -7746,7 +8837,8 @@ bool ContextPlayerImpl::handle_connect_transfer_command(
     std::shared_ptr<rendering::CosmosTrackPlayer> cosmos;
     std::optional<rendering::VideoStartContext> video_start_ctx;
     context_view::Entry track_to_play;
-    uint64_t sync_token = 0;
+    uint64_t cmd_seq = 0;
+    bool result_ok = false;
     StateChangedCallback sc_cb;
     QueueChangedCallback qc_cb;
     std::vector<uint8_t> sc_bytes, qc_bytes;
@@ -7754,8 +8846,9 @@ bool ContextPlayerImpl::handle_connect_transfer_command(
     std::vector<PendingMetadataRequest> pending_metadata;
     bool update_sleep_timer_thread = false;
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
+    run_on_actor_sync([&]() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
         transition_to_local_locked();
         last_command_sent_by_device_id_ = effective_sender;
         last_command_message_id_ = message_id;
@@ -7864,10 +8957,7 @@ bool ContextPlayerImpl::handle_connect_transfer_command(
             tp = track_player_;
             cosmos = cosmos_track_player_;
             video_start_ctx = build_video_start_context_locked(track_to_play);
-            if (tp) {
-                sync_token = ++next_player_sync_token_;
-                pending_player_sync_token_ = sync_token;
-            }
+            cmd_seq = ++command_seq_;
         } else {
             current_track_.reset();
             explicit_prev_tracks_.reset();
@@ -7885,48 +8975,51 @@ bool ContextPlayerImpl::handle_connect_transfer_command(
         sc_bytes = cached_state_bytes_;
         qc_bytes = cached_queue_bytes_;
         capture_connect_dispatch_locked(connect_bundle);
-    }
-
-    dispatch_metadata_requests(pending_metadata);
-
-    if (update_sleep_timer_thread) {
-        SleepTimerState st_copy;
-        {
-            std::lock_guard<std::mutex> plock(mutex_);
-            st_copy = sleep_timer_;
         }
-        {
-            std::lock_guard<std::mutex> slock(sleep_timer_mutex_);
-            ++sleep_timer_epoch_;
-            if (st_copy.mode == SleepTimerMode::kDuration && st_copy.expires_at_ms > 0) {
-                ensure_sleep_timer_thread_locked();
+
+        dispatch_metadata_requests(pending_metadata);
+
+        if (update_sleep_timer_thread) {
+            SleepTimerState st_copy;
+            {
+                std::lock_guard<std::mutex> plock(mutex_);
+                st_copy = sleep_timer_;
             }
+            {
+                std::lock_guard<std::mutex> slock(sleep_timer_mutex_);
+                sleep_timer_mirror_ = st_copy;
+                ++sleep_timer_epoch_;
+                if (st_copy.mode == SleepTimerMode::kDuration && st_copy.expires_at_ms > 0) {
+                    ensure_sleep_timer_thread_locked();
+                }
+            }
+            sleep_timer_cv_.notify_all();
         }
-        sleep_timer_cv_.notify_all();
-    }
 
-    PLAYER_REMOTE_LOGI(
-        "Connect transfer applied: uri=%s track=%s pos=%lldms paused=%d queue=%zu from=%s alias=%u",
-        ctx_uri.c_str(),
-        track_to_play.uri.c_str(),
-        static_cast<long long>(seek_pos_ms),
-        start_paused ? 1 : 0,
-        ts.queue.tracks.size(),
-        effective_sender.c_str(),
-        target_alias_id);
+        PLAYER_REMOTE_LOGI(
+            "Connect transfer applied: uri=%s track=%s pos=%lldms paused=%d queue=%zu from=%s alias=%u",
+            ctx_uri.c_str(),
+            track_to_play.uri.c_str(),
+            static_cast<long long>(seek_pos_ms),
+            start_paused ? 1 : 0,
+            ts.queue.tracks.size(),
+            effective_sender.c_str(),
+            target_alias_id);
 
-    if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-    if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
-    dispatch_connect_listeners(connect_bundle);
-    if (tp && !track_to_play.uri.empty()) {
-        tp->setPlaybackSpeed(transfer_speed);
-        if (cosmos && video_start_ctx.has_value()) {
-            cosmos->setNextStartContext(std::move(*video_start_ctx));
+        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+        if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+        dispatch_connect_listeners(connect_bundle);
+        if (tp && !track_to_play.uri.empty()) {
+            tp->setCommandSequence(cmd_seq);
+            tp->setPlaybackSpeed(transfer_speed);
+            if (cosmos && video_start_ctx.has_value()) {
+                cosmos->setNextStartContext(std::move(*video_start_ctx));
+            }
+            tp->start(track_to_play, rendering::StartReason::PlayCommand, seek_pos_ms, start_paused);
         }
-        tp->start(track_to_play, rendering::StartReason::PlayCommand, seek_pos_ms, start_paused);
-        clear_pending_player_sync(sync_token);
-    }
-    return !track_to_play.uri.empty();
+        result_ok = !track_to_play.uri.empty();
+    });
+    return result_ok;
 }
 
 bool ContextPlayerImpl::apply_connect_remote_command(
@@ -7980,9 +9073,18 @@ bool ContextPlayerImpl::apply_connect_remote_command(
         }
     };
 
-    auto record_command_meta = [&]() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        record_command_meta_locked();
+    auto run_actor_with_meta = [&](std::function<bool()> fn) -> bool {
+        bool ok = false;
+        run_on_actor_sync([&]() {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                record_command_meta_locked();
+            }
+            if (fn) {
+                ok = fn();
+            }
+        });
+        return ok;
     };
 
     if (resolved_endpoint == "transfer") {
@@ -7994,16 +9096,13 @@ bool ContextPlayerImpl::apply_connect_remote_command(
             *parsed, sent_by_device_id, message_id, effective_alias_id);
     }
     if (resolved_endpoint == "pause") {
-        record_command_meta();
-        return pause();
+        return run_actor_with_meta([&]() { return pause(); });
     }
     if (resolved_endpoint == "resume") {
-        record_command_meta();
-        return resume();
+        return run_actor_with_meta([&]() { return resume(); });
     }
     if (resolved_endpoint == "stop") {
-        record_command_meta();
-        return stop();
+        return run_actor_with_meta([&]() { return stop(); });
     }
     if (resolved_endpoint == "skip_next") {
         bool override_restrictions = false;
@@ -8019,8 +9118,9 @@ bool ContextPlayerImpl::apply_connect_remote_command(
                 }
             }
         }
-        record_command_meta();
-        return skip_next_impl(override_restrictions, target_track);
+        return run_actor_with_meta([&]() {
+            return skip_next_impl(override_restrictions, target_track);
+        });
     }
     if (resolved_endpoint == "skip_prev") {
         bool override_restrictions = false;
@@ -8043,8 +9143,9 @@ bool ContextPlayerImpl::apply_connect_remote_command(
                 }
             }
         }
-        record_command_meta();
-        return skip_prev_impl(override_restrictions, allow_seeking, target_track);
+        return run_actor_with_meta([&]() {
+            return skip_prev_impl(override_restrictions, allow_seeking, target_track);
+        });
     }
     if (resolved_endpoint == "seek_to") {
         if (!parsed.has_value()) {
@@ -8058,21 +9159,25 @@ bool ContextPlayerImpl::apply_connect_remote_command(
             return false;
         }
         int64_t target_pos = *pos;
-        if (const auto rel = parsed->get_string("relative"); rel.has_value()) {
-            if (*rel == "current") {
-                std::lock_guard<std::mutex> lock(mutex_);
-                const int64_t base =
-                    (track_player_ && pending_player_sync_token_ == 0)
-                        ? std::max<int64_t>(0, track_player_->getPosition())
-                        : position_ms_;
-                target_pos = std::max<int64_t>(0, base + target_pos);
-            } else if (*rel == "end") {
-                std::lock_guard<std::mutex> lock(mutex_);
-                target_pos = std::max<int64_t>(0, duration_ms_ + target_pos);
+        const auto rel = parsed->get_string("relative");
+        return run_actor_with_meta([&]() {
+            if (rel.has_value()) {
+                if (*rel == "current") {
+                    const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const int64_t base =
+                        (snap.has_track && current_track_.has_value() &&
+                         snap.track->uri == current_track_->uri && snap.state.position_ms >= 0)
+                            ? snap.state.position_ms
+                            : position_ms_;
+                    target_pos = std::max<int64_t>(0, base + target_pos);
+                } else if (*rel == "end") {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    target_pos = std::max<int64_t>(0, duration_ms_ + target_pos);
+                }
             }
-        }
-        record_command_meta();
-        return seek_to(target_pos);
+            return seek_to(target_pos);
+        });
     }
     if (resolved_endpoint == "set_shuffling_context") {
         if (!parsed.has_value()) {
@@ -8082,9 +9187,10 @@ bool ContextPlayerImpl::apply_connect_remote_command(
         if (!val.has_value()) {
             return false;
         }
-        record_command_meta();
-        set_shuffling_context(*val);
-        return true;
+        return run_actor_with_meta([&]() {
+            set_shuffling_context(*val);
+            return true;
+        });
     }
     if (resolved_endpoint == "set_repeating_context") {
         if (!parsed.has_value()) {
@@ -8094,9 +9200,10 @@ bool ContextPlayerImpl::apply_connect_remote_command(
         if (!val.has_value()) {
             return false;
         }
-        record_command_meta();
-        set_repeating_context(*val);
-        return true;
+        return run_actor_with_meta([&]() {
+            set_repeating_context(*val);
+            return true;
+        });
     }
     if (resolved_endpoint == "set_repeating_track") {
         if (!parsed.has_value()) {
@@ -8106,66 +9213,83 @@ bool ContextPlayerImpl::apply_connect_remote_command(
         if (!val.has_value()) {
             return false;
         }
-        record_command_meta();
-        set_repeating_track(*val);
-        return true;
+        return run_actor_with_meta([&]() {
+            set_repeating_track(*val);
+            return true;
+        });
     }
     if (resolved_endpoint == "set_options") {
         if (!parsed.has_value()) {
             return false;
         }
-        std::shared_ptr<rendering::TrackPlayer> tp;
-        std::optional<double> updated_speed;
-        StateChangedCallback sc_cb;
-        QueueChangedCallback qc_cb;
-        std::vector<uint8_t> sc_bytes, qc_bytes;
-        ConnectDispatchBundle connect_bundle;
-        std::vector<PendingMetadataRequest> pending_metadata;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            transition_to_local_locked();
-            record_command_meta_locked();
-            if (const auto sh = parsed->get_bool("shuffling_context")) {
-                const bool shuffle_changed = (shuffling_ != *sh);
-                shuffling_ = *sh;
-                context_processor_.set_shuffling(shuffling_);
-                if (shuffle_changed) {
-                    bump_queue_revision_locked();
-                    decorate_local_queue_locked(pending_metadata);
+        run_on_actor_sync([&]() {
+            const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+            std::shared_ptr<rendering::TrackPlayer> tp;
+            std::optional<double> updated_speed;
+            bool queue_or_repeat_changed = false;
+            StateChangedCallback sc_cb;
+            QueueChangedCallback qc_cb;
+            std::vector<uint8_t> sc_bytes, qc_bytes;
+            ConnectDispatchBundle connect_bundle;
+            std::vector<PendingMetadataRequest> pending_metadata;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                transition_to_local_locked();
+                record_command_meta_locked();
+                if (snap.has_track && current_track_.has_value() &&
+                    snap.track->uri == current_track_->uri && snap.state.position_ms >= 0) {
+                    position_ms_ = snap.state.position_ms;
                 }
-            }
-            apply_repeat_overrides_locked(
-                parsed->get_bool("repeating_context"),
-                parsed->get_bool("repeating_track"));
-            if (const auto spd = parsed->get_double("playback_speed");
-                spd.has_value() && *spd > 0.0) {
-                playback_speed_ = *spd;
-                updated_speed = playback_speed_;
-                tp = track_player_;
-            }
-            if (const auto* modes_obj = parsed->find("modes");
-                modes_obj != nullptr && modes_obj->is_object()) {
-                for (const auto& [mk, mv] : modes_obj->object_value) {
-                    if (mv.is_string()) {
-                        modes_[mk] = mv.string_value;
+                if (const auto sh = parsed->get_bool("shuffling_context")) {
+                    const bool shuffle_changed = (shuffling_ != *sh);
+                    shuffling_ = *sh;
+                    context_processor_.set_shuffling(shuffling_);
+                    if (shuffle_changed) {
+                        queue_or_repeat_changed = true;
+                        bump_queue_revision_locked();
+                        decorate_local_queue_locked(pending_metadata);
                     }
                 }
+                const auto prev_repeat = repeat_mode_;
+                apply_repeat_overrides_locked(
+                    parsed->get_bool("repeating_context"),
+                    parsed->get_bool("repeating_track"));
+                if (repeat_mode_ != prev_repeat) {
+                    queue_or_repeat_changed = true;
+                }
+                if (const auto spd = parsed->get_double("playback_speed");
+                    spd.has_value() && *spd > 0.0) {
+                    playback_speed_ = *spd;
+                    updated_speed = playback_speed_;
+                    tp = track_player_;
+                }
+                if (const auto* modes_obj = parsed->find("modes");
+                    modes_obj != nullptr && modes_obj->is_object()) {
+                    for (const auto& [mk, mv] : modes_obj->object_value) {
+                        if (mv.is_string()) {
+                            modes_[mk] = mv.string_value;
+                        }
+                    }
+                }
+                emit_state_locked(false, &snap);
+                emit_queue_locked();
+                sc_cb = state_changed_callback_;
+                qc_cb = queue_changed_callback_;
+                sc_bytes = cached_state_bytes_;
+                qc_bytes = cached_queue_bytes_;
+                capture_connect_dispatch_locked(connect_bundle);
             }
-            emit_state_locked();
-            emit_queue_locked();
-            sc_cb = state_changed_callback_;
-            qc_cb = queue_changed_callback_;
-            sc_bytes = cached_state_bytes_;
-            qc_bytes = cached_queue_bytes_;
-            capture_connect_dispatch_locked(connect_bundle);
-        }
-        dispatch_metadata_requests(pending_metadata);
-        if (tp && updated_speed.has_value()) {
-            tp->setPlaybackSpeed(*updated_speed);
-        }
-        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-        if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
-        dispatch_connect_listeners(connect_bundle);
+            dispatch_metadata_requests(pending_metadata);
+            if (queue_or_repeat_changed) {
+                invalidate_next_track_unlocked();
+            }
+            if (tp && updated_speed.has_value()) {
+                tp->setPlaybackSpeed(*updated_speed);
+            }
+            if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+            if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+            dispatch_connect_listeners(connect_bundle);
+        });
         return true;
     }
     if (resolved_endpoint == "add_to_queue") {
@@ -8184,30 +9308,35 @@ bool ContextPlayerImpl::apply_connect_remote_command(
         entry.metadata["is_queued"] = "true";
         entry.metadata["provider"] = "queue";
 
-        QueueChangedCallback qc_cb;
-        StateChangedCallback sc_cb;
-        std::vector<uint8_t> qc_bytes, sc_bytes;
-        ConnectDispatchBundle connect_bundle;
-        std::vector<PendingMetadataRequest> pending_metadata;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            transition_to_local_locked();
-            record_command_meta_locked();
-            user_queue_.push_back(std::move(entry));
-            bump_queue_revision_locked();
-            decorate_local_queue_locked(pending_metadata);
-            emit_queue_locked();
-            emit_state_locked();
-            qc_cb = queue_changed_callback_;
-            qc_bytes = cached_queue_bytes_;
-            sc_cb = state_changed_callback_;
-            sc_bytes = cached_state_bytes_;
-            capture_connect_dispatch_locked(connect_bundle);
-        }
-        dispatch_metadata_requests(pending_metadata);
-        if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
-        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-        dispatch_connect_listeners(connect_bundle);
+        run_on_actor_sync([&]() {
+            const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+            QueueChangedCallback qc_cb;
+            std::vector<uint8_t> qc_bytes;
+            StateChangedCallback sc_cb;
+            std::vector<uint8_t> sc_bytes;
+            ConnectDispatchBundle connect_bundle;
+            std::vector<PendingMetadataRequest> pending_metadata;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                transition_to_local_locked();
+                record_command_meta_locked();
+                user_queue_.push_back(std::move(entry));
+                bump_queue_revision_locked();
+                decorate_local_queue_locked(pending_metadata);
+                emit_queue_locked();
+                emit_state_locked(true, &snap);
+                qc_cb = queue_changed_callback_;
+                qc_bytes = cached_queue_bytes_;
+                sc_cb = state_changed_callback_;
+                sc_bytes = cached_state_bytes_;
+                capture_connect_dispatch_locked(connect_bundle);
+            }
+            invalidate_next_track_unlocked();
+            dispatch_metadata_requests(pending_metadata);
+            if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+            if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+            dispatch_connect_listeners(connect_bundle);
+        });
         return true;
     }
     if (resolved_endpoint == "set_queue") {
@@ -8244,65 +9373,70 @@ bool ContextPlayerImpl::apply_connect_remote_command(
         }
         const auto incoming_rev = parse_json_uint64_or_string(*parsed, "queue_revision");
 
-        QueueChangedCallback qc_cb;
-        StateChangedCallback sc_cb;
-        std::vector<uint8_t> qc_bytes, sc_bytes;
-        ConnectDispatchBundle connect_bundle;
-        std::vector<PendingMetadataRequest> pending_metadata;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            transition_to_local_locked();
-            record_command_meta_locked();
-            if (next_arr != nullptr && next_arr->is_array()) {
-                user_queue_.clear();
-                std::vector<context_view::Entry> remaining_context;
-                for (auto& t : next_tracks) {
-                    if (t.is_delimiter() ||
-                        ContextProcessor::is_delimiter(t.uri) ||
-                        t.is_placeholder()) {
-                        break;
+        run_on_actor_sync([&]() {
+            const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+            QueueChangedCallback qc_cb;
+            std::vector<uint8_t> qc_bytes;
+            StateChangedCallback sc_cb;
+            std::vector<uint8_t> sc_bytes;
+            ConnectDispatchBundle connect_bundle;
+            std::vector<PendingMetadataRequest> pending_metadata;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                transition_to_local_locked();
+                record_command_meta_locked();
+                if (next_arr != nullptr && next_arr->is_array()) {
+                    user_queue_.clear();
+                    std::vector<context_view::Entry> remaining_context;
+                    for (auto& t : next_tracks) {
+                        if (t.is_delimiter() ||
+                            ContextProcessor::is_delimiter(t.uri) ||
+                            t.is_placeholder()) {
+                            break;
+                        }
+                        const auto it = t.metadata.find("is_queued");
+                        if ((it != t.metadata.end() && (it->second == "true" || it->second == "True")) ||
+                            t.provider == "queue") {
+                            t.provider = "queue";
+                            t.metadata["is_queued"] = "true";
+                            t.metadata["provider"] = "queue";
+                            user_queue_.push_back(std::move(t));
+                        } else {
+                            const bool is_vault = SpotifyPlaybackPolicy::is_vault_entry(t);
+                            t.provider = is_vault
+                                             ? std::string(SpotifyPlaybackPolicy::kVaultProvider)
+                                             : "context";
+                            t.metadata["is_queued"] = "false";
+                            t.metadata["provider"] = t.provider;
+                            remaining_context.push_back(std::move(t));
+                        }
                     }
-                    const auto it = t.metadata.find("is_queued");
-                    if ((it != t.metadata.end() && (it->second == "true" || it->second == "True")) ||
-                        t.provider == "queue") {
-                        t.provider = "queue";
-                        t.metadata["is_queued"] = "true";
-                        t.metadata["provider"] = "queue";
-                        user_queue_.push_back(std::move(t));
-                    } else {
-                        const bool is_vault = SpotifyPlaybackPolicy::is_vault_entry(t);
-                        t.provider = is_vault
-                                         ? std::string(SpotifyPlaybackPolicy::kVaultProvider)
-                                         : "context";
-                        t.metadata["is_queued"] = "false";
-                        t.metadata["provider"] = t.provider;
-                        remaining_context.push_back(std::move(t));
-                    }
+                    context_processor_.set_next_tracks_slice(
+                        remaining_context, kDefaultLookaheadMaxCount);
                 }
-                context_processor_.set_next_tracks_slice(
-                    remaining_context, kDefaultLookaheadMaxCount);
+                if (has_prev_arr) {
+                    explicit_prev_tracks_ = std::move(prev_tracks);
+                }
+                if (incoming_rev.has_value() && *incoming_rev > queue_revision_) {
+                    queue_revision_ = *incoming_rev;
+                } else {
+                    bump_queue_revision_locked();
+                }
+                decorate_local_queue_locked(pending_metadata);
+                emit_queue_locked();
+                emit_state_locked(true, &snap);
+                qc_cb = queue_changed_callback_;
+                qc_bytes = cached_queue_bytes_;
+                sc_cb = state_changed_callback_;
+                sc_bytes = cached_state_bytes_;
+                capture_connect_dispatch_locked(connect_bundle);
             }
-            if (has_prev_arr) {
-                explicit_prev_tracks_ = std::move(prev_tracks);
-            }
-            if (incoming_rev.has_value() && *incoming_rev > queue_revision_) {
-                queue_revision_ = *incoming_rev;
-            } else {
-                bump_queue_revision_locked();
-            }
-            decorate_local_queue_locked(pending_metadata);
-            emit_queue_locked();
-            emit_state_locked();
-            qc_cb = queue_changed_callback_;
-            qc_bytes = cached_queue_bytes_;
-            sc_cb = state_changed_callback_;
-            sc_bytes = cached_state_bytes_;
-            capture_connect_dispatch_locked(connect_bundle);
-        }
-        dispatch_metadata_requests(pending_metadata);
-        if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
-        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-        dispatch_connect_listeners(connect_bundle);
+            invalidate_next_track_unlocked();
+            dispatch_metadata_requests(pending_metadata);
+            if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+            if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+            dispatch_connect_listeners(connect_bundle);
+        });
         return true;
     }
     if (resolved_endpoint == "play_as_next_in_queue") {
@@ -8334,30 +9468,35 @@ bool ContextPlayerImpl::apply_connect_remote_command(
             return false;
         }
 
-        QueueChangedCallback qc_cb;
-        StateChangedCallback sc_cb;
-        std::vector<uint8_t> qc_bytes, sc_bytes;
-        ConnectDispatchBundle connect_bundle;
-        std::vector<PendingMetadataRequest> pending_metadata;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            transition_to_local_locked();
-            record_command_meta_locked();
-            user_queue_.insert(user_queue_.begin(), incoming.begin(), incoming.end());
-            bump_queue_revision_locked();
-            decorate_local_queue_locked(pending_metadata);
-            emit_queue_locked();
-            emit_state_locked();
-            qc_cb = queue_changed_callback_;
-            qc_bytes = cached_queue_bytes_;
-            sc_cb = state_changed_callback_;
-            sc_bytes = cached_state_bytes_;
-            capture_connect_dispatch_locked(connect_bundle);
-        }
-        dispatch_metadata_requests(pending_metadata);
-        if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
-        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-        dispatch_connect_listeners(connect_bundle);
+        run_on_actor_sync([&]() {
+            const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+            QueueChangedCallback qc_cb;
+            std::vector<uint8_t> qc_bytes;
+            StateChangedCallback sc_cb;
+            std::vector<uint8_t> sc_bytes;
+            ConnectDispatchBundle connect_bundle;
+            std::vector<PendingMetadataRequest> pending_metadata;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                transition_to_local_locked();
+                record_command_meta_locked();
+                user_queue_.insert(user_queue_.begin(), incoming.begin(), incoming.end());
+                bump_queue_revision_locked();
+                decorate_local_queue_locked(pending_metadata);
+                emit_queue_locked();
+                emit_state_locked(true, &snap);
+                qc_cb = queue_changed_callback_;
+                qc_bytes = cached_queue_bytes_;
+                sc_cb = state_changed_callback_;
+                sc_bytes = cached_state_bytes_;
+                capture_connect_dispatch_locked(connect_bundle);
+            }
+            invalidate_next_track_unlocked();
+            dispatch_metadata_requests(pending_metadata);
+            if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+            if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+            dispatch_connect_listeners(connect_bundle);
+        });
         return true;
     }
     if (resolved_endpoint == "update_context") {
@@ -8390,60 +9529,71 @@ bool ContextPlayerImpl::apply_connect_remote_command(
             return false;
         }
 
-        StateChangedCallback sc_cb;
-        QueueChangedCallback qc_cb;
-        std::vector<uint8_t> sc_bytes, qc_bytes;
-        ConnectDispatchBundle connect_bundle;
-        std::vector<PendingMetadataRequest> pending_metadata;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!ctx_uri.empty() && !context_uri_.empty() && ctx_uri != context_uri_) {
-                PLAYER_REMOTE_LOGW(
-                    "Connect update_context URI mismatch (incoming=%s current=%s)",
-                    ctx_uri.c_str(),
-                    context_uri_.c_str());
-                return false;
-            }
-            transition_to_local_locked();
-            record_command_meta_locked();
-            if (!ctx_uri.empty()) context_uri_ = std::move(ctx_uri);
-            if (!ctx_url.empty()) context_url_ = std::move(ctx_url);
-            for (const auto& [k, v] : ctx_md) {
-                context_metadata_[k] = v;
-            }
-            for (const auto& [k, v] : page_md) {
-                page_metadata_[k] = v;
-            }
-            if (!tracks.empty()) {
-                int32_t preserve_idx = 0;
-                if (current_track_.has_value()) {
-                    preserve_idx = resolve_initial_track_index(
-                        tracks,
-                        current_track_->uid,
-                        current_track_->uri,
-                        std::nullopt,
-                        -1,
-                        page_track_offsets);
+        bool update_ctx_ok = false;
+        run_on_actor_sync([&]() {
+            const TrackPlayerSnapshot snap = snapshot_track_player_unlocked();
+            bool tracks_updated = false;
+            StateChangedCallback sc_cb;
+            QueueChangedCallback qc_cb;
+            std::vector<uint8_t> sc_bytes, qc_bytes;
+            ConnectDispatchBundle connect_bundle;
+            std::vector<PendingMetadataRequest> pending_metadata;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!ctx_uri.empty() && !context_uri_.empty() && ctx_uri != context_uri_) {
+                    PLAYER_REMOTE_LOGW(
+                        "Connect update_context URI mismatch (incoming=%s current=%s)",
+                        ctx_uri.c_str(),
+                        context_uri_.c_str());
+                    update_ctx_ok = false;
+                    return;
                 }
-                context_processor_.set_context(
-                    context_uri_, page_url, tracks, next_page_url, preserve_idx);
-                context_processor_.set_shuffling(shuffling_);
+                transition_to_local_locked();
+                record_command_meta_locked();
+                if (!ctx_uri.empty()) context_uri_ = std::move(ctx_uri);
+                if (!ctx_url.empty()) context_url_ = std::move(ctx_url);
+                for (const auto& [k, v] : ctx_md) {
+                    context_metadata_[k] = v;
+                }
+                for (const auto& [k, v] : page_md) {
+                    page_metadata_[k] = v;
+                }
+                if (!tracks.empty()) {
+                    tracks_updated = true;
+                    int32_t preserve_idx = 0;
+                    if (current_track_.has_value()) {
+                        preserve_idx = resolve_initial_track_index(
+                            tracks,
+                            current_track_->uid,
+                            current_track_->uri,
+                            std::nullopt,
+                            -1,
+                            page_track_offsets);
+                    }
+                    context_processor_.set_context(
+                        context_uri_, page_url, tracks, next_page_url, preserve_idx);
+                    context_processor_.set_shuffling(shuffling_);
+                }
+                bump_queue_revision_locked();
+                decorate_local_queue_locked(pending_metadata);
+                emit_state_locked(true, &snap);
+                emit_queue_locked();
+                sc_cb = state_changed_callback_;
+                qc_cb = queue_changed_callback_;
+                sc_bytes = cached_state_bytes_;
+                qc_bytes = cached_queue_bytes_;
+                capture_connect_dispatch_locked(connect_bundle);
             }
-            bump_queue_revision_locked();
-            decorate_local_queue_locked(pending_metadata);
-            emit_state_locked();
-            emit_queue_locked();
-            sc_cb = state_changed_callback_;
-            qc_cb = queue_changed_callback_;
-            sc_bytes = cached_state_bytes_;
-            qc_bytes = cached_queue_bytes_;
-            capture_connect_dispatch_locked(connect_bundle);
-        }
-        dispatch_metadata_requests(pending_metadata);
-        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-        if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
-        dispatch_connect_listeners(connect_bundle);
-        return true;
+            if (tracks_updated) {
+                invalidate_next_track_unlocked();
+            }
+            dispatch_metadata_requests(pending_metadata);
+            if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+            if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+            dispatch_connect_listeners(connect_bundle);
+            update_ctx_ok = true;
+        });
+        return update_ctx_ok;
     }
     if (resolved_endpoint == "signal") {
         if (!parsed.has_value() || !parsed->is_object()) {
@@ -8457,8 +9607,9 @@ bool ContextPlayerImpl::apply_connect_remote_command(
             return false;
         }
         const std::string params = parsed->get_string("parameters").value_or(std::string{});
-        record_command_meta();
-        return apply_signal_value(sig_id, params);
+        return run_actor_with_meta([&]() {
+            return apply_signal_value(sig_id, params);
+        });
     }
     if (resolved_endpoint == "set_sleep_timer") {
         if (!parsed.has_value() || !parsed->is_object()) {
@@ -8525,9 +9676,10 @@ bool ContextPlayerImpl::apply_connect_remote_command(
         if (!valid) {
             return false;
         }
-        record_command_meta();
-        apply_sleep_timer_state(next_timer);
-        return true;
+        return run_actor_with_meta([&]() {
+            apply_sleep_timer_state(next_timer);
+            return true;
+        });
     }
     if (resolved_endpoint == "play" || resolved_endpoint == "prepare_play") {
         if (!parsed.has_value()) {
@@ -8677,8 +9829,7 @@ bool ContextPlayerImpl::apply_connect_remote_command(
             if (top_track != nullptr || is_prepare_play) {
                 return false;
             }
-            record_command_meta();
-            return resume();
+            return run_actor_with_meta([&]() { return resume(); });
         }
         if (has_context_obj && tracks.empty() && ctx_uri.empty() && ctx_url.empty()) {
             return false;
@@ -8689,14 +9840,15 @@ bool ContextPlayerImpl::apply_connect_remote_command(
         std::optional<rendering::VideoStartContext> video_start_ctx;
         context_view::Entry track_to_play;
         bool should_stop_player = false;
-        uint64_t sync_token = 0;
+        uint64_t cmd_seq = 0;
         StateChangedCallback sc_cb;
         QueueChangedCallback qc_cb;
         std::vector<uint8_t> sc_bytes, qc_bytes;
         ConnectDispatchBundle connect_bundle;
         std::vector<PendingMetadataRequest> pending_metadata;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
+        run_on_actor_sync([&]() {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
             transition_to_local_locked();
             record_command_meta_locked();
             const std::string prev_context_uri = context_uri_;
@@ -8799,10 +9951,7 @@ bool ContextPlayerImpl::apply_connect_remote_command(
                 tp = track_player_;
                 cosmos = cosmos_track_player_;
                 video_start_ctx = build_video_start_context_locked(track_to_play);
-                if (tp) {
-                    sync_token = ++next_player_sync_token_;
-                    pending_player_sync_token_ = sync_token;
-                }
+                cmd_seq = ++command_seq_;
             } else {
                 current_track_.reset();
                 explicit_prev_tracks_.reset();
@@ -8813,10 +9962,7 @@ bool ContextPlayerImpl::apply_connect_remote_command(
                 decorate_local_queue_locked(pending_metadata);
                 tp = track_player_;
                 should_stop_player = true;
-                if (tp) {
-                    sync_token = ++next_player_sync_token_;
-                    pending_player_sync_token_ = sync_token;
-                }
+                cmd_seq = ++command_seq_;
             }
             emit_state_locked(false);
             emit_queue_locked();
@@ -8825,30 +9971,31 @@ bool ContextPlayerImpl::apply_connect_remote_command(
             sc_bytes = cached_state_bytes_;
             qc_bytes = cached_queue_bytes_;
             capture_connect_dispatch_locked(connect_bundle);
-        }
-        dispatch_metadata_requests(pending_metadata);
-        if (tp && should_stop_player) {
-            tp->stop(rendering::StopReason::ContextEnded);
-            clear_pending_player_sync(sync_token);
-        }
-        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-        if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
-        dispatch_connect_listeners(connect_bundle);
-        if (tp && !should_stop_player && !track_to_play.uri.empty()) {
-            if (speed_override.has_value()) {
-                tp->setPlaybackSpeed(*speed_override);
             }
-            if (cosmos && video_start_ctx.has_value()) {
-                cosmos->setNextStartContext(std::move(*video_start_ctx));
+            dispatch_metadata_requests(pending_metadata);
+            if (tp && should_stop_player) {
+                tp->setCommandSequence(cmd_seq);
+                tp->stop(rendering::StopReason::ContextEnded);
             }
-            tp->start(
-                track_to_play,
-                is_prepare_play ? rendering::StartReason::PreparePlay
-                                : rendering::StartReason::PlayCommand,
-                seek_to_ms,
-                initially_paused);
-            clear_pending_player_sync(sync_token);
-        }
+            if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+            if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+            dispatch_connect_listeners(connect_bundle);
+            if (tp && !should_stop_player && !track_to_play.uri.empty()) {
+                tp->setCommandSequence(cmd_seq);
+                if (speed_override.has_value()) {
+                    tp->setPlaybackSpeed(*speed_override);
+                }
+                if (cosmos && video_start_ctx.has_value()) {
+                    cosmos->setNextStartContext(std::move(*video_start_ctx));
+                }
+                tp->start(
+                    track_to_play,
+                    is_prepare_play ? rendering::StartReason::PreparePlay
+                                    : rendering::StartReason::PlayCommand,
+                    seek_to_ms,
+                    initially_paused);
+            }
+        });
         return true;
     }
 

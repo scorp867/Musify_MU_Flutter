@@ -52,6 +52,7 @@ class DataPoolImpl implements DataPool {
   Timer? _debounceTimer;
   Timer? _retryDebounceTimer;
   Future<void>? _diskLoadFuture;
+  bool _diskLoadedSuccessfully = false;
   int _resetEpoch = 0;
   bool _isDisposed = false;
 
@@ -120,16 +121,30 @@ class DataPoolImpl implements DataPool {
 
   @override
   Future<void> ensureDiskLoaded() {
-    return _diskLoadFuture ??= _loadDiskCache();
+    if (_diskLoadedSuccessfully) {
+      return _diskLoadFuture ?? Future<void>.value();
+    }
+    return _diskLoadFuture ??= _loadDiskCache().whenComplete(() {
+      if (!_diskLoadedSuccessfully) {
+        _diskLoadFuture = null;
+      }
+    });
   }
 
   Future<void> _loadDiskCache() async {
     final diskCache = _diskCache;
-    if (diskCache == null) return;
+    if (diskCache == null) {
+      _diskLoadedSuccessfully = true;
+      return;
+    }
     final loadEpoch = _resetEpoch;
 
     final cached = await diskCache.load(_effectiveRegistry);
-    if (cached == null || _isDisposed || loadEpoch != _resetEpoch) return;
+    if (_isDisposed || loadEpoch != _resetEpoch) return;
+    if (diskCache.hasActiveUser) {
+      _diskLoadedSuccessfully = true;
+    }
+    if (cached == null) return;
 
     final hydratedCells = <CellKey, Trait>{};
     for (final entry in cached.traits.entries) {
@@ -426,6 +441,7 @@ class DataPoolImpl implements DataPool {
     // Cancel any pending debounced disk save before user cache dir switches.
     _diskCache?.dispose();
     _diskLoadFuture = null;
+    _diskLoadedSuccessfully = false;
 
     // Dispose active subscription so any in-flight HTTP batches from the
     // outgoing user are discarded, then re-subscribe for the incoming session.

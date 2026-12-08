@@ -40,6 +40,19 @@ struct PlayOriginData {
     std::string restriction_identifier;
 };
 
+/// Wire-compatible quality telemetry for Esperanto EsContextPlayerState field 9
+/// and Connect PutState PlayerState.playback_quality field 32.
+struct PlaybackQualityData {
+    uint32_t bitrate_level{0};              // 0=UNKNOWN, 1=LOW, 2=NORMAL, 3=HIGH, 4=VERY_HIGH
+    uint32_t strategy{0};                   // 0=UNKNOWN, 1=BEST_MATCHING, 2=BACKEND_ADVISED, 3=OFFLINED_FILE, 4=CACHED_FILE, 5=LOCAL_FILE
+    uint32_t target_bitrate_level{0};       // 0..4
+    bool target_bitrate_available{false};
+    uint32_t hifi_status{0};                // 0=NONE
+    uint32_t highest_available_quality{0};  // Connect tag 6
+    uint32_t file_origin{1};                // Connect tag 7 (1=INTERNAL, 3=LOCAL)
+    bool present{false};
+};
+
 /// Parameter block for serializing ContextPlayerState
 struct PlayerStateData {
     int64_t timestamp{0};
@@ -53,6 +66,7 @@ struct PlayerStateData {
     int32_t page_index{0};
     int32_t track_index{0};
     const context_view::Entry* track{nullptr};
+    PlaybackQualityData playback_quality;
     int64_t duration_ms{0};
     bool is_playing{false};
     bool is_paused{false};
@@ -136,6 +150,27 @@ public:
     /// Encodes ProvidedTrack submessage by delegating to ProtobufWireHelper
     [[nodiscard]] static std::vector<uint8_t> encode_provided_track(const context_view::Entry& entry) {
         return ::spotify::player::encode_provided_track(entry);
+    }
+
+    /// Encodes EsPlaybackQuality$PlaybackQuality submessage matching Field 9 of ContextPlayerState:
+    /// field 1: bitrate_level (varint)
+    /// field 2: strategy (varint)
+    /// field 3: target_bitrate_level (varint)
+    /// field 4: target_bitrate_available (bool)
+    /// field 5: hifi_status (varint)
+    [[nodiscard]] static std::vector<uint8_t> encode_playback_quality(const PlaybackQualityData& pq) {
+        std::vector<uint8_t> buf;
+        encode_varint(buf, (1 << 3) | 0);
+        encode_varint(buf, static_cast<uint64_t>(pq.bitrate_level));
+        encode_varint(buf, (2 << 3) | 0);
+        encode_varint(buf, static_cast<uint64_t>(pq.strategy));
+        encode_varint(buf, (3 << 3) | 0);
+        encode_varint(buf, static_cast<uint64_t>(pq.target_bitrate_level));
+        encode_varint(buf, (4 << 3) | 0);
+        encode_varint(buf, pq.target_bitrate_available ? 1ULL : 0ULL);
+        encode_varint(buf, (5 << 3) | 0);
+        encode_varint(buf, static_cast<uint64_t>(pq.hifi_status));
+        return buf;
     }
 
     /// Encodes PlayOrigin submessage matching EsPlayOrigin$PlayOrigin.java:
@@ -253,6 +288,12 @@ public:
         if (data.track != nullptr) {
             auto track_bytes = encode_provided_track(*data.track);
             encode_submessage_field(buf, 7, track_bytes);
+        }
+
+        // Field 9: playback_quality (PlaybackQuality submessage) - PLAYBACK_QUALITY_FIELD_NUMBER = 9
+        if (data.playback_quality.present) {
+            auto pq_bytes = encode_playback_quality(data.playback_quality);
+            encode_submessage_field(buf, 9, pq_bytes);
         }
 
         // Field 10: playback_speed (OptionalDouble submessage) - PLAYBACK_SPEED_FIELD_NUMBER = 10

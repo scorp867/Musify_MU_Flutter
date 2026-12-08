@@ -473,5 +473,84 @@ void main() {
         expect(find.text('Studio Monitor'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'PlayerScreen holds short seek target <= 1500ms across pre-seek ticks until post-seek PlayerState arrives',
+      (tester) async {
+        final queueController = PlayerQueueMobiusController(
+          initialModel: const QueueModel(isLoading: false),
+        );
+        addTearDown(() => queueController.close());
+        await setViewportSize(tester, const Size(390, 844));
+
+        int fakeEpochMs = 10000;
+        final track = ContextTrack.builder('spotify:track:shortseek')
+            .uid('ss1')
+            .metadata(const {
+              ContextTrackMetadata.keyTitle: 'Short Seek Track',
+              ContextTrackMetadata.keyArtistName: 'Artist',
+            })
+            .build();
+
+        queueController.dispatch(
+          PlayerStateChangedEvent(
+            PlayerState(
+              contextUri: 'spotify:playlist:shortseek',
+              playOrigin: const PlayOrigin(featureIdentifier: 'playlist'),
+              track: track,
+              timestamp: 10000,
+              positionAsOfTimestamp: 10000,
+              duration: 120000,
+              isPlaying: true,
+              isPaused: false,
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark,
+            home: PlayerScreen(
+              title: 'Short Seek Track',
+              artist: 'Artist',
+              album: 'Album',
+              duration: const Duration(minutes: 2),
+              queueBloc: queueController,
+              nowEpochMsProvider: () => fakeEpochMs,
+            ),
+          ),
+        );
+
+        final sliderBefore = tester.widget<Slider>(find.byType(Slider));
+        sliderBefore.onChangeStart?.call(10000);
+        sliderBefore.onChanged?.call(10800);
+        sliderBefore.onChangeEnd?.call(10800);
+
+        // Advance time by 200ms BEFORE C++ emits post-seek PlayerState.
+        // Without baseline state checking, (10200 - 10800).abs() <= 1500 would snap back!
+        fakeEpochMs = 10200;
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(tester.widget<Slider>(find.byType(Slider)).value, equals(10800.0));
+
+        // Now post-seek PlayerState lands at 10820ms.
+        queueController.dispatch(
+          PlayerStateChangedEvent(
+            PlayerState(
+              contextUri: 'spotify:playlist:shortseek',
+              playOrigin: const PlayOrigin(featureIdentifier: 'playlist'),
+              track: track,
+              timestamp: 10250,
+              positionAsOfTimestamp: 10820,
+              duration: 120000,
+              isPlaying: true,
+              isPaused: false,
+            ),
+          ),
+        );
+        fakeEpochMs = 10250;
+        await tester.pump();
+        expect(tester.widget<Slider>(find.byType(Slider)).value, equals(10820.0));
+      },
+    );
   });
 }
