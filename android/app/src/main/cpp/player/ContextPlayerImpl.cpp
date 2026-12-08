@@ -6371,16 +6371,52 @@ bool ContextPlayerImpl::resume_actor(std::string& out_reason) {
 
     if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
     dispatch_connect_listeners(connect_bundle);
+    bool resumed_ok = false;
     if (tp) {
         tp->setCommandSequence(cmd_seq);
         tp->setPlaybackSpeed(speed_to_apply);
-        if (!snap.has_track && fallback_track.has_value()) {
+        const bool needs_start =
+            !snap.has_track ||
+            (fallback_track.has_value() && snap.track->uri != fallback_track->uri) ||
+            snap.state.phase == rendering::TrackPlayerPhase::Idle ||
+            snap.state.phase == rendering::TrackPlayerPhase::Faulted;
+        if (needs_start && fallback_track.has_value()) {
             if (cosmos && video_start_ctx.has_value()) {
                 cosmos->setNextStartContext(std::move(*video_start_ctx));
             }
-            tp->start(*fallback_track, rendering::StartReason::PlayCommand, resume_pos, false);
+            resumed_ok = tp->start(
+                *fallback_track, rendering::StartReason::PlayCommand, resume_pos, false);
         } else {
-            tp->resume();
+            resumed_ok = tp->resume();
+            if (!resumed_ok && fallback_track.has_value()) {
+                if (cosmos && video_start_ctx.has_value()) {
+                    cosmos->setNextStartContext(std::move(*video_start_ctx));
+                }
+                resumed_ok = tp->start(
+                    *fallback_track, rendering::StartReason::PlayCommand, resume_pos, false);
+            }
+        }
+    }
+    if (!resumed_ok) {
+        bool revert_to_paused = false;
+        StateChangedCallback fail_cb;
+        std::vector<uint8_t> fail_bytes;
+        ConnectDispatchBundle fail_bundle;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (playback_phase_ == SessionPlaybackPhase::BufferingPlay &&
+                command_seq_ == cmd_seq) {
+                playback_phase_ = SessionPlaybackPhase::Paused;
+                emit_state_locked(false);
+                fail_cb = state_changed_callback_;
+                fail_bytes = cached_state_bytes_;
+                capture_connect_dispatch_locked(fail_bundle);
+                revert_to_paused = true;
+            }
+        }
+        if (revert_to_paused) {
+            if (fail_cb && !fail_bytes.empty()) fail_cb(fail_bytes.data(), fail_bytes.size());
+            dispatch_connect_listeners(fail_bundle);
         }
     }
     return true;

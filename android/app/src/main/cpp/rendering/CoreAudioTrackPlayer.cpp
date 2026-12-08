@@ -686,6 +686,9 @@ bool CoreAudioTrackPlayer::startLocalFile(const std::string& file_path,
 
         if (st != EngineStatus::Ok) {
             CATP_LOGE("loadLocal failed (%d) for %s", static_cast<int>(st), file_path.c_str());
+            if (engine_) {
+                engine_->quiesceOutputForTransition(EngineState::Faulted);
+            }
             phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
             notifyError(static_cast<int32_t>(st), "Failed to load local audio file: " + file_path);
             notifyStateChanged(TrackPlayerPhase::Faulted, TrackPlayerEventReason::Lifecycle);
@@ -794,6 +797,9 @@ bool CoreAudioTrackPlayer::startRemoteTrack(const metadata::TrackInfo& info,
                 &track_token);
             if (cancel_pred()) return;
             if (load_st != EngineStatus::Ok) {
+                if (engine_) {
+                    engine_->quiesceOutputForTransition(EngineState::Faulted);
+                }
                 phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
                 notifyError(static_cast<int32_t>(load_st),
                             "Audio decoder failed for " + info.uri);
@@ -955,6 +961,9 @@ bool CoreAudioTrackPlayer::startRemoteTrack(const metadata::TrackInfo& info,
                         : ("Failed to resolve audio stream for " + info.uri);
                     CATP_LOGE("Stream resolution failed (%d) for %s: %s",
                               static_cast<int>(err_status), info.uri.c_str(), err_msg.c_str());
+                    if (engine_) {
+                        engine_->quiesceOutputForTransition(EngineState::Faulted);
+                    }
                     phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
                     notifyError(static_cast<int32_t>(err_status), err_msg);
                     notifyStateChanged(TrackPlayerPhase::Faulted, TrackPlayerEventReason::Lifecycle);
@@ -968,7 +977,7 @@ bool CoreAudioTrackPlayer::startRemoteTrack(const metadata::TrackInfo& info,
                            session_gen_.load(std::memory_order_acquire) != gen;
                 };
                 spotify::network::UrlRefreshCallback refresh_cb =
-                    (!fid.empty() && fmt > 0)
+                    (!fid.empty() && fmt >= 0)
                         ? spotify::network::UrlRefreshCallback(
                               [this, fmt, fid, refresh_cancel]() -> std::vector<std::string> {
                                   if (refresh_cancel()) return {};
@@ -1062,6 +1071,9 @@ bool CoreAudioTrackPlayer::startRemoteTrack(const metadata::TrackInfo& info,
                     &track_token);
                 if (cancel_pred()) return;
                 if (load_st != EngineStatus::Ok) {
+                    if (engine_) {
+                        engine_->quiesceOutputForTransition(EngineState::Faulted);
+                    }
                     phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
                     notifyError(static_cast<int32_t>(load_st),
                                 "Audio decoder failed for " + info.uri);
@@ -1084,6 +1096,9 @@ bool CoreAudioTrackPlayer::startRemoteTrack(const metadata::TrackInfo& info,
             }
         } else if (all_head_candidates_restricted && !cancel_pred()) {
             CATP_LOGE("All Ogg candidates restricted for %s", info.uri.c_str());
+            if (engine_) {
+                engine_->quiesceOutputForTransition(EngineState::Faulted);
+            }
             phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
             notifyError(static_cast<int32_t>(EngineStatus::ErrorAuth),
                         "Spotify stream restricted across all bitrates for " + info.uri);
@@ -1485,7 +1500,7 @@ void CoreAudioTrackPlayer::prepareRemoteUpcoming(
     const int32_t fmt = pre_resolved->format_code;
     const std::string fid = pre_resolved->file_id_hex;
     spotify::network::UrlRefreshCallback refresh_cb =
-        (!fid.empty() && fmt > 0)
+        (!fid.empty() && fmt >= 0)
             ? spotify::network::UrlRefreshCallback(
                   [this, fmt, fid, active_session_cancel_pred]() -> std::vector<std::string> {
                       if (active_session_cancel_pred()) return {};
@@ -1635,28 +1650,78 @@ bool CoreAudioTrackPlayer::pause() {
 }
 
 bool CoreAudioTrackPlayer::resume() {
+    bool needs_restart = false;
     TrackPlayerPhase next_phase = TrackPlayerPhase::Buffering;
     {
         std::lock_guard<std::mutex> ilock(intent_mutex_);
-        playback_intent_.store(PlaybackIntent::AutoPlay, std::memory_order_release);
         if (!engine_) return false;
+        playback_intent_.store(PlaybackIntent::AutoPlay, std::memory_order_release);
         eos_state_.store(EosTriggerState::Armed, std::memory_order_release);
-        engine_->setAutoPlay(true);
 
+        const TrackPlayerPhase cur_phase = phase_.load(std::memory_order_acquire);
         const EngineState eng_state = static_cast<EngineState>(engine_->getState());
-        if (eng_state == EngineState::Idle ||
-            eng_state == EngineState::Loading ||
-            eng_state == EngineState::Prebuffering) {
-            next_phase = TrackPlayerPhase::Buffering;
+        if (cur_phase == TrackPlayerPhase::Idle ||
+            cur_phase == TrackPlayerPhase::Faulted ||
+            eng_state == EngineState::Idle ||
+            eng_state == EngineState::Faulted ||
+            eng_state == EngineState::Uninitialized) {
+            needs_restart = true;
         } else {
-            engine_->play();
-            next_phase = mapEngineStateToPhase(static_cast<EngineState>(engine_->getState()));
+            engine_->setAutoPlay(true);
+            if (eng_state == EngineState::Loading ||
+                eng_state == EngineState::Prebuffering) {
+                next_phase = TrackPlayerPhase::Buffering;
+            } else {
+                const EngineStatus play_st = engine_->play();
+                const EngineState after_state =
+                    static_cast<EngineState>(engine_->getState());
+                if (play_st == EngineStatus::ErrorInvalidState ||
+                    after_state == EngineState::Idle ||
+                    after_state == EngineState::Faulted ||
+                    after_state == EngineState::Uninitialized) {
+                    needs_restart = true;
+                } else {
+                    next_phase = mapEngineStateToPhase(after_state);
+                }
+            }
+            if (!needs_restart) {
+                active_command_seq_.store(
+                    pending_command_seq_.load(std::memory_order_acquire),
+                    std::memory_order_release);
+                phase_.store(next_phase, std::memory_order_release);
+            }
         }
-        active_command_seq_.store(
-            pending_command_seq_.load(std::memory_order_acquire),
-            std::memory_order_release);
-        phase_.store(next_phase, std::memory_order_release);
     }
+
+    if (needs_restart) {
+        std::optional<TrackDescriptor> track_snap;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            track_snap = active_track_;
+        }
+        if (!track_snap.has_value()) {
+            return false;
+        }
+        const int64_t restart_pos_ms = std::max<int64_t>(
+            0, std::max(pending_position_ms_.load(std::memory_order_acquire),
+                        engine_->getPositionMs()));
+        if (track_snap->is_local) {
+            return startLocalFile(track_snap->local_path,
+                                  track_snap->duration_hint_ms,
+                                  restart_pos_ms,
+                                  false,
+                                  track_snap->uri,
+                                  track_snap->uid);
+        }
+        if (!track_snap->info.has_value()) {
+            return false;
+        }
+        return startRemoteTrack(*track_snap->info,
+                                restart_pos_ms,
+                                false,
+                                track_snap->uid);
+    }
+
     drift_cv_.notify_all();
     notifyStateChanged(next_phase, TrackPlayerEventReason::Lifecycle);
     return true;

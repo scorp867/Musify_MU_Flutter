@@ -209,8 +209,8 @@ QualityPolicyContext FileStreamerImpl::buildQualityContextLocked() const {
     ctx.has_active_route = traffic.isOnline();
     if (policy) {
         ctx.transport = policy->transportSnapshot();
-        ctx.offline_mode_active = policy->offlineModeSnapshot();
     }
+    ctx.offline_mode_active = false;
     if (!ctx.has_active_route) {
         ctx.transport = NetworkTransportKind::Offline;
     }
@@ -347,9 +347,7 @@ bool FileStreamerImpl::hasCachedFullTrackStream(const metadata::TrackInfo& info)
         return true;
     }
 
-    const auto policy = qualityPolicy();
-    const bool offline = !network::NativeTrafficController::instance().isOnline() ||
-                         (policy && policy->offlineModeSnapshot());
+    const bool offline = !network::NativeTrafficController::instance().isOnline();
     if (!offline) {
         return false;
     }
@@ -470,12 +468,10 @@ ResolvedFullStream FileStreamerImpl::resolveOggStreamInternal(
         return out;
     }
 
-    const auto policy = qualityPolicy();
     const bool route_online = network::NativeTrafficController::instance().isOnline();
-    const bool app_offline = policy && policy->offlineModeSnapshot();
 
     if (!force_refresh) {
-        if (!route_online || app_offline) {
+        if (!route_online) {
             if (auto offline_hit = tryOfflineDiskCacheHit(
                     format_code, file_id_hex, /*allow_partial=*/true)) {
                 FS_LOGI("Offline DiskCache+PlayPlay hit (fileId=%s, format=%d, complete=%d, prefixBytes=%lld)",
@@ -485,25 +481,28 @@ ResolvedFullStream FileStreamerImpl::resolveOggStreamInternal(
                         static_cast<long long>(offline_hit->cached_prefix_bytes));
                 return *offline_hit;
             }
-            out.status = StreamResolutionStatus::Offline;
-            out.error_message = app_offline
-                ? "App is in Offline Mode and stream is not cached"
-                : "Device is offline and stream is not cached";
-            return out;
-        }
-
-        // Complete stream + PlayPlay key already cached on disk for this policy-selected format:
-        // avoid blocking on /storage-resolve even if Wi-Fi has degraded/no WAN internet.
-        if (auto complete_hit = tryOfflineDiskCacheHit(
-                format_code, file_id_hex, /*allow_partial=*/false)) {
-            FS_LOGI("Instant complete DiskCache+PlayPlay hit (fileId=%s, format=%d)",
+            if (intent == network::AcquisitionIntent::BackgroundPrefetch) {
+                out.status = StreamResolutionStatus::Offline;
+                out.error_message = "Device is offline and stream is not cached";
+                return out;
+            }
+            FS_LOGI("Offline uncached stream for interactive playback (fileId=%s, format=%d); using WaitForOnline",
                     file_id_hex.c_str(),
                     static_cast<int>(format_code));
-            return *complete_hit;
+        } else {
+            // Complete stream + PlayPlay key already cached on disk for this policy-selected format:
+            // avoid blocking on /storage-resolve even if Wi-Fi has degraded/no WAN internet.
+            if (auto complete_hit = tryOfflineDiskCacheHit(
+                    format_code, file_id_hex, /*allow_partial=*/false)) {
+                FS_LOGI("Instant complete DiskCache+PlayPlay hit (fileId=%s, format=%d)",
+                        file_id_hex.c_str(),
+                        static_cast<int>(format_code));
+                return *complete_hit;
+            }
         }
-    } else if (!route_online || app_offline) {
+    } else if (!route_online && intent == network::AcquisitionIntent::BackgroundPrefetch) {
         out.status = StreamResolutionStatus::Offline;
-        out.error_message = "Cannot refresh CDN URLs while offline";
+        out.error_message = "Cannot refresh CDN URLs for prefetch while offline";
         return out;
     }
 
@@ -757,13 +756,13 @@ std::optional<ResolvedFullStream> FileStreamerImpl::resolveFullTrackStream(
         return std::nullopt;
     }
 
-    const auto policy = qualityPolicy();
     const bool route_online = network::NativeTrafficController::instance().isOnline();
-    const bool app_offline = policy && policy->offlineModeSnapshot();
 
-    // Explicit offline / App Offline Mode path: prefer 100%-complete cached track first, then
+    // Explicit offline path: prefer 100%-complete cached track first, then
     // contiguous prefix + PlayPlay key + Chunk 0 head across ANY candidate format on disk.
-    if (!route_online || app_offline) {
+    // Uncached BackgroundPrefetch fails fast; InteractivePlayback falls through to
+    // StorageResolve + PlayPlay WaitForOnline so playback holds in Buffering and resumes.
+    if (!route_online) {
         for (const bool allow_partial : {false, true}) {
             for (const auto& candidate : candidates) {
                 if (auto hit = tryOfflineDiskCacheHit(
@@ -777,10 +776,12 @@ std::optional<ResolvedFullStream> FileStreamerImpl::resolveFullTrackStream(
                 }
             }
         }
-        ResolvedFullStream offline_err;
-        offline_err.status = StreamResolutionStatus::Offline;
-        offline_err.error_message = "Track not cached for offline playback";
-        return offline_err;
+        if (intent == network::AcquisitionIntent::BackgroundPrefetch) {
+            ResolvedFullStream offline_err;
+            offline_err.status = StreamResolutionStatus::Offline;
+            offline_err.error_message = "Track not cached for offline playback";
+            return offline_err;
+        }
     }
 
     std::optional<ResolvedFullStream> last_error;

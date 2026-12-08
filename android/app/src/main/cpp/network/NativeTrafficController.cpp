@@ -372,7 +372,10 @@ void NativeTrafficController::reportTransferOutcome(
                         listeners = snapshotEventListenersLocked();
                     }
                 }
-                if (notify_cv) cv_.notify_all();
+                if (notify_cv) {
+                    cv_.notify_all();
+                    notifyRouteMonitor();
+                }
                 if (!listeners.empty()) fireEventListeners(listeners);
             }
             return;
@@ -399,7 +402,10 @@ void NativeTrafficController::reportTransferOutcome(
                     }
                 }
             }
-            if (notify_cv) cv_.notify_all();
+            if (notify_cv) {
+                cv_.notify_all();
+                notifyRouteMonitor();
+            }
             if (!listeners.empty()) fireEventListeners(listeners);
             return;
         }
@@ -453,6 +459,7 @@ RouteStatus NativeTrafficController::refreshRouteState() noexcept {
     const NetworkQuality current = quality_.load(std::memory_order_acquire);
     bool notify_cv = false;
     std::vector<EventListener> listeners;
+    bool transitioned_offline = false;
     if (status == RouteStatus::Online && current == NetworkQuality::Offline) {
         std::lock_guard<std::mutex> lock(mu_);
         notify_cv = applyRouteStatusLocked(RouteStatus::Online);
@@ -462,9 +469,13 @@ RouteStatus NativeTrafficController::refreshRouteState() noexcept {
     } else if (status == RouteStatus::Offline && current != NetworkQuality::Offline) {
         std::lock_guard<std::mutex> lock(mu_);
         notify_cv = applyRouteStatusLocked(RouteStatus::Offline);
+        transitioned_offline = notify_cv;
     }
     if (notify_cv) {
         cv_.notify_all();
+        if (transitioned_offline) {
+            notifyRouteMonitor();
+        }
     }
     if (!listeners.empty()) {
         fireEventListeners(listeners);
@@ -486,6 +497,7 @@ void NativeTrafficController::releaseSlot(
         }
         if (notify_cv) {
             cv_.notify_all();
+            notifyRouteMonitor();
         }
     }
 

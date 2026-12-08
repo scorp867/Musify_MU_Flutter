@@ -49,6 +49,7 @@ struct InFlightBlock {
     StreamErrorInfo error;
     uint32_t foreground_waiters{0};
     uint64_t seek_epoch{0};
+    bool is_background_prefetch{false};
 };
 
 StreamErrorInfo mapTransferError(const AsyncTransferResult& res) {
@@ -254,10 +255,20 @@ struct HttpRangeStreamCache::StreamCore final
         }
     }
 
-    UrlRefreshOutcome refreshUrlsLockedSafe(uint64_t observed_generation) {
+    UrlRefreshOutcome refreshUrlsLockedSafe(
+        uint64_t observed_generation,
+        uint64_t expected_seek_epoch = UINT64_MAX) {
         UrlRefreshOutcome out;
-        if (isCanceledOrClosed()) {
-            out.error = {StreamErrorKind::Canceled, 0, 0, "Canceled"};
+        auto is_refresh_canceled = [this, expected_seek_epoch]() -> bool {
+            return isCanceledOrClosed() ||
+                   (expected_seek_epoch != UINT64_MAX &&
+                    seek_epoch.load(std::memory_order_acquire) != expected_seek_epoch);
+        };
+        if (is_refresh_canceled()) {
+            const bool canceled_or_closed = isCanceledOrClosed();
+            out.error = {
+                canceled_or_closed ? StreamErrorKind::Canceled : StreamErrorKind::PreemptedBySeek,
+                0, 0, canceled_or_closed ? "Canceled" : "Preempted by seek"};
             return out;
         }
 
@@ -272,41 +283,82 @@ struct HttpRangeStreamCache::StreamCore final
             out.error = {StreamErrorKind::ExpiredOrForbidden, 0, 0, "No URL refresh callback available"};
             return out;
         }
-        if (intent != AcquisitionIntent::BackgroundPrefetch &&
-            !NativeHttpClient::hasActiveNetworkRoute()) {
-            out.error = {StreamErrorKind::Offline, 0, 0, "No active network route"};
-            return out;
-        }
 
-        std::lock_guard<std::mutex> refresh_lock(refresh_mu);
-        {
-            std::lock_guard<std::mutex> lock(url_mu);
-            if (url_generation != observed_generation && !urls.empty() &&
-                !HttpRangeStreamCache::isOfflineSyntheticUrl(urls.front())) {
-                out.urls = urls;
+        while (!is_refresh_canceled()) {
+            if (!NativeTrafficController::instance().isOnline() ||
+                !NativeHttpClient::hasActiveNetworkRoute()) {
+                if (intent == AcquisitionIntent::BackgroundPrefetch) {
+                    out.error = {StreamErrorKind::Offline, 0, 0, "No active network route"};
+                    return out;
+                }
+                if (!NativeTrafficController::instance().waitForOnline(
+                        nullptr, is_refresh_canceled)) {
+                    break;
+                }
+                if (!NativeHttpClient::hasActiveNetworkRoute()) {
+                    NativeTrafficController::instance().refreshRouteState();
+                    if (!NativeHttpClient::hasActiveNetworkRoute()) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        block_cv.wait_for(lk, std::chrono::milliseconds(50), is_refresh_canceled);
+                    }
+                    continue;
+                }
+            }
+
+            std::lock_guard<std::mutex> refresh_lock(refresh_mu);
+            {
+                std::lock_guard<std::mutex> lock(url_mu);
+                if (url_generation != observed_generation && !urls.empty() &&
+                    !HttpRangeStreamCache::isOfflineSyntheticUrl(urls.front())) {
+                    out.urls = urls;
+                    out.error = {};
+                    return out;
+                }
+            }
+
+            out = UrlRefreshOutcome{};
+            if (status_cb) {
+                out = status_cb();
+            } else if (legacy_cb) {
+                out.urls = legacy_cb();
+                if (out.urls.empty()) {
+                    out.error = {StreamErrorKind::ExpiredOrForbidden, 0, 0, "CDN URL refresh returned no URLs"};
+                }
+            }
+
+            if (is_refresh_canceled()) {
+                out.urls.clear();
+                const bool canceled_or_closed = isCanceledOrClosed();
+                out.error = {
+                    canceled_or_closed ? StreamErrorKind::Canceled : StreamErrorKind::PreemptedBySeek,
+                    0, 0, canceled_or_closed ? "Canceled" : "Preempted by seek"};
                 return out;
             }
-        }
 
-        if (status_cb) {
-            out = status_cb();
-        } else if (legacy_cb) {
-            out.urls = legacy_cb();
-            if (out.urls.empty()) {
-                out.error = {StreamErrorKind::ExpiredOrForbidden, 0, 0, "CDN URL refresh returned no URLs"};
+            if (!out.urls.empty()) {
+                break;
             }
-        }
 
-        if (isCanceledOrClosed()) {
-            out.urls.clear();
-            out.error = {StreamErrorKind::Canceled, 0, 0, "Canceled"};
-            return out;
-        }
-
-        if (out.urls.empty()) {
+            const bool offline_retry =
+                (intent != AcquisitionIntent::BackgroundPrefetch) &&
+                (out.error.kind == StreamErrorKind::Offline ||
+                 !NativeTrafficController::instance().isOnline() ||
+                 !NativeHttpClient::hasActiveNetworkRoute());
+            if (offline_retry) {
+                continue;
+            }
             if (out.error.ok()) {
                 out.error = {StreamErrorKind::ExpiredOrForbidden, 0, 0, "CDN URL refresh returned no URLs"};
             }
+            return out;
+        }
+
+        if (is_refresh_canceled()) {
+            out.urls.clear();
+            const bool canceled_or_closed = isCanceledOrClosed();
+            out.error = {
+                canceled_or_closed ? StreamErrorKind::Canceled : StreamErrorKind::PreemptedBySeek,
+                0, 0, canceled_or_closed ? "Canceled" : "Preempted by seek"};
             return out;
         }
 
@@ -413,12 +465,14 @@ struct HttpRangeStreamCache::SpanExecution final
             start_index = core->active_url_index;
             url_gen = core->url_generation;
         }
+        const bool is_prefetch = (priority == CurlTransferPriority::BackgroundPrefetch);
         const bool only_synthetic =
             urls.empty() ||
             (urls.size() == 1 && HttpRangeStreamCache::isOfflineSyntheticUrl(urls.front()));
         if (only_synthetic) {
-            if (!NativeTrafficController::instance().isOnline() ||
-                !NativeHttpClient::hasActiveNetworkRoute()) {
+            if (is_prefetch &&
+                (!NativeTrafficController::instance().isOnline() ||
+                 !NativeHttpClient::hasActiveNetworkRoute())) {
                 failAllRemainingFlights(
                     BlockTransferPhase::Failed,
                     {StreamErrorKind::Offline, 0, 0, "Reached end of offline cached stream"});
@@ -520,7 +574,8 @@ struct HttpRangeStreamCache::SpanExecution final
                 return;
             }
 
-            const UrlRefreshOutcome refreshed = self->core->refreshUrlsLockedSafe(self->url_gen);
+            const UrlRefreshOutcome refreshed =
+                self->core->refreshUrlsLockedSafe(self->url_gen, self->seek_epoch);
             if (self->core->isStaleOrCanceled(self->seek_epoch)) {
                 const bool canceled_or_closed = self->core->isCanceledOrClosed();
                 self->failAllRemainingFlights(
@@ -597,6 +652,7 @@ struct HttpRangeStreamCache::SpanExecution final
             ++url_offset;
         }
 
+        const bool is_prefetch = (priority == CurlTransferPriority::BackgroundPrefetch);
         if (url_offset >= urls.size()) {
             if (saw_expired_this_round && refresh_attempts < kMaxUrlRefreshAttempts) {
                 triggerUrlRefreshAsync();
@@ -606,7 +662,7 @@ struct HttpRangeStreamCache::SpanExecution final
                 ? kMaxRateLimitRounds
                 : kMaxRetryRounds;
             const bool non_retryable =
-                last_error.kind == StreamErrorKind::Offline ||
+                (is_prefetch && last_error.kind == StreamErrorKind::Offline) ||
                 last_error.kind == StreamErrorKind::TlsError ||
                 last_error.kind == StreamErrorKind::ExpiredOrForbidden ||
                 (last_error.kind == StreamErrorKind::HttpError &&
@@ -634,8 +690,9 @@ struct HttpRangeStreamCache::SpanExecution final
         const size_t idx = (start_index + url_offset) % urls.size();
         const std::string& target_url = urls[idx];
 
-        if (!NativeTrafficController::instance().isOnline() ||
-            !NativeHttpClient::hasActiveNetworkRoute()) {
+        if (is_prefetch &&
+            (!NativeTrafficController::instance().isOnline() ||
+             !NativeHttpClient::hasActiveNetworkRoute())) {
             failAllRemainingFlights(
                 BlockTransferPhase::Failed,
                 {StreamErrorKind::Offline, 0, 0, "Device is offline"});
@@ -647,7 +704,9 @@ struct HttpRangeStreamCache::SpanExecution final
         req.traffic_priority = (priority == CurlTransferPriority::BackgroundPrefetch)
             ? RequestPriority::P3_BackgroundBatch
             : RequestPriority::P0_PlaybackCritical;
-        req.offline_policy = OfflinePolicy::FailFastOffline;
+        req.offline_policy = (req.traffic_priority == RequestPriority::P3_BackgroundBatch)
+            ? OfflinePolicy::FailFastOffline
+            : OfflinePolicy::WaitForOnline;
         req.traffic_tag = !core->stream_key.empty()
             ? ("stream:" + core->stream_key)
             : std::string("stream:active");
@@ -925,8 +984,32 @@ struct HttpRangeStreamCache::SpanExecution final
             return;
         }
 
-        if (res.error_kind == AsyncTransferErrorKind::Offline) {
-            failAllRemainingFlights(BlockTransferPhase::Failed, mapTransferError(res));
+        const bool is_prefetch = (priority == CurlTransferPriority::BackgroundPrefetch);
+        const bool offline_now =
+            (res.error_kind == AsyncTransferErrorKind::Offline) ||
+            !NativeTrafficController::instance().isOnline() ||
+            !NativeHttpClient::hasActiveNetworkRoute();
+        if (offline_now) {
+            if (is_prefetch) {
+                failAllRemainingFlights(
+                    BlockTransferPhase::Failed,
+                    res.error_kind == AsyncTransferErrorKind::Offline
+                        ? mapTransferError(res)
+                        : StreamErrorInfo{StreamErrorKind::Offline, 0, 0, "Device is offline"});
+                return;
+            }
+            RSC_LOGW("Async range transfer offline/route lost off=%lld len=%zu cdn_idx=%zu; parking WaitForOnline",
+                     static_cast<long long>(current_start_offset),
+                     current_span_len,
+                     cdn_idx);
+            url_offset = 0;
+            saw_expired_this_round = false;
+            const int64_t guard_ms =
+                (NativeTrafficController::instance().isOnline() &&
+                 NativeHttpClient::hasActiveNetworkRoute())
+                    ? 100
+                    : 0;
+            advance(guard_ms);
             return;
         }
 
@@ -1104,11 +1187,14 @@ StreamReadResult HttpRangeStreamCache::StreamCore::readFromBlock(
                     flight = flight_it->second;
                     flight->foreground_waiters += 1;
                 } else {
+                    const CurlTransferPriority tp = resolveTransferPriority(priority, true);
+                    const bool is_bg_flight = (tp == CurlTransferPriority::BackgroundPrefetch);
                     flight = std::make_shared<InFlightBlock>();
                     flight->expected_size = expected_block_len;
                     flight->buffer.resize(expected_block_len);
                     flight->foreground_waiters = 1;
                     flight->seek_epoch = caller_seek_epoch;
+                    flight->is_background_prefetch = is_bg_flight;
                     in_flight[block_index] = flight;
                     to_launch.emplace_back(block_index, flight);
 
@@ -1126,15 +1212,14 @@ StreamReadResult HttpRangeStreamCache::StreamCore::readFromBlock(
                         next_fl->expected_size = exp_next;
                         next_fl->buffer.resize(exp_next);
                         next_fl->seek_epoch = caller_seek_epoch;
+                        next_fl->is_background_prefetch = is_bg_flight;
                         in_flight[next_b] = next_fl;
                         to_launch.emplace_back(next_b, std::move(next_fl));
                     }
+                    if (!to_launch.empty()) {
+                        launchSpan(to_launch, caller_seek_epoch, tp);
+                    }
                 }
-            }
-
-            if (!to_launch.empty()) {
-                const CurlTransferPriority tp = resolveTransferPriority(priority, true);
-                launchSpan(to_launch, caller_seek_epoch, tp);
             }
         }
 
@@ -1193,6 +1278,16 @@ StreamReadResult HttpRangeStreamCache::StreamCore::readFromBlock(
                     // Only report PreemptedBySeek when caller_seek_epoch actually changed (checked above).
                     continue;
                 case BlockTransferPhase::Failed:
+                    if (flight->is_background_prefetch &&
+                        priority != StreamReadPriority::BackgroundPrefetch &&
+                        intent != AcquisitionIntent::BackgroundPrefetch) {
+                        auto cur_it = in_flight.find(block_index);
+                        if (cur_it != in_flight.end() && cur_it->second == flight) {
+                            in_flight.erase(cur_it);
+                        }
+                        continue;
+                    }
+                    [[fallthrough]];
                 case BlockTransferPhase::Aborted:
                 case BlockTransferPhase::Streaming: {
                     const StreamErrorInfo err =
@@ -1523,11 +1618,15 @@ StreamErrorInfo HttpRangeStreamCache::openWithStatus() {
 
     // 2. Async network path via shared CurlMultiReactor: request Block 0..3 span cleanly.
     const uint64_t epoch = core_->seek_epoch.load(std::memory_order_acquire);
+    const CurlTransferPriority prio =
+        core_->resolveTransferPriority(StreamReadPriority::Auto, false);
+    const bool is_bg_flight = (prio == CurlTransferPriority::BackgroundPrefetch);
     auto flight0 = std::make_shared<InFlightBlock>();
     flight0->expected_size = kBlockSize;
     flight0->buffer.resize(kBlockSize);
     flight0->foreground_waiters = 1;
     flight0->seek_epoch = epoch;
+    flight0->is_background_prefetch = is_bg_flight;
 
     std::vector<std::pair<size_t, std::shared_ptr<InFlightBlock>>> span_flights;
     {
@@ -1542,13 +1641,12 @@ StreamErrorInfo HttpRangeStreamCache::openWithStatus() {
             fl->expected_size = kBlockSize;
             fl->buffer.resize(kBlockSize);
             fl->seek_epoch = epoch;
+            fl->is_background_prefetch = is_bg_flight;
             core_->in_flight[b] = fl;
             span_flights.emplace_back(b, std::move(fl));
         }
     }
 
-    const CurlTransferPriority prio =
-        core_->resolveTransferPriority(StreamReadPriority::Auto, false);
     auto span_settled = std::make_shared<std::atomic<bool>>(false);
     core_->launchSpan(span_flights, epoch, prio, span_settled);
 

@@ -726,19 +726,26 @@ void TrackInfoProvider::requestResolutionBatch(const std::vector<ResolutionReque
 
 void TrackInfoProvider::cancelResolution(const std::string& entity_uri) {
     if (entity_uri.empty()) return;
-    std::lock_guard<std::mutex> lock(mutex_);
-    promoted_while_inflight_.erase(entity_uri);
-    interactive_retry_counts_.erase(entity_uri);
-    auto i_it = std::find(interactive_queue_.begin(), interactive_queue_.end(), entity_uri);
-    if (i_it != interactive_queue_.end()) {
-        interactive_queue_.erase(i_it);
-        queued_or_inflight_.erase(entity_uri);
-        return;
+    bool interactive_empty = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        promoted_while_inflight_.erase(entity_uri);
+        interactive_retry_counts_.erase(entity_uri);
+        auto i_it = std::find(interactive_queue_.begin(), interactive_queue_.end(), entity_uri);
+        if (i_it != interactive_queue_.end()) {
+            interactive_queue_.erase(i_it);
+            queued_or_inflight_.erase(entity_uri);
+            interactive_empty = interactive_queue_.empty();
+        } else {
+            auto p_it = std::find(prefetch_queue_.begin(), prefetch_queue_.end(), entity_uri);
+            if (p_it != prefetch_queue_.end()) {
+                prefetch_queue_.erase(p_it);
+                queued_or_inflight_.erase(entity_uri);
+            }
+        }
     }
-    auto p_it = std::find(prefetch_queue_.begin(), prefetch_queue_.end(), entity_uri);
-    if (p_it != prefetch_queue_.end()) {
-        prefetch_queue_.erase(p_it);
-        queued_or_inflight_.erase(entity_uri);
+    if (interactive_empty) {
+        network::NativeTrafficController::instance().cancelByTagPrefix("metadata:interactive");
     }
 }
 
@@ -856,42 +863,31 @@ void TrackInfoProvider::workerLoop() {
             has_interactive = !interactive_queue_.empty();
         }
 
-        // Fail fast cleanly when offline instead of parking indefinitely in Buffering.
+        // Interactive metadata parks in WaitForOnline when offline; background prefetch fails fast.
         const network::RequestPriority priority = has_interactive
             ? network::RequestPriority::P2_InteractiveMetadata
             : network::RequestPriority::P3_BackgroundBatch;
+        const network::OfflinePolicy offline_policy = has_interactive
+            ? network::OfflinePolicy::WaitForOnline
+            : network::OfflinePolicy::FailFastOffline;
         const char* permit_tag = has_interactive
             ? "metadata:interactive"
             : "metadata:prefetch";
 
         auto permit = network::NativeTrafficController::instance().acquirePermit(
             priority,
-            network::OfflinePolicy::FailFastOffline,
+            offline_policy,
             permit_tag,
             &stop_worker_);
         if (!permit) {
             if (stop_worker_.load(std::memory_order_acquire)) break;
-            std::vector<std::string> offline_interactive;
-            {
+            if (!has_interactive) {
                 std::lock_guard<std::mutex> lock(mutex_);
-                while (!interactive_queue_.empty()) {
-                    const std::string u = std::move(interactive_queue_.front());
-                    interactive_queue_.pop_front();
-                    queued_or_inflight_.erase(u);
-                    promoted_while_inflight_.erase(u);
-                    auto it = store_.find(u);
-                    if (it == store_.end() || !it->second.hasPlayableSource()) {
-                        offline_interactive.push_back(u);
-                    }
-                }
                 while (!prefetch_queue_.empty()) {
                     const std::string u = std::move(prefetch_queue_.front());
                     prefetch_queue_.pop_front();
                     queued_or_inflight_.erase(u);
                 }
-            }
-            for (const auto& u : offline_interactive) {
-                notifyFailure(u, -8, "Device is offline and track metadata is not cached");
             }
             continue;
         }
@@ -946,14 +942,22 @@ void TrackInfoProvider::workerLoop() {
                             continue;
                         }
                         if (batch_is_interactive || promoted) {
-                            const int retries = ++interactive_retry_counts_[u];
-                            if (retries < 2) {
+                            const bool net_online_now =
+                                network::NativeTrafficController::instance().isOnline() &&
+                                (post_transport_fn_ ||
+                                 network::NativeHttpClient::hasActiveNetworkRoute());
+                            if (!net_online_now) {
                                 interactive_queue_.push_back(u);
-                                should_backoff_retry = true;
                             } else {
-                                interactive_retry_counts_.erase(u);
-                                queued_or_inflight_.erase(u);
-                                failed_interactive.push_back(u);
+                                const int retries = ++interactive_retry_counts_[u];
+                                if (retries < 2) {
+                                    interactive_queue_.push_back(u);
+                                    should_backoff_retry = true;
+                                } else {
+                                    interactive_retry_counts_.erase(u);
+                                    queued_or_inflight_.erase(u);
+                                    failed_interactive.push_back(u);
+                                }
                             }
                         } else {
                             queued_or_inflight_.erase(u);

@@ -552,9 +552,7 @@ Future<void> setupInjection() async {
   final modePersistence = ModePersistence();
   getIt.registerSingleton<ModePersistence>(modePersistence);
 
-  void pushTransportAndModeToNative({
-    required bool isOnlineMode,
-  }) {
+  void pushTransportToNative() {
     final monitor = getIt<NetworkMonitorService>();
     final transport = switch (monitor) {
       final NetworkTransportMonitor transportMonitor =>
@@ -565,24 +563,21 @@ Future<void> setupInjection() async {
     };
     nativePlaybackSessionBridge.setNetworkTransport(
       transport: transport,
-      offlineModeActive: !isOnlineMode,
+      offlineModeActive: false,
     );
   }
 
   final appModeController = AppModeController(
     persistence: modePersistence,
-    onModeChanged: (bool isOnline) =>
-        pushTransportAndModeToNative(isOnlineMode: isOnline),
   );
   await appModeController.hydrateFromStorage();
+  pushTransportToNative();
 
   final networkMonitor = getIt<NetworkMonitorService>();
   final StreamSubscription<NativeNetworkTransportKind>? transportSyncSub;
   if (networkMonitor case final NetworkTransportMonitor transportMonitor) {
     transportSyncSub = transportMonitor.transportStream.listen(
-      (_) => pushTransportAndModeToNative(
-        isOnlineMode: appModeController.isOnlineMode,
-      ),
+      (_) => pushTransportToNative(),
     );
   } else {
     transportSyncSub = null;

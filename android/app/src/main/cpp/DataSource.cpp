@@ -420,7 +420,12 @@ bool OggPlayPlayByteStream::resolveAndOpenBody(bool invokeCallbacks) {
     auto cache = std::make_shared<spotify::network::HttpRangeStreamCache>(
         body.cdn_urls,
         std::vector<std::pair<std::string, std::string>>{},
-        body.url_refresh_cb);
+        body.url_refresh_cb,
+        spotify::network::NativeHttpClient::defaultInstance(),
+        spotify::cache::DiskCache::defaultInstance(),
+        mIsBackgroundPrefetch
+            ? spotify::network::AcquisitionIntent::BackgroundPrefetch
+            : spotify::network::AcquisitionIntent::InteractivePlayback);
 
     AudioIoStatus openIoErr = AudioIoStatus::Ok;
     std::string openErrMsg;

@@ -164,7 +164,10 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
         (intent == network::AcquisitionIntent::BackgroundPrefetch)
             ? network::RequestPriority::P3_BackgroundBatch
             : network::RequestPriority::P1_PlaybackSetup;
-    const network::OfflinePolicy offline_policy = network::OfflinePolicy::FailFastOffline;
+    const network::OfflinePolicy offline_policy =
+        (intent == network::AcquisitionIntent::BackgroundPrefetch)
+            ? network::OfflinePolicy::FailFastOffline
+            : network::OfflinePolicy::WaitForOnline;
     const std::string tag = "storage:" + file_id_hex;
 
     const uint64_t start_generation = cache_generation_.load(std::memory_order_acquire);
@@ -382,12 +385,19 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
             return result;
         }
 
-        if (!network::NativeHttpClient::hasActiveNetworkRoute()) {
-            result.status = StorageResolveStatus::Offline;
-            if (result.error_message.empty()) {
-                result.error_message = "No active network route";
+        if (!network::NativeHttpClient::hasActiveNetworkRoute() ||
+            !network::NativeTrafficController::instance().isOnline()) {
+            if (!network::NativeTrafficController::instance().waitForOnline(
+                    nullptr, effective_cancel_pred)) {
+                result.status = effective_cancel_pred()
+                    ? StorageResolveStatus::Canceled
+                    : StorageResolveStatus::Offline;
+                if (result.error_message.empty()) {
+                    result.error_message = "No active network route";
+                }
+                return result;
             }
-            break;
+            continue;
         }
 
         if (++interactive_attempts >= kMaxInteractiveAttempts) {

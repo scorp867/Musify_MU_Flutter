@@ -1585,6 +1585,318 @@ void test_audio_quality_policy_and_offline_track_info_persistence() {
     std::cout << "[PASS] test_audio_quality_policy_and_offline_track_info_persistence\n";
 }
 
+void test_offline_reconnect_and_resume_regressions() {
+    // 1. Complete cached offline playback starts cleanly with zero network wait or fault
+    {
+        TestEnv env;
+        const std::string uri = "spotify:track:offlinecached1";
+        const std::string fid(40, 'f');
+        {
+            spotify::metadata::TrackInfoProvider writer(
+                env.auth_store,
+                [](const std::string&,
+                   const std::vector<uint8_t>&,
+                   const std::string&,
+                   const std::vector<std::pair<std::string, std::string>>&) {
+                    return spotify::network::HttpResponse{};
+                },
+                &env.disk_cache);
+            seed_playable_ogg_track(writer, uri, fid, 200000);
+        }
+
+        auto& sc = streamerController(&env.streamer);
+        sc.is_online.store(false);
+        sc.on_lookup_cached_head = [](const std::string& f) {
+            return "/tmp/cached_head_" + f + ".ogg";
+        };
+        sc.on_resolve_ogg = [&](int32_t fmt,
+                                const std::string& f,
+                                const spotify::network::CancelPredicate&,
+                                spotify::network::AcquisitionIntent) {
+            spotify::streamer::ResolvedFullStream r;
+            r.status = spotify::streamer::StreamResolutionStatus::Ok;
+            r.encryption_scheme = spotify::streamer::StreamEncryptionScheme::PlayPlayAesCtr;
+            r.format_code = fmt;
+            r.file_id_hex = f;
+            r.is_complete_offline = true;
+            r.cdn_urls = {
+                "https://offline-cache.spotify.local/audio/" + f,
+            };
+            r.cdn_url = r.cdn_urls.front();
+            return r;
+        };
+
+        spotify::metadata::TrackInfoProvider offline_tip(
+            env.auth_store,
+            [](const std::string&,
+               const std::vector<uint8_t>&,
+               const std::string&,
+               const std::vector<std::pair<std::string, std::string>>&) {
+                return spotify::network::HttpResponse{};
+            },
+            &env.disk_cache);
+
+        auto core = std::make_shared<CoreAudioTrackPlayer>(&env.engine, env.streamer, offline_tip);
+        auto atp = std::make_shared<AudioTrackPlayer>(core, offline_tip);
+        TrackPlayerCallbacks cbs;
+        std::atomic<int> errs{0};
+        cbs.on_error = [&](int32_t, const std::string&) { errs.fetch_add(1); };
+        atp->setCallbacks(cbs);
+
+        context_view::Entry e;
+        e.uri = uri;
+        e.uid = "u_cached_off";
+        TEST_CHECK(atp->start(e, StartReason::PlayCommand, 0, false));
+
+        auto& ec = engineController(&env.engine);
+        for (int i = 0; i < 100 && ec.load_ogg_calls.load() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        TEST_CHECK(ec.load_ogg_calls.load() >= 1);
+        TEST_CHECK(sc.acquire_head_calls.load() == 0);
+        AudioEngineController::LoadOggRecord rec;
+        {
+            std::lock_guard<std::mutex> lock(ec.mu);
+            rec = ec.ogg_loads.back();
+        }
+        const auto body = rec.resolve_cb([]() { return false; });
+        TEST_CHECK(body.ok);
+        TEST_CHECK(body.from_disk_cache);
+        TEST_CHECK(errs.load() == 0);
+        atp->stop(StopReason::ExplicitStop);
+    }
+
+    // 2. Uncached interactive playback holds cleanly in Buffering while offline and auto-resumes when Online
+    {
+        TestEnv env;
+        const std::string uri = "spotify:track:waitonline1";
+        const std::string fid(40, 'd');
+        seed_playable_ogg_track(env.tip, uri, fid, 180000);
+
+        auto& sc = streamerController(&env.streamer);
+        sc.is_online.store(false);
+        sc.on_acquire_head = [](const std::string& f, const spotify::network::CancelPredicate&) {
+            return "/tmp/acquired_head_" + f + ".ogg";
+        };
+        std::mutex net_mu;
+        std::condition_variable net_cv;
+        std::atomic<bool> route_online{false};
+        sc.on_lookup_cached_head = [](const std::string&) { return std::string{}; };
+        sc.on_resolve_ogg = [&](int32_t fmt,
+                                const std::string& f,
+                                const spotify::network::CancelPredicate& cancel_pred,
+                                spotify::network::AcquisitionIntent) {
+            std::unique_lock<std::mutex> lock(net_mu);
+            net_cv.wait(lock, [&]() {
+                return route_online.load(std::memory_order_acquire) ||
+                       (cancel_pred && cancel_pred());
+            });
+            spotify::streamer::ResolvedFullStream r;
+            if (!route_online.load(std::memory_order_acquire)) {
+                r.status = spotify::streamer::StreamResolutionStatus::Canceled;
+                return r;
+            }
+            r.status = spotify::streamer::StreamResolutionStatus::Ok;
+            r.encryption_scheme = spotify::streamer::StreamEncryptionScheme::PlayPlayAesCtr;
+            r.format_code = fmt;
+            r.file_id_hex = f;
+            r.cdn_urls = {"https://cdn.example/restored/" + f};
+            r.cdn_url = r.cdn_urls.front();
+            return r;
+        };
+
+        auto core = std::make_shared<CoreAudioTrackPlayer>(&env.engine, env.streamer, env.tip);
+        auto atp = std::make_shared<AudioTrackPlayer>(core, env.tip);
+        TrackPlayerCallbacks cbs;
+        std::atomic<int> errs{0};
+        cbs.on_error = [&](int32_t, const std::string&) { errs.fetch_add(1); };
+        atp->setCallbacks(cbs);
+
+        context_view::Entry e;
+        e.uri = uri;
+        e.uid = "u_wait_online";
+        TEST_CHECK(atp->start(e, StartReason::PlayCommand, 0, false));
+        auto& ec = engineController(&env.engine);
+        for (int i = 0; i < 100 && ec.load_ogg_calls.load() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        TEST_CHECK(ec.load_ogg_calls.load() == 1);
+        TEST_CHECK(atp->getState().phase == TrackPlayerPhase::Buffering);
+
+        AudioEngineController::LoadOggRecord rec;
+        {
+            std::lock_guard<std::mutex> lock(ec.mu);
+            rec = ec.ogg_loads.back();
+        }
+
+        // Run resolve_cb on a background reader thread just as AudioEngine does while parked offline
+        OggPlayPlayBodyResult async_body;
+        std::atomic<bool> resolved_done{false};
+        std::thread body_thread([&]() {
+            async_body = rec.resolve_cb([]() { return false; });
+            resolved_done.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        TEST_CHECK(!resolved_done.load(std::memory_order_acquire));
+        TEST_CHECK(atp->getState().phase == TrackPlayerPhase::Buffering);
+        TEST_CHECK(errs.load() == 0);
+
+        // Route transitions Online -> auto-resumes without manual retry or Faulted state
+        sc.is_online.store(true);
+        route_online.store(true, std::memory_order_release);
+        net_cv.notify_all();
+        body_thread.join();
+        TEST_CHECK(resolved_done.load());
+        TEST_CHECK(async_body.ok);
+        TEST_CHECK(errs.load() == 0);
+        simulateEngineState(&env.engine, EngineState::Playing);
+        TEST_CHECK(atp->getState().phase == TrackPlayerPhase::Playing);
+        atp->stop(StopReason::ExplicitStop);
+    }
+
+    // 3. CoreAudioTrackPlayer & AudioTrackPlayer & ContextPlayerImpl resume() from Idle / Faulted
+    {
+        TestEnv env;
+        auto core = std::make_shared<CoreAudioTrackPlayer>(&env.engine, env.streamer, env.tip);
+        // 3a. Idle with no active track must NOT emit Buffering and must return false
+        {
+            std::vector<TrackPlayerPhase> phases;
+            std::mutex p_mu;
+            core->setHandlers(
+                [](uint64_t) {},
+                [&](const TrackPlayerState& st) {
+                    std::lock_guard<std::mutex> lock(p_mu);
+                    phases.push_back(st.phase);
+                },
+                [](int32_t, const std::string&, uint64_t) {},
+                []() -> std::optional<context_view::Entry> { return std::nullopt; });
+            TEST_CHECK(!core->resume());
+            TEST_CHECK(core->getPhase() == TrackPlayerPhase::Idle);
+            std::lock_guard<std::mutex> lock(p_mu);
+            TEST_CHECK(phases.empty());
+        }
+
+        // 3b. Faulted remote track recovers cleanly on resume()
+        auto& sc = streamerController(&env.streamer);
+        sc.on_lookup_cached_head = [](const std::string& f) {
+            return "/tmp/cached_head_" + f + ".ogg";
+        };
+        std::atomic<bool> fail_resolve{true};
+        sc.on_resolve_ogg = [&](int32_t fmt,
+                                const std::string& f,
+                                const spotify::network::CancelPredicate&,
+                                spotify::network::AcquisitionIntent) {
+            spotify::streamer::ResolvedFullStream r;
+            r.format_code = fmt;
+            r.file_id_hex = f;
+            if (fail_resolve.load(std::memory_order_acquire)) {
+                r.status = spotify::streamer::StreamResolutionStatus::NetworkError;
+                r.error_message = "Simulated error";
+                return r;
+            }
+            r.status = spotify::streamer::StreamResolutionStatus::Ok;
+            r.encryption_scheme = spotify::streamer::StreamEncryptionScheme::PlayPlayAesCtr;
+            r.cdn_urls = {"https://cdn.example/recovered/" + f};
+            r.cdn_url = r.cdn_urls.front();
+            return r;
+        };
+
+        auto atp = std::make_shared<AudioTrackPlayer>(core, env.tip);
+        auto router = std::make_shared<RoutingTrackPlayer>(
+            std::vector<std::shared_ptr<TrackPlayer>>{atp}, nullptr);
+        ContextPlayerImpl cpi(router, nullptr);
+
+        const std::string uri = "spotify:track:resumerecovery";
+        seed_playable_ogg_track(env.tip, uri, std::string(40, 'c'), 175000);
+        const auto prep = make_prepare_play_payload(
+            "spotify:playlist:res_rec", {{uri, "u_rec"}});
+        const auto prep_res =
+            cpi.handle_command_with_result("PreparePlay", prep.data(), prep.size());
+        TEST_CHECK(prep_res.command_accepted);
+        const std::string sid = decode_session_response(prep_res.payload);
+        const auto pp = make_play_prepared_payload(sid);
+        TEST_CHECK(cpi.handle_command_with_result("PlayPrepared", pp.data(), pp.size())
+                       .command_accepted);
+
+        auto& ec = engineController(&env.engine);
+        for (int i = 0; i < 100 && ec.load_ogg_calls.load() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        TEST_CHECK(ec.load_ogg_calls.load() == 1);
+        {
+            AudioEngineController::LoadOggRecord rec;
+            {
+                std::lock_guard<std::mutex> lock(ec.mu);
+                rec = ec.ogg_loads.back();
+            }
+            const auto failed = rec.resolve_cb([]() { return false; });
+            TEST_CHECK(!failed.ok);
+            simulateEngineState(&env.engine, EngineState::Faulted);
+        }
+        for (int i = 0; i < 100 && core->getPhase() != TrackPlayerPhase::Faulted; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        TEST_CHECK(core->getPhase() == TrackPlayerPhase::Faulted);
+        TEST_CHECK(static_cast<EngineState>(env.engine.getState()) == EngineState::Faulted);
+
+        // Now resolve works and ContextPlayerImpl::resume() restarts cleanly instead of hanging
+        fail_resolve.store(false, std::memory_order_release);
+        TEST_CHECK(cpi.resume());
+        for (int i = 0; i < 100 && ec.load_ogg_calls.load() < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        TEST_CHECK(ec.load_ogg_calls.load() == 2);
+        {
+            AudioEngineController::LoadOggRecord rec2;
+            {
+                std::lock_guard<std::mutex> lock(ec.mu);
+                rec2 = ec.ogg_loads.back();
+            }
+            const auto ok_body = rec2.resolve_cb([]() { return false; });
+            TEST_CHECK(ok_body.ok);
+        }
+        simulateEngineState(&env.engine, EngineState::Playing);
+        TEST_CHECK(atp->getState().phase == TrackPlayerPhase::Playing);
+        cpi.shutdown();
+    }
+
+    // 4. AudioTrackPlayer::resume() after onMetadataResolutionFailed (core Idle, current_track_ set)
+    {
+        TestEnv env;
+        auto& sc = streamerController(&env.streamer);
+        sc.on_lookup_cached_head = [](const std::string& f) {
+            return "/tmp/cached_head_" + f + ".ogg";
+        };
+        auto core = std::make_shared<CoreAudioTrackPlayer>(&env.engine, env.streamer, env.tip);
+        auto atp = std::make_shared<AudioTrackPlayer>(core, env.tip);
+        TEST_CHECK(!atp->resume());
+
+        context_view::Entry entry;
+        entry.uri = "spotify:track:meta_retry_resume";
+        entry.uid = "u_meta_retry";
+        TEST_CHECK(atp->start(entry, StartReason::PlayCommand, 0, false));
+        TEST_CHECK(atp->getState().phase == TrackPlayerPhase::Buffering);
+
+        // Wait for workerLoop failure to clear pending_start_ and leave core Idle
+        for (int i = 0; i < 80 && atp->getState().phase == TrackPlayerPhase::Buffering; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        TEST_CHECK(core->getPhase() == TrackPlayerPhase::Idle);
+
+        // Seed metadata now and call atp->resume() -> must restart playback instead of stuck Buffering
+        seed_playable_ogg_track(env.tip, entry.uri, std::string(40, '1'), 160000);
+        TEST_CHECK(atp->resume());
+        auto& ec = engineController(&env.engine);
+        for (int i = 0; i < 100 && ec.load_ogg_calls.load() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        TEST_CHECK(ec.load_ogg_calls.load() >= 1);
+        atp->stop(StopReason::ExplicitStop);
+    }
+
+    std::cout << "[PASS] test_offline_reconnect_and_resume_regressions\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1596,6 +1908,7 @@ int main() {
     test_track_transition_case1_repeat_and_tsan_stress();
     test_cpp_verifier_regression_fixes();
     test_audio_quality_policy_and_offline_track_info_persistence();
+    test_offline_reconnect_and_resume_regressions();
     std::cout << "[ALL_HOST_TESTS_PASSED]\n";
     return 0;
 }

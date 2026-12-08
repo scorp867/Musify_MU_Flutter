@@ -196,7 +196,10 @@ PlayPlayResult PlayPlayLicenseClient::acquireObfuscatedKey(
         (intent == network::AcquisitionIntent::BackgroundPrefetch)
             ? network::RequestPriority::P3_BackgroundBatch
             : network::RequestPriority::P1_PlaybackSetup;
-    const network::OfflinePolicy offline_policy = network::OfflinePolicy::FailFastOffline;
+    const network::OfflinePolicy offline_policy =
+        (intent == network::AcquisitionIntent::BackgroundPrefetch)
+            ? network::OfflinePolicy::FailFastOffline
+            : network::OfflinePolicy::WaitForOnline;
     const std::string tag = "playplay:" + canonical_id;
     const std::string endpoint_path = "/playplay/v1/key/" + canonical_id;
 
@@ -418,8 +421,16 @@ PlayPlayResult PlayPlayLicenseClient::acquireObfuscatedKey(
             return result;
         }
 
-        if (!network::NativeHttpClient::hasActiveNetworkRoute()) {
-            break;
+        if (!network::NativeHttpClient::hasActiveNetworkRoute() ||
+            !network::NativeTrafficController::instance().isOnline()) {
+            if (!network::NativeTrafficController::instance().waitForOnline(
+                    nullptr, effective_cancel_pred)) {
+                if (effective_cancel_pred()) {
+                    result.status = PlayPlayStatus::Canceled;
+                }
+                return result;
+            }
+            continue;
         }
 
         if (++interactive_attempts >= kMaxInteractiveAttempts) {

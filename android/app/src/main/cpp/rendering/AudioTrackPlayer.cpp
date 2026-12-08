@@ -622,6 +622,8 @@ bool AudioTrackPlayer::canPause() const {
 
 bool AudioTrackPlayer::resume() {
     bool updated_pending = false;
+    std::string pending_uri;
+    std::optional<context_view::Entry> restart_track;
     uint64_t cmd_seq = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -630,16 +632,31 @@ bool AudioTrackPlayer::resume() {
             pending_start_->start_mode = PlaybackStartMode::AutoPlay;
             pending_start_->command_seq = cmd_seq;
             command_seq_ = cmd_seq;
+            pending_uri = pending_start_->track.uri;
             updated_pending = true;
+        } else {
+            restart_track = current_track_;
         }
     }
     if (updated_pending) {
         emitStateChanged(TrackPlayerEventReason::Lifecycle);
+        if (!pending_uri.empty()) {
+            track_info_provider_.requestResolution(pending_uri);
+        }
         return true;
     }
     if (!core_player_) return false;
     core_player_->setCommandSequence(cmd_seq);
-    const bool ok = core_player_->resume();
+    const TrackPlayerPhase core_phase = core_player_->getPhase();
+    bool ok = false;
+    if (core_phase != TrackPlayerPhase::Idle &&
+        core_phase != TrackPlayerPhase::Faulted) {
+        ok = core_player_->resume();
+    }
+    if (!ok && restart_track.has_value()) {
+        const int64_t pos = std::max<int64_t>(0, core_player_->getPositionMs());
+        return start(*restart_track, StartReason::PlayCommand, pos, false);
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         command_seq_ = cmd_seq;
