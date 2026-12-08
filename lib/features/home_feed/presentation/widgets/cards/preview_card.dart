@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:musify_mu/core/color/color_extraction_service.dart';
 import 'package:musify_mu/core/navigation/spotify_uri_navigator.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_download_badge.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_track_card_fader.dart';
 import 'package:musify_mu/core/widgets/app_network_image.dart';
 import 'package:musify_mu/features/home_feed/domain/models/spotify_entity.dart';
 import 'package:musify_mu/features/home_feed/presentation/extensions/spotify_entity_presentation.dart';
@@ -130,8 +132,9 @@ class _PreviewCardState extends State<PreviewCard> {
     final bgColor = _parseBackgroundColor();
     final topColor = Color.lerp(bgColor, const Color(0xFF141414), 0.25) ?? bgColor;
     final darkerColor = Color.lerp(bgColor, Colors.black, 0.70) ?? Colors.black;
+    final isSingleAudio = widget.item.isSingleAudioEntity;
 
-    return GestureDetector(
+    final card = GestureDetector(
       onTap: () => SpotifyUriNavigator.openUri(context, widget.item.uri),
       child: Container(
         width: double.infinity,
@@ -188,19 +191,37 @@ class _PreviewCardState extends State<PreviewCard> {
                         overflow: TextOverflow.ellipsis,
                       ),
                       const SizedBox(height: 4),
-                      Text(
-                        trait.creatorName.isNotEmpty
-                            ? trait.creatorName
-                            : (widget.item.cardSubtitle.isNotEmpty
-                                ? widget.item.cardSubtitle
-                                : 'Spotify'),
-                        style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.7),
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                      Row(
+                        children: [
+                          if (isSingleAudio)
+                            OfflineDownloadBadge.track(
+                              trackUri: widget.item.uri,
+                              padding: const EdgeInsets.only(right: 5),
+                              size: 12,
+                            )
+                          else
+                            OfflineDownloadBadge.context(
+                              contextUri: widget.item.uri,
+                              padding: const EdgeInsets.only(right: 5),
+                              size: 12,
+                            ),
+                          Expanded(
+                            child: Text(
+                              trait.creatorName.isNotEmpty
+                                  ? trait.creatorName
+                                  : (widget.item.cardSubtitle.isNotEmpty
+                                      ? widget.item.cardSubtitle
+                                      : 'Spotify'),
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.7),
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -291,6 +312,17 @@ class _PreviewCardState extends State<PreviewCard> {
           ],
         ),
       ),
+    );
+
+    if (isSingleAudio) {
+      return OfflineTrackCardFader.track(
+        trackUri: widget.item.uri,
+        child: card,
+      );
+    }
+    return OfflineTrackCardFader.context(
+      contextUri: widget.item.uri,
+      child: card,
     );
   }
 

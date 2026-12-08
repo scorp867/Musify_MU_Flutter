@@ -1,6 +1,15 @@
 library;
 
+import 'dart:async' show unawaited;
+
 import 'package:flutter/material.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
+import '../../../../app/di/injection.dart';
+import '../../../../core/offline/application/offline_availability_cubit.dart';
+import '../../../../core/offline/domain/services/offline_download_manager.dart';
+import '../../../../core/offline/presentation/widgets/offline_download_badge.dart';
+import '../../../../core/offline/presentation/widgets/offline_download_button.dart';
+import '../../../../core/offline/presentation/widgets/offline_track_card_fader.dart';
 import '../../../../core/ui/icons/spotify_encore_icons.dart';
 import '../../../../core/widgets/app_network_image.dart';
 import '../../domain/models/playlist_item.dart';
@@ -47,9 +56,25 @@ class PlaylistTrackTile extends StatelessWidget {
       PlaylistItemType.track => _buildTrackTile(context),
     };
 
+    final Widget fadedTile = item.itemType == PlaylistItemType.show
+        ? OfflineTrackCardFader.context(
+            contextUri: item.uri,
+            legacyIsDownloaded: item.isDownloaded,
+            isPlayable: item.isPlayable,
+            child: tileContent,
+          )
+        : OfflineTrackCardFader.track(
+            trackUri: item.uri,
+            fallbackPlayability: item.offlinePlayability,
+            fallbackItemState: item.offlineItemState,
+            legacyIsDownloaded: item.isDownloaded,
+            isPlayable: item.isPlayable,
+            child: tileContent,
+          );
+
     return SpotifySwipeToQueue(
       onSwipeToQueue: onSwipeToQueue,
-      child: tileContent,
+      child: fadedTile,
     );
   }
 
@@ -137,15 +162,13 @@ class PlaylistTrackTile extends StatelessWidget {
                   Row(
                     children: [
                       // Download Status Badge (p3u.Downloaded -> circular green arrow)
-                      if (item.isDownloaded) ...[
-                        Padding(
-                          padding: const EdgeInsets.only(right: 5.0),
-                          child: SpotifyIcon.downloaded(
-                            color: const Color(0xFF1DB954),
-                            size: 13,
-                          ),
-                        ),
-                      ],
+                      OfflineDownloadBadge.track(
+                        trackUri: item.uri,
+                        fallbackItemState: item.offlineItemState,
+                        legacyIsDownloaded: item.isDownloaded,
+                        padding: const EdgeInsets.only(right: 5.0),
+                        size: 13.0,
+                      ),
 
                       // Explicit "E" Badge (s9l.Explicit -> ic_explicit.xml)
                       if (item.isExplicit) ...[
@@ -412,24 +435,7 @@ class PlaylistTrackTile extends StatelessWidget {
                 const SizedBox(width: 4),
 
                 // 3. Download Episode Button
-                SizedBox(
-                  width: 36,
-                  height: 36,
-                  child: IconButton(
-                    icon: item.isDownloaded
-                        ? SpotifyIcon.downloaded(
-                            color: const Color(0xFF1DB954),
-                            size: 22,
-                          )
-                        : SpotifyIcon.download(
-                            color: const Color(0xFFB3B3B3),
-                            size: 22,
-                          ),
-                    onPressed: () {},
-                    padding: EdgeInsets.zero,
-                    tooltip: 'Download episode',
-                  ),
-                ),
+                _buildEpisodeDownloadButton(context),
                 const SizedBox(width: 4),
 
                 // 4. More Options Button
@@ -602,6 +608,65 @@ class PlaylistTrackTile extends StatelessWidget {
       }
     }
     return parts.isNotEmpty ? parts.join(' • ') : 'Episode';
+  }
+
+  Widget _buildEpisodeDownloadButton(BuildContext context) {
+    final cubit = readOptionalOfflineProvider<OfflineAvailabilityCubit>(context);
+    if (cubit == null || item.uri.trim().isEmpty) {
+      final effective = resolveEffectiveOfflineItemState(
+        cubitState: const OfflineItemNotDownloaded(),
+        sawCubitState: false,
+        fallbackItemState: item.offlineItemState,
+        legacyIsDownloaded: item.isDownloaded,
+      );
+      return OfflineDownloadButton(
+        contextState: offlineContextStateFromItemState(effective),
+        iconSize: 22.0,
+        buttonSize: 36.0,
+        onPressed: () => _handleEpisodeDownloadTapped(context, effective),
+      );
+    }
+
+    return BlocSelector<OfflineAvailabilityCubit, OfflineAvailabilityState,
+        OfflineItemState>(
+      bloc: cubit,
+      selector: (state) => state.itemStateFor(item.uri),
+      builder: (context, cubitState) {
+        final effective = resolveEffectiveOfflineItemState(
+          cubitState: cubitState,
+          sawCubitState: cubitState is! OfflineItemNotDownloaded,
+          fallbackItemState: item.offlineItemState,
+          legacyIsDownloaded: item.isDownloaded,
+        );
+        return OfflineDownloadButton(
+          contextState: offlineContextStateFromItemState(effective),
+          iconSize: 22.0,
+          buttonSize: 36.0,
+          onPressed: () => _handleEpisodeDownloadTapped(context, effective),
+        );
+      },
+    );
+  }
+
+  void _handleEpisodeDownloadTapped(
+    BuildContext context,
+    OfflineItemState currentState,
+  ) {
+    final manager = readOptionalOfflineProvider<OfflineDownloadManager>(context) ??
+        (getIt.isRegistered<OfflineDownloadManager>()
+            ? getIt<OfflineDownloadManager>()
+            : null);
+    if (manager == null || item.uri.trim().isEmpty) return;
+
+    final isActive = currentState is OfflineItemDownloaded ||
+        currentState is OfflineItemDownloading ||
+        currentState is OfflineItemWaiting ||
+        currentState is OfflineItemWaitingForRedownload;
+    if (isActive) {
+      unawaited(manager.removeTrackDownload(item.uri));
+    } else {
+      unawaited(manager.downloadTrack(item.uri));
+    }
   }
 
   Widget _buildPlaceholderCover(Widget icon) {

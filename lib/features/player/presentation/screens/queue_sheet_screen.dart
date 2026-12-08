@@ -1236,6 +1236,12 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
               ? ValueKey('track_${_sheetSessionId}_slidedown_$stableIdentity')
               : ValueKey('track_${_sheetSessionId}_$stableIdentity');
 
+          final resolvedTrackUri = switch (track.uri) {
+            final u? when u.trim().isNotEmpty => u.trim(),
+            _ => track.contextTrack?.uri.trim(),
+          };
+          final isLocalOrVault = _isLocalOrVaultQueueTrack(track);
+
           return QueueTrackRow(
             key: itemKey,
             title: track.title,
@@ -1243,6 +1249,8 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
             isQueued: track.isQueued,
             imageUrl: track.imageUrl,
             index: index,
+            trackUri: resolvedTrackUri,
+            isLocalOrVault: isLocalOrVault,
             animateInsert: shouldAnimateInsert,
             animateSlideDown: shouldAnimateSlideDown,
             isClearing: isClearingRow,
@@ -1275,6 +1283,28 @@ class _QueueSheetBodyState extends State<_QueueSheetBody>
         },
       ),
     );
+  }
+
+  static bool _isLocalOrVaultQueueTrack(MockQueueTrack track) {
+    if (track.contextTrack case final ct?) {
+      if (SpotifyTrackEligibilityPolicy.isLocalTrack(ct)) {
+        return true;
+      }
+      final vaultSource = ct.metadata['vault_source_type'];
+      if (vaultSource == 'LOCAL_SANDBOX' || vaultSource == 'LOCAL_REFERENCE') {
+        return true;
+      }
+    }
+    final rawUri = switch (track.uri) {
+      final u? when u.trim().isNotEmpty => u.trim(),
+      _ => switch (track.contextTrack?.uri) {
+          final u? => u.trim(),
+          null => '',
+        },
+    };
+    if (rawUri.isEmpty) return true;
+    return !rawUri.startsWith('spotify:track:') &&
+        !rawUri.startsWith('spotify:episode:');
   }
 
   Widget _proxyDecorator(Widget child, int index, Animation<double> animation) {

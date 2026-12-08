@@ -1,6 +1,8 @@
 library;
 
 import 'package:flutter/material.dart';
+import '../../../../core/offline/domain/entities/offline_states.dart';
+import '../../../../core/offline/presentation/widgets/offline_download_button.dart';
 import '../../../../core/ui/icons/spotify_encore_icons.dart';
 
 /// 1:1 replica of Spotify's Playlist Action Bar (`nk20.java` & `PlayButtonView.java`, `play_button_view.xml`).
@@ -14,6 +16,7 @@ class PlaylistActionRow extends StatelessWidget {
   final bool isOwner;
   final bool isFollowed;
   final bool isDownloaded;
+  final OfflineContextState offlineContextState;
   final bool isShuffleEnabled;
   final bool isPlaying;
   final VoidCallback onFollowTapped;
@@ -27,6 +30,7 @@ class PlaylistActionRow extends StatelessWidget {
     required this.isOwner,
     required this.isFollowed,
     required this.isDownloaded,
+    this.offlineContextState = const OfflineContextNotDownloaded(),
     required this.isShuffleEnabled,
     required this.isPlaying,
     required this.onFollowTapped,
@@ -38,35 +42,21 @@ class PlaylistActionRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final effectiveOfflineState =
+        offlineContextState is! OfflineContextNotDownloaded
+            ? offlineContextState
+            : (isDownloaded
+                ? const OfflineContextDownloaded(0, 0)
+                : const OfflineContextNotDownloaded());
+
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 6.0),
       child: Row(
         children: [
-          // 1. Offline Download Button (Circle with Down Arrow)
-          SizedBox(
-            width: 40,
-            height: 40,
-            child: IconButton(
-              icon: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 200),
-                child: isDownloaded
-                    ? SpotifyIcon.downloaded(
-                        key: const ValueKey<bool>(true),
-                        color: const Color(0xFF1DB954),
-                        size: 24,
-                      )
-                    : SpotifyIcon.download(
-                        key: const ValueKey<bool>(false),
-                        color: const Color(0xFFB3B3B3),
-                        size: 24,
-                      ),
-              ),
-              onPressed: onDownloadTapped,
-              tooltip: isDownloaded
-                  ? 'Downloaded'
-                  : 'Download for offline',
-              padding: EdgeInsets.zero,
-            ),
+          // 1. Offline Download Button (DownloadButtonView parity)
+          OfflineDownloadButton(
+            contextState: effectiveOfflineState,
+            onPressed: onDownloadTapped,
           ),
           const SizedBox(width: 8),
 

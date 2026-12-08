@@ -1,5 +1,10 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:musify_mu/app/di/injection.dart';
+import 'package:musify_mu/core/offline/application/offline_availability_cubit.dart';
+import 'package:musify_mu/core/offline/domain/services/offline_download_manager.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/library_download_progress_banner.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_download_badge.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_track_card_fader.dart';
 import 'package:musify_mu/core/widgets/app_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -168,6 +173,11 @@ class _LibraryViewState extends State<LibraryView> {
                           setState(() => _activeFilter = filter),
                     ),
                   ),
+                ),
+
+                // Active library download queue banner
+                const SliverToBoxAdapter(
+                  child: LibraryDownloadProgressBanner(),
                 ),
 
                 // Sort bar
@@ -425,38 +435,63 @@ class _LibraryItemTile extends StatelessWidget {
     final isLikedSongs = item.uri == 'spotify:collection:tracks';
     final isArtist = item.type == 'artist';
 
-    return ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      leading: SizedBox(
-        width: 56,
-        height: 56,
-        child: isLikedSongs
-            ? _buildLikedSongsIcon()
-            : _buildItemImage(isArtist: isArtist),
-      ),
-      title: Text(
-        item.name,
-        style: const TextStyle(
-          color: Colors.white,
-          fontSize: 15,
-          fontWeight: FontWeight.w500,
+    return OfflineTrackCardFader.context(
+      contextUri: item.uri,
+      child: ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        leading: SizedBox(
+          width: 56,
+          height: 56,
+          child: isLikedSongs
+              ? _buildLikedSongsIcon()
+              : _buildItemImage(isArtist: isArtist),
         ),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-      subtitle: Text(
-        _buildSubtitle(),
-        style: TextStyle(
-          color: Colors.grey.shade400,
-          fontSize: 13,
+        title: Text(
+          item.name,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 15,
+            fontWeight: FontWeight.w500,
+          ),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
         ),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-      onTap: () => SpotifyUriNavigator.openUri(context, item.uri),
-      onLongPress: () => MoreOptionsBottomSheet.show(
-        context,
-        entity: LibraryItemOptionsEntity(item),
+        subtitle: Row(
+          children: [
+            if (!isArtist)
+              OfflineDownloadBadge.context(
+                contextUri: item.uri,
+                padding: const EdgeInsets.only(right: 5),
+                size: 13,
+              ),
+            Expanded(
+              child: Text(
+                _buildSubtitle(),
+                style: TextStyle(
+                  color: Colors.grey.shade400,
+                  fontSize: 13,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+        onTap: () => SpotifyUriNavigator.openUri(context, item.uri),
+        onLongPress: () => MoreOptionsBottomSheet.show(
+          context,
+          entity: LibraryItemOptionsEntity(item),
+          offlineAvailabilityCubitOverride:
+              readOptionalOfflineProvider<OfflineAvailabilityCubit>(context) ??
+                  (getIt.isRegistered<OfflineAvailabilityCubit>()
+                      ? getIt<OfflineAvailabilityCubit>()
+                      : null),
+          offlineDownloadManagerOverride:
+              readOptionalOfflineProvider<OfflineDownloadManager>(context) ??
+                  (getIt.isRegistered<OfflineDownloadManager>()
+                      ? getIt<OfflineDownloadManager>()
+                      : null),
+        ),
       ),
     );
   }

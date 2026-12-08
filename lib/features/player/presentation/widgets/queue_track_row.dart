@@ -1,5 +1,7 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_download_badge.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_track_card_fader.dart';
 import 'package:musify_mu/core/ui/icons/spotify_encore_icons.dart';
 
 import 'player_artwork.dart';
@@ -24,6 +26,8 @@ class QueueTrackRow extends StatefulWidget {
     this.animateSlideDown = false,
     this.isClearing = false,
     this.isTappedPlaying = false,
+    this.trackUri,
+    this.isLocalOrVault = false,
   });
 
   final String title;
@@ -40,6 +44,8 @@ class QueueTrackRow extends StatefulWidget {
   final bool animateSlideDown;
   final bool isClearing;
   final bool isTappedPlaying;
+  final String? trackUri;
+  final bool isLocalOrVault;
 
   @override
   State<QueueTrackRow> createState() => _QueueTrackRowState();
@@ -325,149 +331,168 @@ class _QueueTrackRowState extends State<QueueTrackRow>
 
   @override
   Widget build(BuildContext context) {
-    // Pre-built static row subtree wrapped in its own RepaintBoundary + ColoredBox.
-    final cachedRowLayer = RepaintBoundary(
-      child: ColoredBox(
-        color: PlayerColors.background,
-        child: SizedBox(
-          height: 64,
-          child: Row(
-            children: [
-              Expanded(
-                child: RawGestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  gestures: <Type, GestureRecognizerFactory>{
-                    _StrictHorizontalDragGestureRecognizer:
-                        GestureRecognizerFactoryWithHandlers<
-                            _StrictHorizontalDragGestureRecognizer>(
-                      () => _StrictHorizontalDragGestureRecognizer(
-                        debugOwner: this,
-                      ),
-                      (_StrictHorizontalDragGestureRecognizer instance) {
-                        instance
-                          ..onStart = _onHorizontalDragStart
-                          ..onUpdate = _onHorizontalDragUpdate
-                          ..onEnd = _onHorizontalDragEnd
-                          ..onCancel = _onHorizontalDragCancel;
-                      },
-                    ),
-                  },
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      onTap: widget.onTap,
-                      splashColor: Colors.white.withValues(alpha: 0.06),
-                      highlightColor: Colors.white.withValues(alpha: 0.03),
-                      child: SizedBox(
-                        height: 64,
-                        child: Padding(
-                          padding: const EdgeInsets.only(left: 16),
-                          child: Row(
-                            children: [
-                              // 48x48 Artwork with 4dp corners
-                              ClipRRect(
-                                borderRadius: const BorderRadius.all(
-                                  Radius.circular(4),
-                                ),
-                                child: SizedBox(
-                                  width: 48,
-                                  height: 48,
-                                  child: PlayerArtworkImage(
-                                    imageUrl: widget.imageUrl,
-                                    artworkWidth: 48,
-                                    artworkHeight: 48,
-                                    placeholderIconSize: 20,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 12),
+    final normalizedUri = switch (widget.trackUri) {
+      final raw? => raw.trim(),
+      null => '',
+    };
+    final hasRemoteSpotifyUri =
+        !widget.isLocalOrVault && normalizedUri.isNotEmpty;
 
-                              // Title + Subtitle (with QueuedBadgeView)
-                              Expanded(
-                                child: Padding(
-                                  padding: const EdgeInsets.only(right: 12),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
+    final Widget rowContent = SizedBox(
+      height: 64,
+      child: Row(
+        children: [
+          Expanded(
+            child: RawGestureDetector(
+              behavior: HitTestBehavior.opaque,
+              gestures: <Type, GestureRecognizerFactory>{
+                _StrictHorizontalDragGestureRecognizer:
+                    GestureRecognizerFactoryWithHandlers<
+                        _StrictHorizontalDragGestureRecognizer>(
+                  () => _StrictHorizontalDragGestureRecognizer(
+                    debugOwner: this,
+                  ),
+                  (_StrictHorizontalDragGestureRecognizer instance) {
+                    instance
+                      ..onStart = _onHorizontalDragStart
+                      ..onUpdate = _onHorizontalDragUpdate
+                      ..onEnd = _onHorizontalDragEnd
+                      ..onCancel = _onHorizontalDragCancel;
+                  },
+                ),
+              },
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  onTap: widget.onTap,
+                  splashColor: Colors.white.withValues(alpha: 0.06),
+                  highlightColor: Colors.white.withValues(alpha: 0.03),
+                  child: SizedBox(
+                    height: 64,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 16),
+                      child: Row(
+                        children: [
+                          // 48x48 Artwork with 4dp corners
+                          ClipRRect(
+                            borderRadius: const BorderRadius.all(
+                              Radius.circular(4),
+                            ),
+                            child: SizedBox(
+                              width: 48,
+                              height: 48,
+                              child: PlayerArtworkImage(
+                                imageUrl: widget.imageUrl,
+                                artworkWidth: 48,
+                                artworkHeight: 48,
+                                placeholderIconSize: 20,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+
+                          // Title + Subtitle (with QueuedBadgeView & DownloadBadge)
+                          Expanded(
+                            child: Padding(
+                              padding: const EdgeInsets.only(right: 12),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    widget.title.isNotEmpty
+                                        ? widget.title
+                                        : 'Unknown Track',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: widget.isTappedPlaying
+                                          ? PlayerColors.accent
+                                          : Colors.white,
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w500,
+                                      letterSpacing: -0.15,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Row(
                                     children: [
-                                      Text(
-                                        widget.title.isNotEmpty
-                                            ? widget.title
-                                            : 'Unknown Track',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          color: widget.isTappedPlaying
-                                              ? PlayerColors.accent
-                                              : Colors.white,
-                                          fontSize: 15,
-                                          fontWeight: FontWeight.w500,
-                                          letterSpacing: -0.15,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Row(
-                                        children: [
-                                          if (widget.isQueued)
-                                            Padding(
-                                              padding: const EdgeInsets.only(
-                                                right: 5,
-                                              ),
-                                              child: SpotifyIcon.queueBadge(
-                                                color: PlayerColors.accent,
-                                                size: 13,
-                                              ),
-                                            ),
-                                          Expanded(
-                                            child: Text(
-                                              widget.artist.isNotEmpty
-                                                  ? widget.artist
-                                                  : 'Unknown Artist',
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                color:
-                                                    PlayerColors.textSecondary,
-                                                fontSize: 13,
-                                                fontWeight: FontWeight.w400,
-                                              ),
-                                            ),
+                                      if (widget.isQueued)
+                                        Padding(
+                                          padding: const EdgeInsets.only(
+                                            right: 5,
                                           ),
-                                        ],
+                                          child: SpotifyIcon.queueBadge(
+                                            color: PlayerColors.accent,
+                                            size: 13,
+                                          ),
+                                        ),
+                                      if (hasRemoteSpotifyUri)
+                                        OfflineDownloadBadge.track(
+                                          trackUri: normalizedUri,
+                                          padding: const EdgeInsets.only(
+                                            right: 5,
+                                          ),
+                                          size: 13,
+                                        ),
+                                      Expanded(
+                                        child: Text(
+                                          widget.artist.isNotEmpty
+                                              ? widget.artist
+                                              : 'Unknown Artist',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: PlayerColors.textSecondary,
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w400,
+                                          ),
+                                        ),
                                       ),
                                     ],
                                   ),
-                                ),
+                                ],
                               ),
-                            ],
+                            ),
                           ),
-                        ),
+                        ],
                       ),
                     ),
                   ),
                 ),
               ),
+            ),
+          ),
 
-              // Drag handle (encore_icon_sort, marginEnd=8dp)
-              // Kept outside horizontal swipe GestureDetector for instant drag start
-              if (widget.showDragHandle)
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ReorderableDragStartListener(
-                    index: widget.index,
-                    child: Container(
-                      padding: const EdgeInsets.all(12),
-                      color: Colors.transparent,
-                      child: SpotifyIcon.sort(
-                        color: Colors.white.withValues(alpha: 0.75),
-                        size: 20,
-                      ),
-                    ),
+          // Drag handle (encore_icon_sort, marginEnd=8dp)
+          // Kept outside horizontal swipe GestureDetector for instant drag start
+          if (widget.showDragHandle)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: ReorderableDragStartListener(
+                index: widget.index,
+                child: Container(
+                  padding: const EdgeInsets.all(12),
+                  color: Colors.transparent,
+                  child: SpotifyIcon.sort(
+                    color: Colors.white.withValues(alpha: 0.75),
+                    size: 20,
                   ),
                 ),
-            ],
-          ),
+              ),
+            ),
+        ],
+      ),
+    );
+
+    // Pre-built static row subtree wrapped in its own RepaintBoundary + ColoredBox.
+    final cachedRowLayer = RepaintBoundary(
+      child: ColoredBox(
+        color: PlayerColors.background,
+        child: OfflineTrackCardFader.track(
+          trackUri: normalizedUri,
+          isAlwaysOfflineAvailable: !hasRemoteSpotifyUri,
+          child: rowContent,
         ),
       ),
     );
