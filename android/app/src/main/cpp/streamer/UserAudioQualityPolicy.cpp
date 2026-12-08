@@ -86,6 +86,19 @@ bool UserAudioQualityPolicy::isPremiumCatalogue(std::string_view catalogue) noex
            equalsIgnoreCaseAscii(catalogue, "student");
 }
 
+StreamQualityTier UserAudioQualityPolicy::formatCodeToQualityTier(int32_t format_code) noexcept {
+    switch (format_code) {
+        case kOggVorbis96:
+            return StreamQualityTier::Normal;
+        case kOggVorbis160:
+            return StreamQualityTier::High;
+        case kOggVorbis320:
+            return StreamQualityTier::VeryHigh;
+        default:
+            return StreamQualityTier::Normal;
+    }
+}
+
 uint32_t UserAudioQualityPolicy::formatCodeToBitrateLevelWire(int32_t format_code) noexcept {
     switch (format_code) {
         case kOggVorbis96:
@@ -244,6 +257,69 @@ ResolvedQualityPlan UserAudioQualityPolicy::selectCandidates(
             plan.ordered_candidates.push_back(cand);
         }
     }
+    return plan;
+}
+
+ResolvedQualityPlan UserAudioQualityPolicy::selectDownloadCandidates(
+    const std::vector<metadata::AudioFileDescriptor>& files,
+    std::string_view catalogue,
+    std::optional<StreamQualityTier> override_tier) const {
+    const AudioQualitySettings cfg = settingsSnapshot();
+    const bool premium_entitled = isPremiumCatalogue(catalogue);
+    const StreamQualityTier requested = override_tier.value_or(cfg.download_quality);
+
+    StreamQualityTier effective_target = requested;
+    bool target_available = true;
+    if (requested == StreamQualityTier::Auto) {
+        effective_target = StreamQualityTier::High;
+    } else if (requested == StreamQualityTier::VeryHigh && !premium_entitled) {
+        effective_target = StreamQualityTier::High;
+        target_available = false;
+    }
+
+    std::vector<int32_t> priority_formats = buildFormatPriorityOrder(
+        effective_target,
+        premium_entitled,
+        NetworkTransportKind::Wifi,
+        network::NetworkQuality::Fast,
+        /*allow_auto_adjust=*/false);
+
+    std::vector<metadata::AudioFileDescriptor> base;
+    base.reserve(3);
+    auto append_if_present = [&](int32_t fmt) {
+        for (const auto& f : files) {
+            if (f.format != fmt || f.file_id_hex.empty()) continue;
+            const bool already_added = std::any_of(
+                base.begin(), base.end(), [&](const metadata::AudioFileDescriptor& ex) {
+                    return ex.format == f.format && ex.file_id_hex == f.file_id_hex;
+                });
+            if (!already_added) {
+                base.push_back(f);
+            }
+        }
+    };
+
+    for (const int32_t fmt : priority_formats) {
+        append_if_present(fmt);
+    }
+
+    if (base.empty()) {
+        constexpr std::array<int32_t, 3> kAnyOggFallback = {
+            kOggVorbis160,
+            kOggVorbis96,
+            kOggVorbis320,
+        };
+        for (const int32_t fmt : kAnyOggFallback) {
+            append_if_present(fmt);
+        }
+    }
+
+    ResolvedQualityPlan plan;
+    plan.requested_tier = requested;
+    plan.effective_target_tier = effective_target;
+    plan.target_available = target_available;
+    plan.is_auto = (requested == StreamQualityTier::Auto);
+    plan.ordered_candidates = std::move(base);
     return plan;
 }
 

@@ -111,6 +111,8 @@ public:
     using MetadataChangedCallback = std::function<void(const std::string& uri, const TrackInfo& info)>;
     using MetadataBatchChangedCallback =
         std::function<void(const std::vector<std::pair<std::string, TrackInfo>>& updates)>;
+    using BatchSettledCallback =
+        std::function<void(const std::vector<std::string>& uris, bool transient_network_failure)>;
     using ResolutionFailedCallback =
         std::function<void(const std::string& uri, int32_t error_code, const std::string& message)>;
     using PostTransportFn = std::function<network::HttpResponse(
@@ -154,6 +156,9 @@ public:
     /// Cancels a queued (not yet in-flight) metadata resolution request when superseded by a track switch.
     void cancelResolution(const std::string& entity_uri);
 
+    /// Ensures any in-memory `TrackInfo` for `entity_uri` is persisted into `DiskCache`.
+    bool persistCachedTrackInfo(const std::string& entity_uri) const;
+
     /// Thread-safely clears all cached track metadata, cancels queued/in-flight
     /// metadata resolutions, and invalidates stale responses on logout or user switch
     /// while preserving the worker thread and registered listeners.
@@ -164,6 +169,9 @@ public:
 
     int32_t addBatchListener(MetadataBatchChangedCallback callback);
     void removeBatchListener(int32_t listener_id);
+
+    int32_t addBatchSettledListener(BatchSettledCallback callback);
+    void removeBatchSettledListener(int32_t listener_id);
 
     int32_t addFailureListener(ResolutionFailedCallback callback);
     void removeFailureListener(int32_t listener_id);
@@ -192,6 +200,7 @@ private:
                               size_t payload_len,
                               TrackInfo& out_snapshot);
     void notifyBatch(const std::vector<std::pair<std::string, TrackInfo>>& updates);
+    void notifyBatchSettled(const std::vector<std::string>& uris, bool transient_network_failure);
     void notifyFailure(const std::string& uri, int32_t error_code, const std::string& message);
     void persistTrackInfo(const TrackInfo& info) const;
 
@@ -225,6 +234,7 @@ private:
     int32_t next_listener_id_{1};
     std::unordered_map<int32_t, MetadataChangedCallback> listeners_;
     std::unordered_map<int32_t, MetadataBatchChangedCallback> batch_listeners_;
+    std::unordered_map<int32_t, BatchSettledCallback> batch_settled_listeners_;
     std::unordered_map<int32_t, ResolutionFailedCallback> failure_listeners_;
 };
 

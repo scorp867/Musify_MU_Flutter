@@ -44,13 +44,13 @@ fi
 if [[ -n "$NC_DIR" ]]; then
   for f in cache/DiskCache.h content_delivery/HeadFileManager.h content_delivery/StorageResolveClient.h \
            network/HttpRangeStreamCache.h network/NativeHttpClient.h network/NativeTrafficController.h \
-           streamer/FileStreamerImpl.h; do
+           streamer/FileStreamerImpl.h streamer/IAudioQualityPolicy.h; do
     cp -f "${NC_DIR}/${f}" "${TCPP}/${f}"
   done
 else
   for f in cache/DiskCache.h content_delivery/HeadFileManager.h content_delivery/StorageResolveClient.h \
            network/HttpRangeStreamCache.h network/NativeHttpClient.h network/NativeTrafficController.h \
-           streamer/FileStreamerImpl.h; do
+           streamer/FileStreamerImpl.h streamer/IAudioQualityPolicy.h; do
     cp -f "${SCRIPT_DIR}/contract_inc/${f}" "${TCPP}/${f}"
   done
 fi
@@ -73,6 +73,16 @@ SRCS=(
   "${SCRIPT_DIR}/player_bridge_host_tests.cpp"
 )
 
+OFFLINE_SRCS=(
+  "${TCPP}/cache/DiskCache.cpp"
+  "${TCPP}/metadata/TrackInfoProvider.cpp"
+  "${TCPP}/streamer/UserAudioQualityPolicy.cpp"
+  "${TCPP}/streamer/FileStreamerImpl.cpp"
+  "${TCPP}/offline/OfflineDownloadManager.cpp"
+  "${SCRIPT_DIR}/mock_deps.cpp"
+  "${SCRIPT_DIR}/player_bridge_host_tests.cpp"
+)
+
 JOBS="$(nproc 2>/dev/null || echo 4)"
 if [[ "$JOBS" -gt 6 ]]; then JOBS=6; fi
 
@@ -81,7 +91,8 @@ build_and_run() {
   local flags="$2"
   local run_prefix="$3"
   local odir="${OBJS}/${tag}"
-  mkdir -p "$odir"
+  local odir_off="${OBJS}/${tag}_offline"
+  mkdir -p "$odir" "$odir_off"
   export PB_CXXFLAGS="-std=c++20 ${flags} -Wall -Wextra -Werror -fno-exceptions -pthread -I${SCRIPT_DIR}/contract_sys -I${SCRIPT_DIR} -I${TCPP}"
   echo "=== Building ${tag} (-j${JOBS}) ==="
   for s in "${SRCS[@]}"; do
@@ -90,6 +101,15 @@ build_and_run() {
   g++ -std=c++20 ${flags} -pthread "${odir}"/*.o -o "${WORK}/tests_${tag}"
   echo "=== Running ${tag} ==="
   eval "${run_prefix} \"${WORK}/tests_${tag}\""
+
+  export PB_OFFLINE_CXXFLAGS="${PB_CXXFLAGS} -DMUSIFY_OFFLINE_ENGINE_HOST_TEST=1"
+  echo "=== Building ${tag}_offline (-j${JOBS}) ==="
+  for s in "${OFFLINE_SRCS[@]}"; do
+    printf '%s\0%s/%s.o\0' "$s" "$odir_off" "$(basename "$s")"
+  done | xargs -0 -n2 -P"$JOBS" bash -c 'g++ $PB_OFFLINE_CXXFLAGS -c "$1" -o "$2"' _
+  g++ -std=c++20 ${flags} -pthread "${odir_off}"/*.o -o "${WORK}/offline_tests_${tag}"
+  echo "=== Running ${tag}_offline ==="
+  eval "${run_prefix} \"${WORK}/offline_tests_${tag}\""
 }
 
 if [[ "$RUN_RELEASE" -eq 1 ]]; then

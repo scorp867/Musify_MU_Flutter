@@ -9,6 +9,8 @@
 
 #include "AudioEngine.h"
 #include "DataSource.h"
+#include "content_delivery/StorageResolveClient.h"
+#include "drm/PlayPlayLicenseClient.h"
 #include "streamer/FileStreamerImpl.h"
 
 namespace spotify::player::test {
@@ -112,5 +114,22 @@ void simulateSeekLanded(AudioEngine* engine, int64_t landed_ms);
 void simulateEos(AudioEngine* engine);
 void simulateTrackTransition(AudioEngine* engine, uint64_t new_token, int64_t dur_ms);
 void simulateDetailedFailure(AudioEngine* engine, EngineStatus status, const std::string& reason);
+
+struct OfflineMockController {
+    std::atomic<bool> online{true};
+    std::mutex mu;
+    std::function<drm::PlayPlayResult(const std::string&, network::AcquisitionIntent)> on_playplay;
+    std::function<content_delivery::StorageResolveResult(
+        int32_t, const std::string&, network::AcquisitionIntent, bool)>
+        on_storage_resolve;
+    std::function<std::string(const std::string&, const network::CancelPredicate&)>
+        on_acquire_head;
+    std::function<bool(const std::string&, const std::string&, const network::CancelPredicate&)>
+        on_stream_head;
+};
+
+OfflineMockController& offlineMockController();
+void resetOfflineMockController();
+void setMockOnline(bool online);
 
 }  // namespace spotify::player::test

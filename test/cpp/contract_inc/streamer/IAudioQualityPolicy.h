@@ -38,6 +38,8 @@ struct AudioQualitySettings {
     StreamQualityTier cellular_quality{StreamQualityTier::Auto};
     bool allow_auto_adjust{true};
     bool background_complete_active_track{true};
+    StreamQualityTier download_quality{StreamQualityTier::High};
+    bool download_over_cellular{false};
 
     bool operator==(const AudioQualitySettings&) const noexcept = default;
 };
@@ -89,6 +91,11 @@ public:
     [[nodiscard]] virtual ResolvedQualityPlan selectCandidates(
         const std::vector<metadata::AudioFileDescriptor>& files,
         const QualityPolicyContext& ctx) const = 0;
+
+    [[nodiscard]] virtual ResolvedQualityPlan selectDownloadCandidates(
+        const std::vector<metadata::AudioFileDescriptor>& files,
+        std::string_view catalogue,
+        std::optional<StreamQualityTier> override_tier = std::nullopt) const = 0;
 
     [[nodiscard]] virtual bool isTierAllowedForCatalogue(
         StreamQualityTier tier,

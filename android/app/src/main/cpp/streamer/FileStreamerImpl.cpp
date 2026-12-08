@@ -339,7 +339,7 @@ bool FileStreamerImpl::hasCachedFullTrackStream(const metadata::TrackInfo& info)
 
     auto& disk_cache = head_manager_.diskCache();
     // Only consider complete disk hit fast-path sufficient when the top preferred candidate is
-    // complete (or when offline/app-offline, any candidate suffices).
+    // complete (or when offline/app-offline, any candidate or active-user pinned download suffices).
     const auto& top = candidates.front();
     if (disk_cache.isStreamComplete(
             top.file_id_hex, network::HttpRangeStreamCache::kBlockSize) &&
@@ -347,7 +347,9 @@ bool FileStreamerImpl::hasCachedFullTrackStream(const metadata::TrackInfo& info)
         return true;
     }
 
-    const bool offline = !network::NativeTrafficController::instance().isOnline();
+    const auto policy = qualityPolicy();
+    const bool offline = !network::NativeTrafficController::instance().isOnline() ||
+                         (policy && policy->offlineModeSnapshot());
     if (!offline) {
         return false;
     }
@@ -358,19 +360,58 @@ bool FileStreamerImpl::hasCachedFullTrackStream(const metadata::TrackInfo& info)
             return true;
         }
     }
-    return false;
-}
-
-bool FileStreamerImpl::hasCachedOfflinePlayableStream(const metadata::TrackInfo& info) const {
-    if (!info.pass_through_url.empty()) return false;
-    const auto candidates = orderOggCandidatesForSession(info.files);
-    for (const auto& candidate : candidates) {
-        if (tryOfflineDiskCacheHit(candidate.format, candidate.file_id_hex, /*allow_partial=*/true)
-                .has_value()) {
+    if (const auto pin = disk_cache.findActiveUserPinForTrack(info.uri)) {
+        if (disk_cache.isStreamComplete(
+                pin->file_id_hex, network::HttpRangeStreamCache::kBlockSize) &&
+            playplay_client_.tryGetCachedPayload(pin->file_id_hex).has_value()) {
             return true;
         }
     }
     return false;
+}
+
+bool FileStreamerImpl::hasCachedOfflinePlayableStream(const metadata::TrackInfo& info) const {
+    if (!info.pass_through_url.empty() || !info.hasPlayableSource()) return false;
+    const auto candidates = orderOggCandidatesForSession(info.files);
+    for (const auto& candidate : candidates) {
+        if (tryOfflineDiskCacheHit(candidate.format, candidate.file_id_hex, /*allow_partial=*/false)
+                .has_value()) {
+            return true;
+        }
+    }
+    auto& disk_cache = head_manager_.diskCache();
+    if (const auto pin = disk_cache.findActiveUserPinForTrack(info.uri)) {
+        for (const auto& file : info.files) {
+            if (file.file_id_hex == pin->file_id_hex &&
+                tryOfflineDiskCacheHit(file.format, file.file_id_hex, /*allow_partial=*/false)
+                    .has_value()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+int32_t FileStreamerImpl::getTrackPlayability(
+    const metadata::TrackInfoProvider& track_info_provider,
+    const std::string& track_uri) const {
+    if (track_uri.empty()) return 0;
+    const auto info = track_info_provider.getCached(track_uri);
+    if (!info.has_value() || !info->pass_through_url.empty() || !info->hasPlayableSource()) {
+        return 0;
+    }
+    auto& disk_cache = head_manager_.diskCache();
+    if (const auto pin = disk_cache.findActiveUserPinForTrack(track_uri)) {
+        if (disk_cache.isStreamComplete(
+                pin->file_id_hex, network::HttpRangeStreamCache::kBlockSize) &&
+            playplay_client_.tryGetCachedPayload(pin->file_id_hex).has_value()) {
+            return 2;  // Downloaded (explicitly pinned + complete + key + TrackInfo)
+        }
+    }
+    if (hasCachedOfflinePlayableStream(*info)) {
+        return 1;  // CachedComplete (volatile complete cache + key + TrackInfo)
+    }
+    return 0;  // Unavailable
 }
 
 std::optional<ResolvedFullStream> FileStreamerImpl::tryOfflineDiskCacheHit(
@@ -473,7 +514,7 @@ ResolvedFullStream FileStreamerImpl::resolveOggStreamInternal(
     if (!force_refresh) {
         if (!route_online) {
             if (auto offline_hit = tryOfflineDiskCacheHit(
-                    format_code, file_id_hex, /*allow_partial=*/true)) {
+                    format_code, file_id_hex, /*allow_partial=*/false)) {
                 FS_LOGI("Offline DiskCache+PlayPlay hit (fileId=%s, format=%d, complete=%d, prefixBytes=%lld)",
                         file_id_hex.c_str(),
                         static_cast<int>(format_code),
@@ -641,10 +682,10 @@ ResolvedFullStream FileStreamerImpl::resolveOggStreamInternal(
         }
 
         // Network/DNS/timeout failure (e.g. Wi-Fi connected with no valid internet):
-        // fall back cleanly to any partial/prefix/head disk cache before giving up.
+        // fall back cleanly to any complete cached disk hit before giving up.
         if (!force_refresh && isNetworkUnreachableError(out.status)) {
             if (auto fallback_hit = tryOfflineDiskCacheHit(
-                    format_code, file_id_hex, /*allow_partial=*/true)) {
+                    format_code, file_id_hex, /*allow_partial=*/false)) {
                 FS_LOGI("Network failure fallback -> DiskCache+PlayPlay hit (fileId=%s, fmt=%d, complete=%d)",
                         file_id_hex.c_str(),
                         static_cast<int>(format_code),
@@ -758,21 +799,29 @@ std::optional<ResolvedFullStream> FileStreamerImpl::resolveFullTrackStream(
 
     const bool route_online = network::NativeTrafficController::instance().isOnline();
 
-    // Explicit offline path: prefer 100%-complete cached track first, then
-    // contiguous prefix + PlayPlay key + Chunk 0 head across ANY candidate format on disk.
-    // Uncached BackgroundPrefetch fails fast; InteractivePlayback falls through to
-    // StorageResolve + PlayPlay WaitForOnline so playback holds in Buffering and resumes.
+    // Explicit offline path: ONLY 100%-complete cached track + PlayPlay key is playable offline.
+    // Uncached / partial-prefix / head-only BackgroundPrefetch fails fast; InteractivePlayback
+    // falls through to StorageResolve + PlayPlay WaitForOnline so playback holds in Buffering and resumes.
     if (!route_online) {
-        for (const bool allow_partial : {false, true}) {
-            for (const auto& candidate : candidates) {
-                if (auto hit = tryOfflineDiskCacheHit(
-                        candidate.format, candidate.file_id_hex, allow_partial)) {
-                    FS_LOGI("Offline DiskCache+PlayPlay hit for %s (fileId=%s, format=%d, complete=%d)",
-                            info.uri.c_str(),
-                            candidate.file_id_hex.c_str(),
-                            static_cast<int>(candidate.format),
-                            hit->is_complete_offline ? 1 : 0);
-                    return hit;
+        for (const auto& candidate : candidates) {
+            if (auto hit = tryOfflineDiskCacheHit(
+                    candidate.format, candidate.file_id_hex, /*allow_partial=*/false)) {
+                FS_LOGI("Offline DiskCache+PlayPlay hit for %s (fileId=%s, format=%d, complete=%d)",
+                        info.uri.c_str(),
+                        candidate.file_id_hex.c_str(),
+                        static_cast<int>(candidate.format),
+                        hit->is_complete_offline ? 1 : 0);
+                return hit;
+            }
+        }
+        auto& disk_cache = head_manager_.diskCache();
+        if (const auto pin = disk_cache.findActiveUserPinForTrack(info.uri)) {
+            for (const auto& file : info.files) {
+                if (file.file_id_hex == pin->file_id_hex) {
+                    if (auto hit = tryOfflineDiskCacheHit(
+                            file.format, file.file_id_hex, /*allow_partial=*/false)) {
+                        return hit;
+                    }
                 }
             }
         }
@@ -814,19 +863,17 @@ std::optional<ResolvedFullStream> FileStreamerImpl::resolveFullTrackStream(
 
     // Even when route_online == true (e.g. Wi-Fi connected without valid WAN internet), if all
     // online resolution attempts failed with transport/timeout errors, search ALL candidates for
-    // any complete or partial cached stream on disk before returning an explicit error.
+    // a complete cached stream on disk before returning an explicit error.
     if (last_error.has_value() && isNetworkUnreachableError(last_error->status)) {
-        for (const bool allow_partial : {false, true}) {
-            for (const auto& candidate : candidates) {
-                if (auto hit = tryOfflineDiskCacheHit(
-                        candidate.format, candidate.file_id_hex, allow_partial)) {
-                    FS_LOGI("Online-timeout DiskCache fallback hit for %s (fileId=%s, fmt=%d, complete=%d)",
-                            info.uri.c_str(),
-                            candidate.file_id_hex.c_str(),
-                            static_cast<int>(candidate.format),
-                            hit->is_complete_offline ? 1 : 0);
-                    return hit;
-                }
+        for (const auto& candidate : candidates) {
+            if (auto hit = tryOfflineDiskCacheHit(
+                    candidate.format, candidate.file_id_hex, /*allow_partial=*/false)) {
+                FS_LOGI("Online-timeout DiskCache fallback hit for %s (fileId=%s, fmt=%d, complete=%d)",
+                        info.uri.c_str(),
+                        candidate.file_id_hex.c_str(),
+                        static_cast<int>(candidate.format),
+                        hit->is_complete_offline ? 1 : 0);
+                return hit;
             }
         }
     }
