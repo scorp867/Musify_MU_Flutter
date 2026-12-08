@@ -41,7 +41,9 @@ public:
     static constexpr size_t kBlockSize = 64 * 1024;
     static constexpr size_t kPinnedHeaderBlocks = 4;
     static constexpr size_t kMaxCachedBlocks = 192;
-    static constexpr size_t kForegroundWorkers = 2;
+    static constexpr size_t kForegroundWorkers = 3;
+    static constexpr size_t kNormalSpanBlocks = 4;
+    static constexpr size_t kSeekScanSpanBlocks = 16;
     static constexpr const char* kOfflineSyntheticUrlPrefix =
         "https://offline-cache.spotify.local/audio/";
 
@@ -81,6 +83,9 @@ public:
     /// Alias for onSeek() used by IAudioDataSource::preemptPrefetch().
     void preemptPrefetch() noexcept;
 
+    /// Enables multi-block parallel read-ahead spans during sequential seek-table scans.
+    void setSeekScanMode(bool enabled) noexcept;
+
     /// Cancels active work, joins worker threads, and releases in-memory blocks.
     void close() noexcept;
 
@@ -117,6 +122,7 @@ private:
         size_t block_index{0};
         uint64_t seek_epoch{0};
         std::shared_ptr<InFlightBlock> flight;
+        bool is_lookahead{false};
     };
 
     [[nodiscard]] ssize_t readFromBlock(
@@ -149,6 +155,7 @@ private:
 
     [[nodiscard]] static bool isOfflineSyntheticUrl(const std::string& url) noexcept;
 
+    void clearQueuedFlightsLocked(BlockTransferPhase terminal_phase) noexcept;
     void insertBlockLocked(size_t block_index, std::shared_ptr<const std::vector<uint8_t>> data);
     void touchLruLocked(size_t block_index);
     void startWorkersIfNeeded();
@@ -169,6 +176,7 @@ private:
     std::atomic<int64_t> total_size_{-1};
     std::atomic<bool> canceled_{false};
     std::atomic<bool> closed_{false};
+    std::atomic<bool> seek_scan_mode_{false};
     std::atomic<uint64_t> seek_epoch_{0};
 
     mutable std::mutex mu_;
@@ -180,6 +188,7 @@ private:
     std::unordered_map<size_t, std::list<size_t>::iterator> lru_map_;
     std::unordered_map<size_t, std::shared_ptr<InFlightBlock>> in_flight_;
     std::deque<ForegroundRequest> fg_queue_;
+    size_t seek_scan_cursor_{0};
 
     WorkerPoolState worker_pool_state_{WorkerPoolState::Unstarted};
     std::array<std::thread, kForegroundWorkers> fg_threads_;

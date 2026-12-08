@@ -6,8 +6,10 @@
 #include "TrackPlayer.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -16,7 +18,7 @@
 namespace spotify::player::rendering {
 
 /// 1:1 equivalent of liborbit's `CoreAudioTrackPlayer`:
-/// Bridges `FileStreamerImpl` (Ogg Vorbis head + storage-resolve CDN + Widevine) to `AudioEngine`.
+/// Bridges `FileStreamerImpl` (Ogg Vorbis head + storage-resolve CDN + PlayPlay) to `AudioEngine`.
 class CoreAudioTrackPlayer {
 public:
     using EosHandler = std::function<void()>;
@@ -66,10 +68,24 @@ public:
     [[nodiscard]] TrackPlayerPhase getPhase() const;
 
 private:
+    struct TrackAttemptState {
+        enum class Outcome : uint8_t {
+            Pending = 0,
+            Ready = 1,
+            Restricted = 2,
+            Failed = 3,
+        };
+        std::mutex mutex;
+        std::condition_variable cv;
+        Outcome outcome{Outcome::Pending};
+        bool fallback_available{false};
+    };
+
     uint64_t beginTrackSession(std::optional<metadata::TrackInfo> info,
                                int64_t duration_hint_ms,
                                int64_t start_position_ms,
                                PlaybackIntent intent);
+    void wakeAndClearActiveAttempt();
     uint64_t cancelWorker(std::optional<EngineState> quiesce_state = std::nullopt);
     void prefetchUpcomingTrack(const network::CancelPredicate& cancel_pred = nullptr);
     void notifyPhaseChanged(TrackPlayerPhase phase);
@@ -80,6 +96,7 @@ private:
     std::shared_ptr<std::atomic<bool>> alive_flag_{std::make_shared<std::atomic<bool>>(true)};
 
     mutable std::mutex mutex_;
+    std::shared_ptr<TrackAttemptState> active_attempt_;
     std::mutex worker_mutex_;
     std::thread stream_worker_;
     std::atomic<uint64_t> session_gen_{0};

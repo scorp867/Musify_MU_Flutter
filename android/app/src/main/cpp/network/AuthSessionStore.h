@@ -37,6 +37,7 @@ struct AuthCredentials {
     std::string country;
     std::string catalogue;
     std::string accept_language;
+    std::string timezone;
     std::string cache_dir;
     uint64_t generation{0};
 
@@ -77,6 +78,9 @@ public:
     }
 
     [[nodiscard]] AuthCredentials snapshot() const;
+
+    void set_timezone(const char* timezone);
+    void setTimezone(const char* timezone) { set_timezone(timezone); }
 
     void set_client_profile(ClientHeaderProfile profile);
     void set_client_profile(const char* client_id,

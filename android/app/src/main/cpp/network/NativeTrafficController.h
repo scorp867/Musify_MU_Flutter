@@ -22,7 +22,7 @@ namespace spotify::network {
 enum class RequestPriority : uint8_t {
     /// Active 64 KiB audio stream blocks (HttpRangeStreamCache) and active Ogg head files (HeadFileManager).
     P0_PlaybackCritical = 0,
-    /// Widevine DRM license/provisioning (WidevineLicenseClient) and active track StorageResolveClient.
+    /// PlayPlay key exchange (PlayPlayLicenseClient) and active track StorageResolveClient.
     P1_PlaybackSetup = 1,
     /// Active/selected track metadata resolution (TrackInfoProvider interactive lookup).
     P2_InteractiveMetadata = 2,

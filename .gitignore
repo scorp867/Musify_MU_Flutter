@@ -86,4 +86,36 @@ vault-remaining-areas-figma-redesign.md
 vault-settings-figma-redesign.md
 vault-state-investigation.md
 
-/native/bin
+# Local PlayPlay/Orbit reverse-engineering tooling, binaries, and scratch dumps
+/.mlai/
+/HANDOVER.md
+/am
+/binary_scan/
+/bss_dump_output.txt
+/byte_maps_resolved.json
+/cli/
+/com.spotify.music
+/force-stop
+/full_schedule_output.txt
+/native/
+/native-playplay-orbit-engine.md
+/orbit_arx.py
+/orbit_build_emu.py
+/phase3_output.txt
+/phase3b_output.txt
+/phase3c_output.txt
+/phase4_output.txt
+/queue-sync-and-vault-connect-isolation.md
+/reports/
+/resolve_ambiguities.py
+/schedule_capture_output.txt
+/schedule_capture_output_2.txt
+/shell
+/test_audio_*.ogg
+/test_decrypt.py
+/test_decrypt2.py
+/tmp/
+/unicorn_decrypt.py
+/video_player_logs
+/wb_round*
+/wb_tables.py

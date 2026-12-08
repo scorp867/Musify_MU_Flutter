@@ -183,6 +183,21 @@ ClientHeaderProfile AuthSessionStore::client_profile() const {
     return client_profile_;
 }
 
+void AuthSessionStore::set_timezone(const char* timezone) {
+    if (!timezone || timezone[0] == '\0') {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (creds_.timezone == timezone) {
+            return;
+        }
+        creds_.timezone = timezone;
+        NET_LOGI("AuthSessionStore timezone updated (%s)", creds_.timezone.c_str());
+    }
+    cv_.notify_all();
+}
+
 uint64_t AuthSessionStore::add_listener(SessionListener listener) {
     if (!listener) {
         return 0;

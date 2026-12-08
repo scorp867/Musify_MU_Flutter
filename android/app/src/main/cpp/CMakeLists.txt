@@ -88,7 +88,8 @@ add_library(musify_audio SHARED
     metadata/TrackInfoProvider.cpp
     content_delivery/HeadFileManager.cpp
     content_delivery/StorageResolveClient.cpp
-    drm/WidevineLicenseClient.cpp
+    drm/AndroidPlayPlayAuthProvider.cpp
+    drm/PlayPlayLicenseClient.cpp
     crypto/Aes128Ctr.cpp
     crypto/TrackDecryptor.cpp
     crypto/keymachine/DispatchOperators.cpp

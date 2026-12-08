@@ -73,6 +73,7 @@ final class _NativeSessionSnapshot {
   final String country;
   final String catalogue;
   final String acceptLanguage;
+  final String timezone;
   final String cacheDir;
 
   const _NativeSessionSnapshot({
@@ -83,6 +84,7 @@ final class _NativeSessionSnapshot {
     required this.country,
     required this.catalogue,
     required this.acceptLanguage,
+    required this.timezone,
     required this.cacheDir,
   });
 
@@ -97,6 +99,7 @@ final class _NativeSessionSnapshot {
         other.country == country &&
         other.catalogue == catalogue &&
         other.acceptLanguage == acceptLanguage &&
+        other.timezone == timezone &&
         other.cacheDir == cacheDir;
   }
 
@@ -109,6 +112,7 @@ final class _NativeSessionSnapshot {
         country,
         catalogue,
         acceptLanguage,
+        timezone,
         cacheDir,
       );
 }
@@ -336,7 +340,7 @@ class NativePlaybackSessionBridge {
   }
 
   /// Thread-safely clears all user-scoped native C++ caches (`TrackInfoProvider`,
-  /// `StorageResolveClient`, `WidevineLicenseClient` DRM sessions,
+  /// `StorageResolveClient`, `PlayPlayLicenseClient` key state,
   /// `HeadFileManager`, and `DiskCache`) and resets Kodiak warm-up state in
   /// strict FIFO order relative to native session updates.
   Future<void> resetUserCaches() {
@@ -431,14 +435,16 @@ class NativePlaybackSessionBridge {
       country: country,
       catalogue: catalogue,
       acceptLanguage: _runtimeContext.acceptLanguage,
+      timezone: _runtimeContext.timezone,
       cacheDir: _resolvedCacheDir,
     );
     if (!force && _lastPushedSnapshot == snapshot) {
       return;
     }
 
-    // Push client profile strictly BEFORE auth session so any native listener
-    // woken by `musify_set_auth_session` observes the coherent client profile.
+    // Push client profile and device timezone strictly BEFORE auth session so any
+    // native listener woken by `musify_set_auth_session` observes coherent state.
+    _pushRuntimeTimezoneToNative(ffi);
     _pushClientProfileToNative(ffi, profileConfig);
     _pushAuthSessionToNative(
       ffi: ffi,
@@ -465,9 +471,11 @@ class NativePlaybackSessionBridge {
       country: '',
       catalogue: '',
       acceptLanguage: _runtimeContext.acceptLanguage,
+      timezone: _runtimeContext.timezone,
       cacheDir: _resolvedCacheDir,
     );
 
+    _pushRuntimeTimezoneToNative(ffi);
     _pushClientProfileToNative(ffi, AuthClientProfileConfig.webPlayerDefault);
     _pushAuthSessionToNative(
       ffi: ffi,
@@ -486,6 +494,20 @@ class NativePlaybackSessionBridge {
     if (ffi == null) return;
     _kodiakDiskWarmFuture = null;
     ffi.resetUserCaches();
+  }
+
+  void _pushRuntimeTimezoneToNative(MusifyFfiBindings ffi) {
+    final tz = _runtimeContext.timezone.trim();
+    if (tz.isEmpty) {
+      return;
+    }
+    Pointer<Utf8> tzPtr = nullptr;
+    try {
+      tzPtr = tz.toNativeUtf8();
+      ffi.setRuntimeTimezone(tzPtr);
+    } finally {
+      if (tzPtr != nullptr) calloc.free(tzPtr);
+    }
   }
 
   void _pushClientProfileToNative(

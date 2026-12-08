@@ -11,7 +11,7 @@
 #include "connect/DodoServiceImpl.h"
 #include "content_delivery/HeadFileManager.h"
 #include "content_delivery/StorageResolveClient.h"
-#include "drm/WidevineLicenseClient.h"
+#include "drm/PlayPlayLicenseClient.h"
 #include "metadata/TrackInfoProvider.h"
 #include "network/AuthSessionStore.h"
 #include "network/NativeHttpClient.h"
@@ -52,7 +52,7 @@ struct NativePlaybackServices {
     spotify::metadata::TrackInfoProvider track_info_provider;
     spotify::content_delivery::HeadFileManager head_file_manager;
     spotify::content_delivery::StorageResolveClient storage_resolve_client;
-    spotify::drm::WidevineLicenseClient& widevine_license_client;
+    spotify::drm::PlayPlayLicenseClient& playplay_license_client;
     spotify::streamer::FileStreamerImpl file_streamer;
 
     NativePlaybackServices()
@@ -62,8 +62,8 @@ struct NativePlaybackServices {
           track_info_provider(auth_store, http_client),
           head_file_manager(disk_cache, auth_store, http_client),
           storage_resolve_client(http_client),
-          widevine_license_client(spotify::drm::WidevineLicenseClient::defaultInstance()),
-          file_streamer(auth_store, head_file_manager, storage_resolve_client, widevine_license_client) {}
+          playplay_license_client(spotify::drm::PlayPlayLicenseClient::defaultInstance()),
+          file_streamer(head_file_manager, storage_resolve_client, playplay_license_client, auth_store) {}
 
     static NativePlaybackServices& instance() {
         static NativePlaybackServices s_services;
@@ -143,83 +143,6 @@ MUSIFY_EXPORT int32_t musify_engine_load_local(void* handle, const char* path) {
     return static_cast<int32_t>(engine->loadLocal(path));
 }
 
-MUSIFY_EXPORT int32_t musify_engine_load_dual_source(
-        void* handle,
-        const char* primaryPath,
-        const char* secondaryUrl,
-        const char* licenseServerUrl,
-        const char* authHeader,
-        int64_t handoffPositionMs) {
-    if (!handle) return static_cast<int32_t>(EngineStatus::ErrorInvalidArg);
-    auto* engine = static_cast<AudioEngine*>(handle);
-    return static_cast<int32_t>(engine->loadDualSource(
-        primaryPath,
-        secondaryUrl,
-        licenseServerUrl,
-        authHeader,
-        handoffPositionMs));
-}
-
-MUSIFY_EXPORT int32_t musify_engine_load_encrypted(
-        void* handle,
-        const char* url,
-        const char* licenseServerUrl,
-        const char* authHeader) {
-    if (!handle) return static_cast<int32_t>(EngineStatus::ErrorInvalidArg);
-    auto* engine = static_cast<AudioEngine*>(handle);
-    return static_cast<int32_t>(engine->loadEncryptedStream(
-        url,
-        licenseServerUrl,
-        authHeader));
-}
-
-MUSIFY_EXPORT int32_t musify_engine_attach_secondary_stream(
-        void* handle,
-        const char* secondaryUrl,
-        const char* licenseServerUrl,
-        const char* authHeader,
-        int64_t handoffPositionMs) {
-    if (!handle) return static_cast<int32_t>(EngineStatus::ErrorInvalidArg);
-    auto* engine = static_cast<AudioEngine*>(handle);
-    return static_cast<int32_t>(engine->attachSecondaryStream(
-        secondaryUrl,
-        licenseServerUrl,
-        authHeader,
-        handoffPositionMs));
-}
-
-MUSIFY_EXPORT int32_t musify_engine_load_track_with_head(
-        void* handle,
-        const char* fileIdHex,
-        const char* fullTrackUrl,
-        const char* cacheDir,
-        const char* licenseServerUrl,
-        const char* authHeader,
-        int64_t trackDurationMs) {
-    if (!handle) return static_cast<int32_t>(EngineStatus::ErrorInvalidArg);
-    auto* engine = static_cast<AudioEngine*>(handle);
-    return static_cast<int32_t>(engine->loadTrackWithHead(
-        fileIdHex, fullTrackUrl, cacheDir, licenseServerUrl, authHeader, trackDurationMs));
-}
-
-MUSIFY_EXPORT void musify_engine_prefetch_head(
-        void* handle,
-        const char* fileIdHex,
-        const char* cacheDir) {
-    if (!handle) return;
-    auto* engine = static_cast<AudioEngine*>(handle);
-    engine->prefetchHead(fileIdHex, cacheDir);
-}
-
-MUSIFY_EXPORT int32_t musify_engine_set_drm_session(
-        void* handle,
-        const uint8_t* sessionId,
-        int32_t sessionLen) {
-    if (!handle) return static_cast<int32_t>(EngineStatus::ErrorInvalidArg);
-    auto* engine = static_cast<AudioEngine*>(handle);
-    return static_cast<int32_t>(engine->setDrmSessionId(sessionId, sessionLen));
-}
-
 MUSIFY_EXPORT int32_t musify_engine_play(void* handle) {
     if (!handle) return static_cast<int32_t>(EngineStatus::ErrorInvalidArg);
     auto* engine = static_cast<AudioEngine*>(handle);
@@ -270,18 +193,6 @@ MUSIFY_EXPORT int32_t musify_engine_get_underrun_count(void* handle) {
     if (!handle) return 0;
     auto* engine = static_cast<AudioEngine*>(handle);
     return engine->getUnderrunCount();
-}
-
-MUSIFY_EXPORT int32_t musify_engine_is_dual_source(void* handle) {
-    if (!handle) return 0;
-    auto* engine = static_cast<AudioEngine*>(handle);
-    return engine->isDualSource() ? 1 : 0;
-}
-
-MUSIFY_EXPORT int32_t musify_engine_is_handoff_completed(void* handle) {
-    if (!handle) return 0;
-    auto* engine = static_cast<AudioEngine*>(handle);
-    return engine->isHandoffCompleted() ? 1 : 0;
 }
 
 // ===========================================================================
@@ -365,6 +276,10 @@ MUSIFY_EXPORT void musify_set_client_profile(
         send_origin_headers != 0);
 }
 
+MUSIFY_EXPORT void musify_set_runtime_timezone(const char* timezone) {
+    NativePlaybackServices::instance().auth_store.set_timezone(timezone);
+}
+
 MUSIFY_EXPORT void musify_metadata_seed_extension(
         int32_t extension_kind,
         const char* entity_uri,
@@ -383,7 +298,7 @@ MUSIFY_EXPORT void musify_reset_user_caches() {
     services.head_file_manager.resetSessionState();
     services.track_info_provider.clearCache();
     services.storage_resolve_client.clearCache();
-    services.widevine_license_client.clearUserState();
+    services.playplay_license_client.clearUserState();
     services.disk_cache.clearSessionCache();
 }
 

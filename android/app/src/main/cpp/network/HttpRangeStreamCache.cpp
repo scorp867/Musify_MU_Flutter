@@ -54,6 +54,23 @@ int64_t HttpRangeStreamCache::getSize() const noexcept {
     return total_size_.load(std::memory_order_acquire);
 }
 
+void HttpRangeStreamCache::clearQueuedFlightsLocked(BlockTransferPhase terminal_phase) noexcept {
+    while (!fg_queue_.empty()) {
+        auto req = std::move(fg_queue_.front());
+        fg_queue_.pop_front();
+        if (req.flight) {
+            if (req.flight->phase == BlockTransferPhase::Streaming) {
+                req.flight->phase = terminal_phase;
+            }
+            const auto it = in_flight_.find(req.block_index);
+            if (it != in_flight_.end() && it->second == req.flight) {
+                in_flight_.erase(it);
+            }
+        }
+    }
+    seek_scan_cursor_ = 0;
+}
+
 void HttpRangeStreamCache::cancel() noexcept {
     canceled_.store(true, std::memory_order_release);
     seek_epoch_.fetch_add(1, std::memory_order_acq_rel);
@@ -63,7 +80,7 @@ void HttpRangeStreamCache::cancel() noexcept {
         NativeTrafficController::instance().notifyAllWaiters();
     }
     std::lock_guard<std::mutex> lock(mu_);
-    fg_queue_.clear();
+    clearQueuedFlightsLocked(BlockTransferPhase::Aborted);
     block_cv_.notify_all();
     fg_cv_.notify_all();
 }
@@ -76,13 +93,19 @@ void HttpRangeStreamCache::onSeek() noexcept {
         NativeTrafficController::instance().notifyAllWaiters();
     }
     std::lock_guard<std::mutex> lock(mu_);
-    fg_queue_.clear();
+    clearQueuedFlightsLocked(BlockTransferPhase::PreemptedBySeek);
     block_cv_.notify_all();
     fg_cv_.notify_all();
 }
 
 void HttpRangeStreamCache::preemptPrefetch() noexcept {
     onSeek();
+}
+
+void HttpRangeStreamCache::setSeekScanMode(bool enabled) noexcept {
+    seek_scan_mode_.store(enabled, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(mu_);
+    seek_scan_cursor_ = 0;
 }
 
 void HttpRangeStreamCache::close() noexcept {
@@ -96,7 +119,7 @@ void HttpRangeStreamCache::close() noexcept {
     }
     {
         std::lock_guard<std::mutex> lock(mu_);
-        fg_queue_.clear();
+        clearQueuedFlightsLocked(BlockTransferPhase::Aborted);
         block_cv_.notify_all();
         fg_cv_.notify_all();
     }
@@ -465,13 +488,6 @@ void HttpRangeStreamCache::foregroundWorker() {
 void HttpRangeStreamCache::executeForegroundRequest(const ForegroundRequest& req) {
     if (!req.flight) return;
 
-    const int64_t start_offset =
-        static_cast<int64_t>(static_cast<uint64_t>(req.block_index) * kBlockSize);
-    const size_t span_len = req.flight->expected_size > 0 ? req.flight->expected_size : kBlockSize;
-
-    std::vector<std::pair<size_t, std::shared_ptr<InFlightBlock>>> span_flights;
-    span_flights.emplace_back(req.block_index, req.flight);
-
     const CancelPredicate cancel_pred = [this, req_epoch = req.seek_epoch]() -> bool {
         if (canceled_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire)) {
             return true;
@@ -479,34 +495,164 @@ void HttpRangeStreamCache::executeForegroundRequest(const ForegroundRequest& req
         return seek_epoch_.load(std::memory_order_acquire) != req_epoch;
     };
 
-    const bool ok = streamSpanWithFailover(start_offset, span_len, span_flights, cancel_pred);
+    const int64_t total = total_size_.load(std::memory_order_acquire);
+    const size_t total_blocks = (total > 0)
+        ? static_cast<size_t>((static_cast<uint64_t>(total) + kBlockSize - 1) / kBlockSize)
+        : 0;
+    const bool scan_active = seek_scan_mode_.load(std::memory_order_acquire);
+    const size_t desired_blocks = (total <= 0)
+        ? 1U
+        : (scan_active ? kSeekScanSpanBlocks : kNormalSpanBlocks);
 
-    std::shared_ptr<const std::vector<uint8_t>> to_persist;
+    // Check outside mu_ which trailing contiguous blocks are already on disk so we never
+    // re-fetch persisted blocks, and if this is a lookahead span starting on a cached disk block,
+    // abort this flight immediately.
+    std::vector<bool> disk_present(desired_blocks, false);
+    if (!stream_key_.empty() && total > 0 && desired_blocks > 0) {
+        for (size_t k = 0; k < desired_blocks; ++k) {
+            const size_t candidate_b = req.block_index + k;
+            if (candidate_b >= total_blocks) break;
+            const int64_t b_off = static_cast<int64_t>(static_cast<uint64_t>(candidate_b) * kBlockSize);
+            const size_t exp_len = static_cast<size_t>(std::min<int64_t>(kBlockSize, total - b_off));
+            if (disk_cache_.hasStreamBlock(stream_key_, candidate_b, exp_len)) {
+                disk_present[k] = true;
+                if (k > 0) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (req.is_lookahead && disk_present[0]) {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = in_flight_.find(req.block_index);
+        if (it != in_flight_.end() && it->second == req.flight) {
+            in_flight_.erase(it);
+        }
+        if (req.flight->phase == BlockTransferPhase::Streaming) {
+            req.flight->phase = BlockTransferPhase::Aborted;
+        }
+        block_cv_.notify_all();
+        return;
+    }
+
+    const int64_t start_offset =
+        static_cast<int64_t>(static_cast<uint64_t>(req.block_index) * kBlockSize);
+    size_t span_len = 0;
+    std::vector<std::pair<size_t, std::shared_ptr<InFlightBlock>>> span_flights;
+
     {
         std::lock_guard<std::mutex> lock(mu_);
-        in_flight_.erase(req.block_index);
-        if (req.flight->phase == BlockTransferPhase::Streaming) {
-            const bool canceled_or_stale = cancel_pred();
-            if (ok && req.flight->filled_bytes > 0 && !canceled_or_stale) {
-                req.flight->buffer.resize(req.flight->filled_bytes);
-                auto shared_vec = std::make_shared<const std::vector<uint8_t>>(req.flight->buffer);
-                insertBlockLocked(req.block_index, shared_vec);
-                req.flight->data = shared_vec;
-                req.flight->phase = BlockTransferPhase::CompletedOk;
-                to_persist = std::move(shared_vec);
+        if (cancel_pred() || req.flight->phase != BlockTransferPhase::Streaming) {
+            const auto it = in_flight_.find(req.block_index);
+            if (it != in_flight_.end() && it->second == req.flight) {
+                in_flight_.erase(it);
+            }
+            if (req.flight->phase == BlockTransferPhase::Streaming) {
+                req.flight->phase = (!canceled_.load(std::memory_order_acquire) &&
+                                     !closed_.load(std::memory_order_acquire))
+                                        ? BlockTransferPhase::PreemptedBySeek
+                                        : BlockTransferPhase::Aborted;
+            }
+            block_cv_.notify_all();
+            return;
+        }
+
+        if (req.is_lookahead && blocks_.count(req.block_index) > 0) {
+            const auto it = in_flight_.find(req.block_index);
+            if (it != in_flight_.end() && it->second == req.flight) {
+                in_flight_.erase(it);
+            }
+            req.flight->phase = BlockTransferPhase::CompletedOk;
+            block_cv_.notify_all();
+            return;
+        }
+
+        const size_t first_len = req.flight->expected_size > 0 ? req.flight->expected_size : kBlockSize;
+        span_len = first_len;
+        span_flights.emplace_back(req.block_index, req.flight);
+
+        for (size_t k = 1; k < desired_blocks; ++k) {
+            if (disk_present[k]) break;
+            const size_t next_b = req.block_index + k;
+            if (total > 0 && next_b >= total_blocks) break;
+            if (blocks_.count(next_b) > 0 || in_flight_.count(next_b) > 0) break;
+
+            const int64_t next_off = static_cast<int64_t>(static_cast<uint64_t>(next_b) * kBlockSize);
+            const size_t exp_next = static_cast<size_t>(std::min<int64_t>(kBlockSize, total - next_off));
+            auto next_flight = std::make_shared<InFlightBlock>();
+            next_flight->expected_size = exp_next;
+            next_flight->buffer.resize(exp_next);
+            in_flight_[next_b] = next_flight;
+            span_flights.emplace_back(next_b, std::move(next_flight));
+            span_len += exp_next;
+        }
+
+        // During seek-table scans, keep peer workers streaming subsequent spans in parallel.
+        if (scan_active && total_blocks > 0) {
+            size_t lookahead_cursor = std::max(span_flights.back().first + 1, seek_scan_cursor_);
+            for (size_t q = 0; q < 2 && fg_queue_.size() < kForegroundWorkers && lookahead_cursor < total_blocks; ++q) {
+                while (lookahead_cursor < total_blocks &&
+                       (blocks_.count(lookahead_cursor) > 0 || in_flight_.count(lookahead_cursor) > 0)) {
+                    ++lookahead_cursor;
+                }
+                if (lookahead_cursor >= total_blocks) break;
+
+                const int64_t l_off =
+                    static_cast<int64_t>(static_cast<uint64_t>(lookahead_cursor) * kBlockSize);
+                const size_t l_exp = static_cast<size_t>(std::min<int64_t>(kBlockSize, total - l_off));
+                auto l_flight = std::make_shared<InFlightBlock>();
+                l_flight->expected_size = l_exp;
+                l_flight->buffer.resize(l_exp);
+                in_flight_[lookahead_cursor] = l_flight;
+                fg_queue_.push_back(ForegroundRequest{
+                    lookahead_cursor,
+                    req.seek_epoch,
+                    std::move(l_flight),
+                    /*is_lookahead=*/true});
+                lookahead_cursor += kSeekScanSpanBlocks;
+                seek_scan_cursor_ = lookahead_cursor;
+                fg_cv_.notify_one();
+            }
+        }
+    }
+
+    const bool ok = streamSpanWithFailover(start_offset, span_len, span_flights, cancel_pred);
+
+    std::vector<std::pair<size_t, std::shared_ptr<const std::vector<uint8_t>>>> to_persist;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const bool canceled_or_stale = cancel_pred();
+        for (const auto& [b_idx, flight] : span_flights) {
+            const auto it = in_flight_.find(b_idx);
+            if (it != in_flight_.end() && it->second == flight) {
+                in_flight_.erase(it);
+            }
+            if (!flight || flight->phase != BlockTransferPhase::Streaming) {
+                continue;
+            }
+            if (ok && flight->filled_bytes > 0 && !canceled_or_stale) {
+                flight->buffer.resize(flight->filled_bytes);
+                auto shared_vec = std::make_shared<const std::vector<uint8_t>>(flight->buffer);
+                insertBlockLocked(b_idx, shared_vec);
+                flight->data = shared_vec;
+                flight->phase = BlockTransferPhase::CompletedOk;
+                to_persist.emplace_back(b_idx, std::move(shared_vec));
             } else if (canceled_or_stale &&
                        !canceled_.load(std::memory_order_acquire) &&
                        !closed_.load(std::memory_order_acquire)) {
-                req.flight->phase = BlockTransferPhase::PreemptedBySeek;
+                flight->phase = BlockTransferPhase::PreemptedBySeek;
             } else {
-                req.flight->phase = BlockTransferPhase::Aborted;
+                flight->phase = BlockTransferPhase::Aborted;
             }
         }
         block_cv_.notify_all();
     }
 
-    if (to_persist && !stream_key_.empty()) {
-        disk_cache_.writeStreamBlock(stream_key_, req.block_index, to_persist->data(), to_persist->size());
+    if (!stream_key_.empty()) {
+        for (const auto& [b_idx, vec] : to_persist) {
+            disk_cache_.writeStreamBlock(stream_key_, b_idx, vec->data(), vec->size());
+        }
     }
 }
 

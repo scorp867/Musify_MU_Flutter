@@ -67,8 +67,23 @@ CoreAudioTrackPlayer::CoreAudioTrackPlayer(
                 notifyPhaseChanged(TrackPlayerPhase::Stopped);
             }
         });
-        engine_->setSecondaryFailureCallback([this, alive_guard = alive_flag_](const std::string& reason) {
+        engine_->setStreamFailureCallback([this, alive_guard = alive_flag_](const std::string& reason) {
             if (!alive_guard->load(std::memory_order_acquire)) return;
+            std::shared_ptr<TrackAttemptState> attempt;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                attempt = active_attempt_;
+            }
+            if (attempt) {
+                std::lock_guard<std::mutex> alk(attempt->mutex);
+                if (attempt->outcome == TrackAttemptState::Outcome::Restricted &&
+                    attempt->fallback_available) {
+                    CATP_LOGW("Async candidate restricted (%s); pausing for bitrate fallback",
+                              reason.c_str());
+                    engine_->pause();
+                    return;
+                }
+            }
             eos_state_.store(EosTriggerState::Disarmed, std::memory_order_release);
             engine_->pause();
             phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
@@ -96,7 +111,7 @@ CoreAudioTrackPlayer::~CoreAudioTrackPlayer() {
     if (engine_) {
         engine_->setStateCallback(nullptr);
         engine_->setEosCallback(nullptr);
-        engine_->setSecondaryFailureCallback(nullptr);
+        engine_->setStreamFailureCallback(nullptr);
     }
     stop();
 }
@@ -123,6 +138,23 @@ void CoreAudioTrackPlayer::notifyPhaseChanged(TrackPlayerPhase phase) {
     }
 }
 
+void CoreAudioTrackPlayer::wakeAndClearActiveAttempt() {
+    std::shared_ptr<TrackAttemptState> attempt;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        attempt = std::move(active_attempt_);
+    }
+    if (attempt) {
+        {
+            std::lock_guard<std::mutex> alk(attempt->mutex);
+            if (attempt->outcome == TrackAttemptState::Outcome::Pending) {
+                attempt->outcome = TrackAttemptState::Outcome::Failed;
+            }
+        }
+        attempt->cv.notify_all();
+    }
+}
+
 uint64_t CoreAudioTrackPlayer::cancelWorker(std::optional<EngineState> quiesce_state) {
     const uint64_t next_gen = session_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     // Silence hardware output BEFORE waking/joining stream_worker_ so any active previous
@@ -134,6 +166,7 @@ uint64_t CoreAudioTrackPlayer::cancelWorker(std::optional<EngineState> quiesce_s
             engine_->cancelPendingLoads();
         }
     }
+    wakeAndClearActiveAttempt();
     network::NativeTrafficController::instance().notifyAllWaiters();
     content_delivery::HeadFileManager::wakeAllWaiters();
     std::lock_guard<std::mutex> wlock(worker_mutex_);
@@ -242,45 +275,135 @@ bool CoreAudioTrackPlayer::startRemoteTrack(const metadata::TrackInfo& info,
     const uint64_t gen = beginTrackSession(
         info, info.duration_ms, start_position_ms, intent);
 
-    const std::string ogg_head_id =
-        (start_position_ms <= 0) ? streamer::FileStreamerImpl::selectOggHeadFileId(info.files) : std::string{};
+    std::shared_ptr<std::atomic<bool>> alive_guard = alive_flag_;
+    const network::CancelPredicate cancel_pred = [this, gen, alive_guard]() -> bool {
+        return !alive_guard->load(std::memory_order_acquire) ||
+               session_gen_.load(std::memory_order_acquire) != gen;
+    };
+
+    auto install_attempt = [this, cancel_pred](bool has_fallback)
+        -> std::shared_ptr<TrackAttemptState> {
+        auto attempt = std::make_shared<TrackAttemptState>();
+        attempt->fallback_available = has_fallback;
+        if (!cancel_pred()) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            active_attempt_ = attempt;
+        }
+        return attempt;
+    };
+
+    auto make_body_resolver = [this, cancel_pred](
+        int32_t fmt,
+        std::string fid,
+        const std::shared_ptr<TrackAttemptState>& attempt) -> OggBodyResolveCallback {
+        return [this, fmt, fid = std::move(fid), cancel_pred, attempt](
+                   const network::CancelPredicate& source_cancel) -> OggPlayPlayBodyResult {
+            const network::CancelPredicate merged_cancel = [cancel_pred, source_cancel]() -> bool {
+                return cancel_pred() || (source_cancel && source_cancel());
+            };
+            OggPlayPlayBodyResult res;
+            if (merged_cancel()) {
+                if (attempt) {
+                    {
+                        std::lock_guard<std::mutex> alk(attempt->mutex);
+                        attempt->outcome = TrackAttemptState::Outcome::Failed;
+                    }
+                    attempt->cv.notify_all();
+                }
+                res.canceled = true;
+                return res;
+            }
+            const auto resolved = file_streamer_.resolveOggStreamForFile(
+                fmt, fid, merged_cancel, network::AcquisitionIntent::InteractivePlayback);
+            if (merged_cancel()) {
+                if (attempt) {
+                    {
+                        std::lock_guard<std::mutex> alk(attempt->mutex);
+                        attempt->outcome = TrackAttemptState::Outcome::Failed;
+                    }
+                    attempt->cv.notify_all();
+                }
+                res.canceled = true;
+                return res;
+            }
+            res.restricted = resolved.restricted;
+            res.rate_limited = resolved.rate_limited;
+            if (resolved.hasPlayableUrls()) {
+                res.ok = true;
+                res.cdn_urls = resolved.cdn_urls;
+                res.obfuscated_key = resolved.obfuscated_key;
+                res.url_refresh_cb = [this, fmt, fid, cancel_pred]() -> std::vector<std::string> {
+                    if (cancel_pred()) {
+                        return {};
+                    }
+                    const auto refreshed = file_streamer_.resolveOggStreamForFile(
+                        fmt, fid, cancel_pred, network::AcquisitionIntent::InteractivePlayback);
+                    return refreshed.cdn_urls;
+                };
+            }
+            if (attempt) {
+                {
+                    std::lock_guard<std::mutex> alk(attempt->mutex);
+                    if (res.ok) {
+                        attempt->outcome = TrackAttemptState::Outcome::Ready;
+                    } else if (res.restricted) {
+                        attempt->outcome = TrackAttemptState::Outcome::Restricted;
+                    } else {
+                        attempt->outcome = TrackAttemptState::Outcome::Failed;
+                    }
+                }
+                attempt->cv.notify_all();
+            }
+            return res;
+        };
+    };
+
+    const auto ogg_candidates = file_streamer_.orderOggCandidatesForSession(info.files);
     const std::string cache_dir = file_streamer_.currentCacheDir();
 
-    bool head_cached_on_disk = false;
-    if (!ogg_head_id.empty()) {
-        const std::string cached_head_path = cache_dir + "/heads/" + ogg_head_id + ".ogg";
-        struct stat st{};
-        head_cached_on_disk = (::stat(cached_head_path.c_str(), &st) == 0 && st.st_size >= 512);
-    }
-
+    // Speculative cached head shortcut ONLY for the top preferred Ogg candidate
+    // so an older cached lower-bitrate head never preempts a freshly available 320 kbps stream.
     bool head_started = false;
-    if (head_cached_on_disk) {
-        engine_->setAutoPlay(!start_paused);
-        const EngineStatus head_st = engine_->loadTrackWithHead(
-            ogg_head_id.c_str(),
-            nullptr,
-            cache_dir.c_str(),
-            nullptr,
-            nullptr,
-            info.duration_ms > 0 ? info.duration_ms : -1);
-        if (head_st == EngineStatus::Ok) {
-            head_started = true;
-            const TrackPlayerPhase initial_phase = start_paused
-                ? TrackPlayerPhase::Paused
-                : mapEngineStateToPhase(static_cast<EngineState>(engine_->getState()));
-            phase_.store(initial_phase, std::memory_order_release);
-            notifyPhaseChanged(initial_phase);
-            CATP_LOGI("Started cached Chunk 0 Ogg head immediately for %s (headId=%s)",
-                      info.uri.c_str(), ogg_head_id.c_str());
-        } else {
-            CATP_LOGW("Cached head load failed (%d) for %s; falling back to stream",
-                      static_cast<int>(head_st), info.uri.c_str());
+    size_t fallback_start_idx = 0;
+    std::shared_ptr<TrackAttemptState> initial_attempt;
+    if (start_position_ms <= 0 && !ogg_candidates.empty()) {
+        const auto& top_cand = ogg_candidates.front();
+        const std::string cached_head_path = cache_dir + "/heads/" + top_cand.file_id_hex + ".ogg";
+        struct stat st{};
+        if (::stat(cached_head_path.c_str(), &st) == 0 && st.st_size >= 512) {
+            initial_attempt = install_attempt(ogg_candidates.size() > 1);
+            engine_->setAutoPlay(!start_paused);
+            const EngineStatus head_st = engine_->loadOggPlayPlayTrack(
+                top_cand.file_id_hex,
+                cached_head_path,
+                info.duration_ms > 0 ? info.duration_ms : -1,
+                make_body_resolver(top_cand.format, top_cand.file_id_hex, initial_attempt));
+            if (head_st == EngineStatus::Ok) {
+                head_started = true;
+                const TrackPlayerPhase initial_phase = start_paused
+                    ? TrackPlayerPhase::Paused
+                    : mapEngineStateToPhase(static_cast<EngineState>(engine_->getState()));
+                phase_.store(initial_phase, std::memory_order_release);
+                notifyPhaseChanged(initial_phase);
+                CATP_LOGI("Started cached Chunk 0 Ogg head immediately for %s (fmt=%d fileId=%s)",
+                          info.uri.c_str(),
+                          static_cast<int>(top_cand.format),
+                          top_cand.file_id_hex.c_str());
+            } else {
+                CATP_LOGW("Cached head load failed (%d) for %s (fileId=%s)",
+                          static_cast<int>(head_st),
+                          info.uri.c_str(),
+                          top_cand.file_id_hex.c_str());
+                std::lock_guard<std::mutex> alk(initial_attempt->mutex);
+                if (initial_attempt->outcome == TrackAttemptState::Outcome::Restricted) {
+                    fallback_start_idx = 1;
+                }
+                initial_attempt.reset();
+            }
         }
     }
 
     if (!head_started) {
-        // Stop the previous track's decoder/Oboe stream immediately so old audio stops
-        // and the seekbar position resets to 0:00 (or start_position_ms) even while offline.
         engine_->stop();
         const TrackPlayerPhase wait_phase =
             start_paused ? TrackPlayerPhase::Paused : TrackPlayerPhase::Buffering;
@@ -288,170 +411,292 @@ bool CoreAudioTrackPlayer::startRemoteTrack(const metadata::TrackInfo& info,
         notifyPhaseChanged(wait_phase);
     }
 
-    std::shared_ptr<std::atomic<bool>> alive_guard = alive_flag_;
     std::lock_guard<std::mutex> wlock(worker_mutex_);
-    stream_worker_ = std::thread([this, gen, info,
-                                  ogg_head_id, cache_dir, head_started, alive_guard]() {
-        const network::CancelPredicate cancel_pred = [this, gen, alive_guard]() -> bool {
-            return !alive_guard->load(std::memory_order_acquire) ||
-                   session_gen_.load(std::memory_order_acquire) != gen;
+    stream_worker_ = std::thread([this, info, ogg_candidates, head_started,
+                                  fallback_start_idx, initial_attempt,
+                                  alive_guard, cancel_pred,
+                                  install_attempt, make_body_resolver]() {
+        auto wait_attempt_outcome = [cancel_pred](
+            const std::shared_ptr<TrackAttemptState>& attempt) -> TrackAttemptState::Outcome {
+            std::unique_lock<std::mutex> alk(attempt->mutex);
+            attempt->cv.wait(alk, [&]() {
+                return attempt->outcome != TrackAttemptState::Outcome::Pending || cancel_pred();
+            });
+            return attempt->outcome;
         };
 
-        bool local_head_started = head_started;
-        std::optional<streamer::ResolvedFullStream> resolved;
-
-        const bool can_stream_remote_head =
-            !local_head_started &&
-            !ogg_head_id.empty() &&
-            network::NativeTrafficController::instance().isOnline() &&
-            !file_streamer_.hasCachedFullTrackStream(info);
-
-        if (can_stream_remote_head) {
-            // Overlap Chunk 0 head streaming with /storage-resolve instead of running them serially.
-            auto resolve_future = std::async(
-                std::launch::async,
-                [this, info, cancel_pred]() {
-                    return file_streamer_.resolveFullTrackStream(
-                        info,
-                        cancel_pred,
-                        network::AcquisitionIntent::InteractivePlayback);
-                });
-
-            if (!cancel_pred()) {
-                const bool paused_now =
-                    playback_intent_.load(std::memory_order_acquire) == PlaybackIntent::HoldPaused;
-                engine_->setAutoPlay(!paused_now);
-                const EngineStatus head_st = engine_->loadTrackWithHead(
-                    ogg_head_id.c_str(),
-                    nullptr,
-                    cache_dir.c_str(),
-                    nullptr,
-                    nullptr,
-                    info.duration_ms > 0 ? info.duration_ms : -1);
-                if (head_st == EngineStatus::Ok && !cancel_pred()) {
-                    local_head_started = true;
-                    const int64_t target_pos_ms =
-                        pending_position_ms_.exchange(0, std::memory_order_acq_rel);
-                    if (target_pos_ms > 0) {
-                        engine_->seekMs(target_pos_ms);
-                    }
-                    const bool paused_after =
-                        playback_intent_.load(std::memory_order_acquire) == PlaybackIntent::HoldPaused;
-                    const TrackPlayerPhase initial_phase = paused_after
-                        ? TrackPlayerPhase::Paused
-                        : mapEngineStateToPhase(static_cast<EngineState>(engine_->getState()));
-                    phase_.store(initial_phase, std::memory_order_release);
-                    notifyPhaseChanged(initial_phase);
-                    CATP_LOGI("Started streamed Chunk 0 Ogg head for %s (headId=%s)",
-                              info.uri.c_str(), ogg_head_id.c_str());
-                }
-            }
-
-            resolved = resolve_future.get();
-        } else {
-            resolved = file_streamer_.resolveFullTrackStream(
-                info,
-                cancel_pred,
-                network::AcquisitionIntent::InteractivePlayback);
-        }
-
-        if (cancel_pred()) {
-            return;
-        }
-
-        if (!resolved.has_value() || resolved->cdn_url.empty()) {
-            CATP_LOGE("Failed to resolve full stream for %s", info.uri.c_str());
-            if (local_head_started) {
-                if (!cancel_pred()) {
-                    engine_->abortSecondaryAttachment(
-                        "Failed to resolve audio stream for " + info.uri);
-                }
-            } else {
-                phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
-                ErrorHandler err_cb;
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    err_cb = on_error_;
-                }
-                if (err_cb) {
-                    err_cb(-1, "Failed to resolve audio stream for " + info.uri);
-                }
-            }
-            return;
-        }
-
-        if (cancel_pred()) {
-            return;
-        }
-
-        spotify::network::UrlRefreshCallback refresh_cb =
-            [this, info, cancel_pred]() -> std::vector<std::string> {
-                if (cancel_pred()) {
-                    return {};
-                }
-                const auto refreshed = file_streamer_.resolveFullTrackStream(
-                    info,
-                    cancel_pred,
-                    network::AcquisitionIntent::InteractivePlayback);
-                if (!refreshed.has_value()) return {};
-                if (!refreshed->cdn_urls.empty()) return refreshed->cdn_urls;
-                if (!refreshed->cdn_url.empty()) return {refreshed->cdn_url};
-                return {};
-            };
-
-        if (local_head_started) {
-            const EngineStatus attach_st = engine_->attachSecondaryStream(
-                resolved->cdn_url.c_str(),
-                resolved->usesWidevine() ? resolved->license_url.c_str() : nullptr,
-                resolved->usesWidevine() ? resolved->auth_header.c_str() : nullptr,
-                -1,
-                resolved->cdn_urls,
-                std::move(refresh_cb));
-            if (attach_st != EngineStatus::Ok) {
-                CATP_LOGW("attachSecondaryStream returned %d for %s",
-                          static_cast<int>(attach_st), info.uri.c_str());
-                if (!cancel_pred()) {
-                    engine_->abortSecondaryAttachment(
-                        "attachSecondaryStream rejected (" +
-                        std::to_string(static_cast<int>(attach_st)) + ")");
-                }
-            }
-        } else {
-            const bool paused_now =
-                playback_intent_.load(std::memory_order_acquire) == PlaybackIntent::HoldPaused;
-            engine_->setAutoPlay(!paused_now);
-
-            EngineStatus load_st = EngineStatus::ErrorIO;
-            if (resolved->usesWidevine()) {
-                load_st = engine_->loadEncryptedStream(
-                    resolved->cdn_url.c_str(),
-                    resolved->license_url.c_str(),
-                    resolved->auth_header.c_str(),
-                    resolved->cdn_urls,
-                    std::move(refresh_cb));
-            } else {
-                load_st = engine_->loadLocal(
-                    resolved->cdn_url.c_str(),
-                    resolved->cdn_urls,
-                    std::move(refresh_cb));
-            }
-
+        size_t cand_start = fallback_start_idx;
+        if (head_started && initial_attempt) {
+            const auto out0 = wait_attempt_outcome(initial_attempt);
             if (cancel_pred()) {
                 return;
             }
+            if (out0 == TrackAttemptState::Outcome::Ready) {
+                prefetchUpcomingTrack(cancel_pred);
+                return;
+            }
+            if (out0 != TrackAttemptState::Outcome::Restricted ||
+                ogg_candidates.size() <= 1) {
+                return;
+            }
+            CATP_LOGW("Cached head Ogg candidate fmt=%d restricted for %s; falling back to next bitrate",
+                      static_cast<int>(ogg_candidates.front().format),
+                      info.uri.c_str());
+            cand_start = 1;
+        }
 
-            if (load_st != EngineStatus::Ok) {
-                CATP_LOGE("Direct stream load failed (%d) for %s",
-                          static_cast<int>(load_st), info.uri.c_str());
-                phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
-                ErrorHandler err_cb;
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    err_cb = on_error_;
+        {
+            const bool is_online = network::NativeTrafficController::instance().isOnline();
+            const int64_t pending_pos = pending_position_ms_.load(std::memory_order_acquire);
+
+            // Case 1: Clear pass_through_url episode without Ogg candidates.
+            if (ogg_candidates.empty() && !info.pass_through_url.empty()) {
+                const bool paused_now =
+                    playback_intent_.load(std::memory_order_acquire) == PlaybackIntent::HoldPaused;
+                engine_->setAutoPlay(!paused_now);
+                const EngineStatus load_st = engine_->loadLocal(
+                    info.pass_through_url.c_str(), {info.pass_through_url}, nullptr);
+                if (cancel_pred()) return;
+                if (load_st != EngineStatus::Ok) {
+                    phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
+                    ErrorHandler err_cb;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        err_cb = on_error_;
+                    }
+                    if (err_cb) {
+                        err_cb(static_cast<int32_t>(load_st),
+                               "Audio decoder failed for " + info.uri);
+                    }
+                    return;
                 }
-                if (err_cb) {
-                    err_cb(static_cast<int32_t>(load_st), "Audio decoder failed for " + info.uri);
+            } else {
+                // Case 2: Ogg + PlayPlay track.
+                // If online and starting near t=0 and not already cached in full on disk,
+                // acquire Chunk 0 head first (`320 -> 160 -> 96` non-restricted priority) with ZERO wait on
+                // `/storage-resolve` or `/playplay`; if body returns 403 Restricted, fall through cleanly
+                // to the next bitrate candidate (`160 -> 96`).
+                bool loaded = false;
+                bool all_head_candidates_restricted = false;
+
+                if (pending_pos <= 0 &&
+                    is_online &&
+                    !file_streamer_.hasCachedFullTrackStream(info) &&
+                    cand_start < ogg_candidates.size()) {
+                    bool had_restricted_only = true;
+                    for (size_t idx = cand_start; idx < ogg_candidates.size() && !cancel_pred(); ++idx) {
+                        const auto& cand = ogg_candidates[idx];
+                        if (idx > cand_start) {
+                            const bool paused_fallback =
+                                playback_intent_.load(std::memory_order_acquire) == PlaybackIntent::HoldPaused;
+                            const TrackPlayerPhase fb_phase =
+                                paused_fallback ? TrackPlayerPhase::Paused : TrackPlayerPhase::Buffering;
+                            phase_.store(fb_phase, std::memory_order_release);
+                            notifyPhaseChanged(fb_phase);
+                        }
+
+                        std::string hp = file_streamer_.acquireHeadFile(cand.file_id_hex);
+                        if (hp.empty() || cancel_pred()) {
+                            had_restricted_only = false;
+                            continue;
+                        }
+
+                        auto attempt = install_attempt((idx + 1) < ogg_candidates.size());
+                        const bool paused_now =
+                            playback_intent_.load(std::memory_order_acquire) == PlaybackIntent::HoldPaused;
+                        engine_->setAutoPlay(!paused_now);
+                        const EngineStatus head_st = engine_->loadOggPlayPlayTrack(
+                            cand.file_id_hex,
+                            hp,
+                            info.duration_ms > 0 ? info.duration_ms : -1,
+                            make_body_resolver(cand.format, cand.file_id_hex, attempt));
+                        if (cancel_pred()) {
+                            return;
+                        }
+
+                        if (head_st == EngineStatus::Ok) {
+                            const int64_t target_pos_ms =
+                                pending_position_ms_.exchange(0, std::memory_order_acq_rel);
+                            if (target_pos_ms > 0) {
+                                engine_->seekMs(target_pos_ms);
+                            }
+                            const bool paused_after =
+                                playback_intent_.load(std::memory_order_acquire) == PlaybackIntent::HoldPaused;
+                            const TrackPlayerPhase ready_phase = paused_after
+                                ? TrackPlayerPhase::Paused
+                                : mapEngineStateToPhase(static_cast<EngineState>(engine_->getState()));
+                            phase_.store(ready_phase, std::memory_order_release);
+                            notifyPhaseChanged(ready_phase);
+                            CATP_LOGI("Started streamed Chunk 0 Ogg head for %s (fmt=%d fileId=%s)",
+                                      info.uri.c_str(),
+                                      static_cast<int>(cand.format),
+                                      cand.file_id_hex.c_str());
+
+                            const auto out_async = wait_attempt_outcome(attempt);
+                            if (cancel_pred()) {
+                                return;
+                            }
+                            if (out_async == TrackAttemptState::Outcome::Ready) {
+                                loaded = true;
+                                break;
+                            }
+                            if (out_async == TrackAttemptState::Outcome::Restricted) {
+                                if ((idx + 1) < ogg_candidates.size()) {
+                                    CATP_LOGW("Ogg candidate fmt=%d restricted for %s; falling back to next bitrate",
+                                              static_cast<int>(cand.format),
+                                              info.uri.c_str());
+                                    continue;
+                                }
+                                // Final candidate restricted: StreamFailureCallback already emitted Faulted/on_error_.
+                                return;
+                            }
+                            // Non-restricted async body failure already surfaced via StreamFailureCallback.
+                            return;
+                        }
+
+                        TrackAttemptState::Outcome sync_out = TrackAttemptState::Outcome::Pending;
+                        {
+                            std::lock_guard<std::mutex> alk(attempt->mutex);
+                            sync_out = attempt->outcome;
+                        }
+                        if (sync_out == TrackAttemptState::Outcome::Restricted) {
+                            CATP_LOGW("Ogg candidate fmt=%d restricted during open for %s; trying next bitrate",
+                                      static_cast<int>(cand.format),
+                                      info.uri.c_str());
+                            continue;
+                        }
+                        had_restricted_only = false;
+                        break;
+                    }
+                    all_head_candidates_restricted = had_restricted_only && !loaded;
                 }
+
+                // Fallback / start_position_ms > 0 / offline cached body path (head_path empty):
+                if (!loaded && !all_head_candidates_restricted && !cancel_pred()) {
+                    const auto resolved = file_streamer_.resolveFullTrackStream(
+                        info, cancel_pred, network::AcquisitionIntent::InteractivePlayback);
+                    if (cancel_pred()) return;
+
+                    if (!resolved.has_value() || !resolved->hasPlayableUrls()) {
+                        if (!resolved.has_value() && !info.pass_through_url.empty()) {
+                            const bool paused_now =
+                                playback_intent_.load(std::memory_order_acquire) ==
+                                PlaybackIntent::HoldPaused;
+                            engine_->setAutoPlay(!paused_now);
+                            if (engine_->loadLocal(
+                                    info.pass_through_url.c_str(),
+                                    {info.pass_through_url},
+                                    nullptr) == EngineStatus::Ok) {
+                                loaded = true;
+                            }
+                        }
+                        if (!loaded) {
+                            CATP_LOGE("Failed to resolve Ogg PlayPlay stream for %s", info.uri.c_str());
+                            phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
+                            ErrorHandler err_cb;
+                            {
+                                std::lock_guard<std::mutex> lock(mutex_);
+                                err_cb = on_error_;
+                            }
+                            if (err_cb) {
+                                err_cb(-1, "Failed to resolve audio stream for " + info.uri);
+                            }
+                            return;
+                        }
+                    } else if (!resolved->usesPlayPlay()) {
+                        const bool paused_now =
+                            playback_intent_.load(std::memory_order_acquire) ==
+                            PlaybackIntent::HoldPaused;
+                        engine_->setAutoPlay(!paused_now);
+                        const EngineStatus load_st = engine_->loadLocal(
+                            resolved->cdn_url.c_str(),
+                            resolved->cdn_urls,
+                            nullptr);
+                        loaded = (load_st == EngineStatus::Ok);
+                        if (!loaded && !cancel_pred()) {
+                            phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
+                            ErrorHandler err_cb;
+                            {
+                                std::lock_guard<std::mutex> lock(mutex_);
+                                err_cb = on_error_;
+                            }
+                            if (err_cb) {
+                                err_cb(static_cast<int32_t>(load_st),
+                                       "Audio decoder failed for " + info.uri);
+                            }
+                            return;
+                        }
+                    } else {
+                        const streamer::ResolvedFullStream initial_stream = *resolved;
+                        const int32_t fmt = initial_stream.format_code;
+                        const std::string fid = initial_stream.file_id_hex;
+                        auto attempt = install_attempt(false);
+                        {
+                            std::lock_guard<std::mutex> alk(attempt->mutex);
+                            attempt->outcome = TrackAttemptState::Outcome::Ready;
+                        }
+                        OggBodyResolveCallback preresolved_cb =
+                            [this, initial_stream, fmt, fid, cancel_pred](
+                                const network::CancelPredicate& source_cancel) -> OggPlayPlayBodyResult {
+                                OggPlayPlayBodyResult out;
+                                if (cancel_pred() || (source_cancel && source_cancel())) {
+                                    out.canceled = true;
+                                    return out;
+                                }
+                                out.ok = true;
+                                out.cdn_urls = initial_stream.cdn_urls;
+                                out.obfuscated_key = initial_stream.obfuscated_key;
+                                out.url_refresh_cb = [this, fmt, fid, cancel_pred]() -> std::vector<std::string> {
+                                    if (cancel_pred()) return {};
+                                    const auto refreshed = file_streamer_.resolveOggStreamForFile(
+                                        fmt, fid, cancel_pred,
+                                        network::AcquisitionIntent::InteractivePlayback);
+                                    return refreshed.cdn_urls;
+                                };
+                                return out;
+                            };
+                        const bool paused_now =
+                            playback_intent_.load(std::memory_order_acquire) ==
+                            PlaybackIntent::HoldPaused;
+                        engine_->setAutoPlay(!paused_now);
+                        const EngineStatus load_st = engine_->loadOggPlayPlayTrack(
+                            fid,
+                            "",
+                            info.duration_ms > 0 ? info.duration_ms : -1,
+                            std::move(preresolved_cb));
+                        if (load_st != EngineStatus::Ok) {
+                            if (!cancel_pred()) {
+                                phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
+                                ErrorHandler err_cb;
+                                {
+                                    std::lock_guard<std::mutex> lock(mutex_);
+                                    err_cb = on_error_;
+                                }
+                                if (err_cb) {
+                                    err_cb(static_cast<int32_t>(load_st),
+                                           "Audio decoder failed for " + info.uri);
+                                }
+                            }
+                            return;
+                        }
+                        loaded = true;
+                    }
+                } else if (all_head_candidates_restricted && !cancel_pred()) {
+                    CATP_LOGE("All Ogg candidates restricted for %s", info.uri.c_str());
+                    phase_.store(TrackPlayerPhase::Faulted, std::memory_order_release);
+                    ErrorHandler err_cb;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        err_cb = on_error_;
+                    }
+                    if (err_cb) {
+                        err_cb(-1, "Spotify stream restricted across all bitrates for " + info.uri);
+                    }
+                    return;
+                }
+            }
+
+            if (cancel_pred()) {
                 return;
             }
 

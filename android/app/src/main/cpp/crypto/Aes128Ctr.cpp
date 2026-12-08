@@ -141,10 +141,40 @@ CipherBlock encryptBlock(const std::array<std::uint32_t, 44>& rk,
     return out;
 }
 
+CipherBlock counterAtBlock(std::uint64_t block_index) noexcept {
+    CipherBlock ctr = kInitialCounter;
+    std::uint64_t carry = block_index;
+    for (std::size_t idx = kCipherBlockSize; idx > 0 && carry != 0; --idx) {
+        const std::uint64_t sum =
+            static_cast<std::uint64_t>(ctr[idx - 1]) + (carry & 0xffu);
+        ctr[idx - 1] = static_cast<std::uint8_t>(sum & 0xffu);
+        carry = (carry >> 8) + (sum >> 8);
+    }
+    return ctr;
+}
+
+void secureZero(void* ptr, std::size_t size) noexcept {
+    volatile auto* p = static_cast<volatile std::uint8_t*>(ptr);
+    for (std::size_t i = 0; i < size; ++i) {
+        p[i] = 0;
+    }
+}
+
 }  // namespace
 
 Aes128Ctr::Aes128Ctr(const AesKey& key) noexcept {
     expandKey(key, round_keys_);
+}
+
+Aes128Ctr::~Aes128Ctr() noexcept {
+    wipe();
+}
+
+void Aes128Ctr::wipe() noexcept {
+    secureZero(round_keys_.data(), round_keys_.size() * sizeof(std::uint32_t));
+    secureZero(counter_.data(), counter_.size());
+    secureZero(keystream_.data(), keystream_.size());
+    keystream_offset_ = kCipherBlockSize;
 }
 
 void Aes128Ctr::reset() noexcept {
@@ -153,19 +183,25 @@ void Aes128Ctr::reset() noexcept {
 }
 
 void Aes128Ctr::seekBlock(std::uint64_t block_index) noexcept {
-    counter_ = kInitialCounter;
+    counter_ = counterAtBlock(block_index);
     keystream_offset_ = kCipherBlockSize;
-    std::uint64_t carry = block_index;
-    for (std::size_t idx = kCipherBlockSize; idx > 0 && carry != 0; --idx) {
-        const std::uint64_t sum =
-            static_cast<std::uint64_t>(counter_[idx - 1]) + (carry & 0xffu);
-        counter_[idx - 1] = static_cast<std::uint8_t>(sum & 0xffu);
-        carry = (carry >> 8) + (sum >> 8);
+}
+
+void Aes128Ctr::seekByte(std::uint64_t byte_offset) noexcept {
+    seekBlock(byte_offset >> 4);
+    const std::size_t sub_offset = static_cast<std::size_t>(byte_offset & 0x0fu);
+    if (sub_offset != 0) {
+        keystream_ = nextKeystreamBlock();
+        keystream_offset_ = sub_offset;
     }
 }
 
 CipherBlock Aes128Ctr::keystreamBlock() const noexcept {
     return encryptBlock(round_keys_, counter_);
+}
+
+CipherBlock Aes128Ctr::keystreamBlockAt(std::uint64_t block_index) const noexcept {
+    return encryptBlock(round_keys_, counterAtBlock(block_index));
 }
 
 void Aes128Ctr::advanceCounter() noexcept {
@@ -192,6 +228,27 @@ void Aes128Ctr::decrypt(const std::uint8_t* input,
             keystream_offset_ = 0;
         }
         output[i] = input[i] ^ keystream_[keystream_offset_++];
+    }
+}
+
+void Aes128Ctr::decryptAt(std::uint64_t raw_byte_offset,
+                          const std::uint8_t* input,
+                          std::size_t size,
+                          std::uint8_t* output) const noexcept {
+    if (size == 0 || input == nullptr || output == nullptr) {
+        return;
+    }
+    std::uint64_t block_index = raw_byte_offset >> 4;
+    std::size_t in_block_offset = static_cast<std::size_t>(raw_byte_offset & 0x0fu);
+    std::size_t pos = 0;
+    while (pos < size) {
+        const CipherBlock ks = keystreamBlockAt(block_index++);
+        const std::size_t take = std::min(kCipherBlockSize - in_block_offset, size - pos);
+        for (std::size_t j = 0; j < take; ++j) {
+            output[pos + j] = input[pos + j] ^ ks[in_block_offset + j];
+        }
+        pos += take;
+        in_block_offset = 0;
     }
 }
 

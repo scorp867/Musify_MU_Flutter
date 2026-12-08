@@ -26,11 +26,19 @@ namespace spotify::network {
 /// Return true from the predicate to cancel an in-flight HTTP transfer immediately.
 using CancelPredicate = std::function<bool()>;
 
+/// Controls which Spotify client platform headers are attached when `include_spotify_auth` is true.
+enum class PlatformHeaderPolicy : uint8_t {
+    SessionDefault = 0,
+    AndroidApp = 1,
+};
+
 struct HttpRequestOptions {
     int connect_timeout_ms{8000};
     int read_timeout_ms{15000};
     bool include_spotify_auth{true};
     bool include_cookie{false};
+    PlatformHeaderPolicy platform_headers{PlatformHeaderPolicy::SessionDefault};
+    bool follow_redirects{true};
     CancelPredicate cancel_pred{nullptr};
 };
 
@@ -258,7 +266,8 @@ private:
         const std::vector<uint8_t>* body,
         int connect_timeout_ms,
         int read_timeout_ms,
-        const CancelPredicate& cancel_pred) const;
+        const CancelPredicate& cancel_pred,
+        bool follow_redirects = true) const;
 
     [[nodiscard]] HttpResponse executeWithAuthRetry(
         const std::string& method,

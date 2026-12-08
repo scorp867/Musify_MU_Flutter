@@ -1,14 +1,18 @@
 #pragma once
 
+#include "crypto/Aes128Ctr.h"
+#include "crypto/keymachine/Types.h"
 #include "network/HttpRangeStreamCache.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <media/NdkMediaDataSource.h>
@@ -42,7 +46,7 @@ enum class EngineState : int32_t {
 
 // ---------------------------------------------------------------------------
 // Abstract audio data source interface.
-// Provides a configured AMediaExtractor to the decoder pipeline.
+// Provides a configured AMediaExtractor to the single-decoder pipeline.
 // ---------------------------------------------------------------------------
 
 class IAudioDataSource {
@@ -51,6 +55,16 @@ public:
 
     /// Open the data source and configure the internal AMediaExtractor.
     virtual EngineStatus open() = 0;
+
+    /// Trigger optional asynchronous resolution of deferred body segments after initial startup.
+    virtual void startBackgroundSetup() {}
+
+    /// True if initial extractor opened with unknown size (-1) for fast TTFA and needs a one-time
+    /// extractor reopen once full stream size is known to support Ogg bisect seeking.
+    [[nodiscard]] virtual bool needsExtractorReopenForSeek() const { return false; }
+
+    /// Awaits background body availability and reopens AMediaExtractor with known stream length.
+    virtual EngineStatus prepareAndReopenExtractorForSeek() { return EngineStatus::Ok; }
 
     /// Interrupt any active blocking I/O immediately without waiting for timeout.
     virtual void cancel() {}
@@ -76,7 +90,7 @@ public:
     /// Total duration in microseconds.
     virtual int64_t getDurationUs() const = 0;
 
-    /// MIME type of the compressed audio (e.g. "audio/mp4a-latm").
+    /// MIME type of the compressed audio (e.g. "audio/vorbis").
     virtual const char* getMimeType() const = 0;
 
     /// The AMediaFormat for the selected audio track (borrowed pointer).
@@ -84,13 +98,6 @@ public:
 
     /// Release all native resources.
     virtual void close() = 0;
-
-    /// Extract Widevine PSSH byte array if present in container.
-    virtual bool hasWidevinePssh() const { return false; }
-    virtual const std::vector<uint8_t>& getPsshBytes() const {
-        static const std::vector<uint8_t> sEmptyPssh;
-        return sEmptyPssh;
-    }
 };
 
 // ---------------------------------------------------------------------------
@@ -128,20 +135,51 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Progressive File Data Source - Reads from an actively streaming disk cache
-// file using AMediaDataSource (API >= 28) to start playback immediately as bytes arrive.
+// Unified Ogg Vorbis + PlayPlay Hybrid Data Source
+//
+// Starts immediately from cleartext Chunk 0 head bytes (`[0..head_len)`) with zero
+// `/storage-resolve` or `/playplay` TTFA penalty, then resolves CDN URLs and the
+// PlayPlay `f1` payload asynchronously in the background and decrypts `[head_len..N)`
+// strictly on-the-fly per `readAt()` call with AES-128-CTR (no plaintext cached in RAM or disk).
 // ---------------------------------------------------------------------------
 
-class ProgressiveFileDataSource final : public IAudioDataSource {
-public:
-    explicit ProgressiveFileDataSource(const char* filePath, int64_t expectedTotalSize = 131072);
-    ~ProgressiveFileDataSource() override;
+struct OggPlayPlayBodyResult {
+    bool ok{false};
+    bool restricted{false};
+    bool rate_limited{false};
+    bool canceled{false};
+    std::vector<std::string> cdn_urls;
+    spotify::crypto::keymachine::Payload16 obfuscated_key{};
+    spotify::network::UrlRefreshCallback url_refresh_cb{nullptr};
+    std::string error_message;
+};
 
-    ProgressiveFileDataSource(const ProgressiveFileDataSource&) = delete;
-    ProgressiveFileDataSource& operator=(const ProgressiveFileDataSource&) = delete;
+using OggBodyResolveCallback = std::function<OggPlayPlayBodyResult(
+    const spotify::network::CancelPredicate& cancel_pred)>;
+using OggBodyErrorCallback = std::function<void(
+    EngineStatus status,
+    const std::string& message)>;
+
+class OggPlayPlayDataSource final : public IAudioDataSource {
+public:
+    OggPlayPlayDataSource(std::string fileIdHex,
+                          std::string headPath,
+                          int64_t knownDurationUs,
+                          OggBodyResolveCallback resolveBodyCb,
+                          OggBodyErrorCallback errorCb = nullptr);
+    ~OggPlayPlayDataSource() override;
+
+    OggPlayPlayDataSource(const OggPlayPlayDataSource&) = delete;
+    OggPlayPlayDataSource& operator=(const OggPlayPlayDataSource&) = delete;
 
     EngineStatus open() override;
+    void startBackgroundSetup() override;
+    [[nodiscard]] bool needsExtractorReopenForSeek() const override;
+    EngineStatus prepareAndReopenExtractorForSeek() override;
     void cancel() override;
+    void onSeek() override;
+    void preemptPrefetch() override;
+
     AMediaExtractor* getExtractor() const override;
     size_t getSelectedTrack() const override;
     int32_t getSampleRate() const override;
@@ -153,16 +191,44 @@ public:
 
     ssize_t readAt(off64_t offset, void* buffer, size_t size);
     off64_t getSize();
+    void onDataSourceClose();
 
 private:
-    char mFilePath[4096]{};
-    int mFd{-1};
-    [[maybe_unused]] int64_t mExpectedTotalSize{131072};
-    off64_t mStreamOffset{0};
+    EngineStatus configureExtractor(bool hideSizeForFastStart);
+    bool waitForHeadHeaderReady();
+    bool resolveAndOpenBody(bool invokeErrorCallback);
+    void ensureBodyWorkerLocked();
+    void backgroundWorkerFunc();
+    bool waitForBodyReady();
 
+    std::string mFileIdHex;
+    std::string mHeadPath;
+    int64_t mKnownDurationUs{0};
+    OggBodyResolveCallback mResolveBodyCb;
+    OggBodyErrorCallback mErrorCb;
+
+    std::mutex mHeadMutex;
+    int mHeadFd{-1};
+    bool mHeadIsFinal{false};
+
+    off64_t mStreamOffset{0};
+    std::atomic<bool> mExtractorSawKnownSize{false};
+    std::atomic<bool> mInConfigureExtractor{false};
+    std::atomic<bool> mHideSizeInConfigure{false};
+    std::atomic<bool> mSuppressCloseCancel{false};
     std::atomic<bool> mCanceled{false};
-    std::mutex mCancelMutex;
-    std::condition_variable mCancelCv;
+
+    std::mutex mBodyMutex;
+    std::condition_variable mBodyCv;
+    bool mBodyWorkerStarted{false};
+    bool mBodyReady{false};
+    bool mBodyFailed{false};
+    EngineStatus mBodyErrorStatus{EngineStatus::ErrorIO};
+    std::string mBodyErrorMessage;
+    int64_t mBodyTotalRawSize{-1};
+    std::shared_ptr<spotify::network::HttpRangeStreamCache> mCache;
+    std::shared_ptr<spotify::crypto::Aes128Ctr> mCipher;
+    std::thread mBgThread;
 
     AMediaExtractor* mExtractor{nullptr};
     AMediaDataSource* mNdkDataSource{nullptr};
@@ -175,16 +241,15 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// HTTP/HTTPS CDN Data Source - Backed by pure C++ libcurl/mbedTLS HttpRangeStreamCache
-// over AMediaDataSource (zero Java Binder / MediaHTTP involvement).
+// Unencrypted HTTP/HTTPS CDN Data Source - Backed by HttpRangeStreamCache
+// over AMediaDataSource for clear pass-through episode/podcast streams.
 // ---------------------------------------------------------------------------
 
 class HttpMediaDataSource final : public IAudioDataSource {
 public:
-    explicit HttpMediaDataSource(const char* url, const char* authHeader = nullptr);
+    explicit HttpMediaDataSource(const char* url);
     HttpMediaDataSource(
         std::vector<std::string> urls,
-        const char* authHeader = nullptr,
         spotify::network::UrlRefreshCallback urlRefreshCb = nullptr);
     ~HttpMediaDataSource() override;
 
@@ -207,28 +272,10 @@ public:
     ssize_t readAt(off64_t offset, void* buffer, size_t size);
     off64_t getSize();
     void onDataSourceClose();
-
-    /// Extract Widevine PSSH byte array if present in container.
-    bool hasWidevinePssh() const override { return mHasPssh; }
-    const std::vector<uint8_t>& getPsshBytes() const override { return mPsshData; }
     const char* getUrl() const { return mUrl; }
 
-    void buildWidevinePsshBox(const uint8_t* kidBytes, size_t kidLen,
-                              const uint8_t* contentIdBytes = nullptr, size_t contentIdLen = 0,
-                              uint32_t protectionScheme = 0x63626373);
-
-    /// Deterministically constructs a Spotify Widevine PSSH box from the 40-char hex fileId
-    /// embedded in a CDN URL (`/audio/<40-hex>` or `/head/<40-hex>`).
-    static bool deriveWidevinePsshFromUrl(
-        const char* url,
-        std::vector<uint8_t>& outPssh,
-        uint32_t protectionScheme = 0x63626373);
-
 private:
-    void extractWidevinePssh();
-
     char mUrl[4096]{};
-    char mAuthHeader[1024]{};
     std::vector<std::string> mUrls;
     spotify::network::UrlRefreshCallback mUrlRefreshCb;
 
@@ -244,6 +291,4 @@ private:
     int32_t mChannelCount{0};
     int64_t mDurationUs{0};
     char mMimeType[128]{};
-    bool mHasPssh{false};
-    std::vector<uint8_t> mPsshData;
 };

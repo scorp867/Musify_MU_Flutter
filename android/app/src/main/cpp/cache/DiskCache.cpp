@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,7 @@ namespace {
 constexpr const char* kFallbackBaseDir = "/data/data/um.musify.mu.musify_mu/cache";
 constexpr const char* kFallbackHeadsDir = "/data/data/um.musify.mu.musify_mu/cache/heads";
 constexpr const char* kFallbackStreamsDir = "/data/data/um.musify.mu.musify_mu/cache/streams";
+constexpr const char* kFallbackKeysDir = "/data/data/um.musify.mu.musify_mu/cache/keys";
 
 void touchFileMtime(const std::string& path) {
     struct timespec times[2];
@@ -45,6 +47,21 @@ bool isHexChar(char c) noexcept {
     return (c >= '0' && c <= '9') ||
            (c >= 'a' && c <= 'f') ||
            (c >= 'A' && c <= 'F');
+}
+
+bool normalizeHexFileId(const std::string& raw, std::string& out_lower) {
+    if (raw.empty() || (raw.size() % 2 != 0)) {
+        return false;
+    }
+    out_lower.clear();
+    out_lower.reserve(raw.size());
+    for (const char c : raw) {
+        if (!isHexChar(c)) {
+            return false;
+        }
+        out_lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return true;
 }
 
 uint64_t nextTempSuffix() noexcept {
@@ -85,11 +102,15 @@ bool writeAllBytesAtomic(const std::string& final_path, const void* data, size_t
 
 } // namespace
 
-DiskCache::DiskCache(uint64_t max_head_bytes, uint64_t max_stream_bytes)
+DiskCache::DiskCache(uint64_t max_head_bytes,
+                     uint64_t max_stream_bytes,
+                     uint64_t max_key_bytes)
     : heads_dir_(kFallbackHeadsDir),
       streams_dir_(kFallbackStreamsDir),
+      keys_dir_(kFallbackKeysDir),
       max_head_bytes_(max_head_bytes),
-      max_stream_bytes_(max_stream_bytes) {
+      max_stream_bytes_(max_stream_bytes),
+      max_key_bytes_(max_key_bytes) {
     mkdir(kFallbackBaseDir, 0700);
     ensureDirsLocked();
 }
@@ -108,21 +129,27 @@ void DiskCache::setBaseCacheDir(const std::string& cache_dir) {
     }
     if (base.empty()) return;
 
+    mkdir(base.c_str(), 0700);
     std::string next_heads = base + "/heads";
     std::string next_streams = base + "/streams";
-    if (heads_dir_ != next_heads || streams_dir_ != next_streams) {
+    std::string next_keys = base + "/keys";
+    if (heads_dir_ != next_heads || streams_dir_ != next_streams || keys_dir_ != next_keys) {
         heads_dir_ = std::move(next_heads);
         streams_dir_ = std::move(next_streams);
+        keys_dir_ = std::move(next_keys);
         ensureDirsLocked();
     }
 }
 
 void DiskCache::ensureDirsLocked() const {
     if (!heads_dir_.empty()) {
-        mkdir(heads_dir_.c_str(), 0700);
+        (void)mkdir(heads_dir_.c_str(), 0700);
     }
     if (!streams_dir_.empty()) {
-        mkdir(streams_dir_.c_str(), 0700);
+        (void)mkdir(streams_dir_.c_str(), 0700);
+    }
+    if (!keys_dir_.empty()) {
+        (void)mkdir(keys_dir_.c_str(), 0700);
     }
 }
 
@@ -245,6 +272,29 @@ void DiskCache::writeStreamTotalSize(const std::string& stream_key, int64_t tota
     (void)writeAllBytesAtomic(meta_path, &total_size, sizeof(total_size));
 }
 
+bool DiskCache::hasStreamBlock(
+    const std::string& stream_key,
+    size_t block_index,
+    size_t expected_size) {
+    if (stream_key.empty()) return false;
+
+    std::string blk_path;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensureDirsLocked();
+        blk_path = streams_dir_ + "/" + stream_key + "_" + std::to_string(block_index) + ".blk";
+    }
+
+    struct stat st {};
+    if (::stat(blk_path.c_str(), &st) != 0 || st.st_size <= 0) {
+        return false;
+    }
+    if (expected_size > 0 && static_cast<size_t>(st.st_size) != expected_size) {
+        return false;
+    }
+    return true;
+}
+
 std::shared_ptr<const std::vector<uint8_t>> DiskCache::readStreamBlock(
     const std::string& stream_key,
     size_t block_index,
@@ -321,16 +371,81 @@ void DiskCache::writeStreamBlock(
     }
 }
 
+bool DiskCache::readPlayPlayKey(
+    const std::string& file_id_hex,
+    std::array<uint8_t, kPlayPlayKeySize>& out_f1) {
+    std::string canonical_id;
+    if (!normalizeHexFileId(file_id_hex, canonical_id)) {
+        return false;
+    }
+
+    std::string key_path;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (keys_dir_.empty()) return false;
+        key_path = keys_dir_ + "/" + canonical_id + ".ppk";
+    }
+
+    const int fd = ::open(key_path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size != static_cast<off_t>(kPlayPlayKeySize)) {
+        ::close(fd);
+        return false;
+    }
+
+    size_t read_total = 0;
+    while (read_total < kPlayPlayKeySize) {
+        const ssize_t n = ::read(fd, out_f1.data() + read_total, kPlayPlayKeySize - read_total);
+        if (n <= 0) {
+            ::close(fd);
+            return false;
+        }
+        read_total += static_cast<size_t>(n);
+    }
+    ::close(fd);
+
+    touchFileMtime(key_path);
+    return true;
+}
+
+void DiskCache::writePlayPlayKey(
+    const std::string& file_id_hex,
+    const std::array<uint8_t, kPlayPlayKeySize>& f1) {
+    std::string canonical_id;
+    if (!normalizeHexFileId(file_id_hex, canonical_id)) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (keys_dir_.empty()) return;
+    ensureDirsLocked();
+
+    const std::string key_path = keys_dir_ + "/" + canonical_id + ".ppk";
+    if (!writeAllBytesAtomic(key_path, f1.data(), kPlayPlayKeySize)) {
+        return;
+    }
+
+    key_writes_since_prune_ += 1;
+    if (key_writes_since_prune_ >= 32) {
+        key_writes_since_prune_ = 0;
+        evictKeysIfNeededLocked();
+    }
+}
+
 void DiskCache::clearSessionCache() {
     std::lock_guard<std::mutex> lock(mutex_);
     head_writes_since_prune_ = 0;
     stream_writes_since_prune_ = 0;
-    clearDirectoryLocked(heads_dir_, true);
-    clearDirectoryLocked(streams_dir_, false);
+    key_writes_since_prune_ = 0;
+    clearDirectoryLocked(heads_dir_, CacheTier::Heads);
+    clearDirectoryLocked(streams_dir_, CacheTier::Streams);
+    clearDirectoryLocked(keys_dir_, CacheTier::Keys);
     ensureDirsLocked();
 }
 
-void DiskCache::clearDirectoryLocked(const std::string& dir_path, bool is_heads_dir) {
+void DiskCache::clearDirectoryLocked(const std::string& dir_path, CacheTier tier) {
     if (dir_path.empty()) return;
 
     DIR* dir = opendir(dir_path.c_str());
@@ -340,9 +455,18 @@ void DiskCache::clearDirectoryLocked(const std::string& dir_path, bool is_heads_
         if (ent->d_name[0] == '.') continue;
         const bool is_temp =
             endsWith(ent->d_name, ".part") || containsSubstring(ent->d_name, ".tmp.");
-        const bool is_cache_file = is_heads_dir
-            ? endsWith(ent->d_name, ".ogg")
-            : (endsWith(ent->d_name, ".blk") || endsWith(ent->d_name, ".meta"));
+        bool is_cache_file = false;
+        switch (tier) {
+            case CacheTier::Heads:
+                is_cache_file = endsWith(ent->d_name, ".ogg");
+                break;
+            case CacheTier::Streams:
+                is_cache_file = endsWith(ent->d_name, ".blk") || endsWith(ent->d_name, ".meta");
+                break;
+            case CacheTier::Keys:
+                is_cache_file = endsWith(ent->d_name, ".ppk");
+                break;
+        }
         if (!is_temp && !is_cache_file) {
             continue;
         }
@@ -353,16 +477,20 @@ void DiskCache::clearDirectoryLocked(const std::string& dir_path, bool is_heads_
 }
 
 void DiskCache::evictHeadsIfNeededLocked() {
-    evictDirectoryLocked(heads_dir_, max_head_bytes_, true);
+    evictDirectoryLocked(heads_dir_, max_head_bytes_, CacheTier::Heads);
 }
 
 void DiskCache::evictStreamsIfNeededLocked() {
-    evictDirectoryLocked(streams_dir_, max_stream_bytes_, false);
+    evictDirectoryLocked(streams_dir_, max_stream_bytes_, CacheTier::Streams);
+}
+
+void DiskCache::evictKeysIfNeededLocked() {
+    evictDirectoryLocked(keys_dir_, max_key_bytes_, CacheTier::Keys);
 }
 
 void DiskCache::evictDirectoryLocked(const std::string& dir_path,
                                      uint64_t max_bytes,
-                                     bool is_heads_dir) {
+                                     CacheTier tier) {
     if (dir_path.empty()) return;
 
     DIR* dir = opendir(dir_path.c_str());
@@ -393,16 +521,28 @@ void DiskCache::evictDirectoryLocked(const std::string& dir_path,
             continue;
         }
 
-        if (is_heads_dir) {
-            if (!endsWith(ent->d_name, ".ogg")) continue;
-        } else {
-            if (!endsWith(ent->d_name, ".blk") && !endsWith(ent->d_name, ".meta")) continue;
+        bool matches_tier = false;
+        switch (tier) {
+            case CacheTier::Heads:
+                matches_tier = endsWith(ent->d_name, ".ogg");
+                break;
+            case CacheTier::Streams:
+                matches_tier = endsWith(ent->d_name, ".blk") || endsWith(ent->d_name, ".meta");
+                break;
+            case CacheTier::Keys:
+                matches_tier = endsWith(ent->d_name, ".ppk");
+                break;
         }
+        if (!matches_tier) continue;
 
         struct stat st {};
         if (stat(full_path.c_str(), &st) != 0) continue;
 
-        if (is_heads_dir && st.st_size < kMinValidHeadBytes) {
+        if (tier == CacheTier::Heads && st.st_size < kMinValidHeadBytes) {
+            std::remove(full_path.c_str());
+            continue;
+        }
+        if (tier == CacheTier::Keys && st.st_size != static_cast<off_t>(kPlayPlayKeySize)) {
             std::remove(full_path.c_str());
             continue;
         }

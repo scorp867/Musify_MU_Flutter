@@ -22,17 +22,27 @@ inline constexpr CipherBlock kInitialCounter = {
 class Aes128Ctr {
 public:
     explicit Aes128Ctr(const AesKey& key) noexcept;
+    ~Aes128Ctr() noexcept;
+
+    void wipe() noexcept;
 
     void reset() noexcept;
     void seekBlock(std::uint64_t block_index) noexcept;
+    void seekByte(std::uint64_t byte_offset) noexcept;
 
     [[nodiscard]] CipherBlock keystreamBlock() const noexcept;
+    [[nodiscard]] CipherBlock keystreamBlockAt(std::uint64_t block_index) const noexcept;
     void advanceCounter() noexcept;
     [[nodiscard]] CipherBlock nextKeystreamBlock() noexcept;
 
     void decrypt(const std::uint8_t* input,
                  std::size_t size,
                  std::uint8_t* output) noexcept;
+
+    void decryptAt(std::uint64_t raw_byte_offset,
+                   const std::uint8_t* input,
+                   std::size_t size,
+                   std::uint8_t* output) const noexcept;
 
     static void decryptBuffer(const AesKey& key,
                               const std::uint8_t* input,

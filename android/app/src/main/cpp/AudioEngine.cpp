@@ -1,13 +1,10 @@
 #include "AudioEngine.h"
-#include "content_delivery/HeadFileManager.h"
-#include "drm/WidevineLicenseClient.h"
-#include "network/NativeHttpClient.h"
+#include "network/NativeTrafficController.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
-#include <future>
-#include <sys/stat.h>
 
 #include <android/log.h>
 
@@ -16,17 +13,13 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-static const uint8_t kWidevineUuid[16] = {
-    0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce,
-    0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed
-};
-
 // ===========================================================================
 // Construction / Destruction
 // ===========================================================================
 
 AudioEngine::AudioEngine() {
     mState.store(EngineState::Idle, std::memory_order_release);
+    mSeekThread = std::thread(&AudioEngine::seekWorkerFunc, this);
     mEosDispatcherThread = std::thread(&AudioEngine::eosDispatcherFunc, this);
 }
 
@@ -36,7 +29,7 @@ AudioEngine::~AudioEngine() {
     {
         std::lock_guard<std::mutex> lock(mEosMutex);
         mEosCallback = nullptr;
-        mSecondaryFailureCallback = nullptr;
+        mStreamFailureCallback = nullptr;
         mStateCallback = nullptr;
         mEosDispatcherState = EosDispatcherState::Stopping;
     }
@@ -49,8 +42,22 @@ AudioEngine::~AudioEngine() {
         }
     }
     stopPlayback();
+    {
+        std::lock_guard<std::mutex> lock(mSeekMutex);
+        mSeekWorkerStopping = true;
+        mSeekPending = false;
+        mPendingSeekSource.reset();
+        mPendingSeekToken.reset();
+    }
+    mSeekCv.notify_all();
+    if (mSeekThread.joinable()) {
+        if (mSeekThread.get_id() != std::this_thread::get_id()) {
+            mSeekThread.join();
+        } else {
+            LOGE("AudioEngine: Refusing self-join on mSeekThread in destructor");
+        }
+    }
     closeOboeStream();
-    closeActiveDrmSession();
 }
 
 std::shared_ptr<AudioEngine::LoadSessionToken> AudioEngine::beginNewLoadSession() {
@@ -120,9 +127,9 @@ void AudioEngine::setEosCallback(EosCallback cb) {
     mEosCallback = std::move(cb);
 }
 
-void AudioEngine::setSecondaryFailureCallback(SecondaryFailureCallback cb) {
+void AudioEngine::setStreamFailureCallback(StreamFailureCallback cb) {
     std::lock_guard<std::mutex> lock(mEosMutex);
-    mSecondaryFailureCallback = std::move(cb);
+    mStreamFailureCallback = std::move(cb);
 }
 
 void AudioEngine::setStateCallback(StateCallback cb) {
@@ -141,18 +148,16 @@ void AudioEngine::notifyStateChanged(EngineState state) {
     }
 }
 
-void AudioEngine::failSecondary(const std::shared_ptr<LoadSessionToken>& sessionToken,
-                                const std::string& reason) {
-    LOGE("Secondary stream failed: %s", reason.c_str());
-    mSecondaryPhase.store(SecondaryStreamPhase::Failed, std::memory_order_release);
-    wakeMonitor();
+void AudioEngine::onAsyncStreamFailure(const std::shared_ptr<LoadSessionToken>& sessionToken,
+                                       const std::string& reason) {
+    LOGE("Async stream failure: %s", reason.c_str());
     if (sessionToken && sessionToken->isCancelled()) {
         return;
     }
-    SecondaryFailureCallback cb;
+    StreamFailureCallback cb;
     {
         std::lock_guard<std::mutex> lock(mEosMutex);
-        cb = mSecondaryFailureCallback;
+        cb = mStreamFailureCallback;
     }
     if (cb) {
         cb(reason);
@@ -266,6 +271,10 @@ bool AudioEngine::quiesceAndFlushOboeStream(const std::shared_ptr<oboe::AudioStr
 void AudioEngine::quiesceOutputForTransition(EngineState nextState) {
     silenceAndResetTelemetry(nextState);
     cancelPendingLoads();
+    {
+        std::lock_guard<std::mutex> slk(mSeekMutex);
+        clearPendingSeekLocked();
+    }
 
     std::shared_ptr<oboe::AudioStream> dirtyStreamToClose;
     {
@@ -301,15 +310,17 @@ void AudioEngine::cancelPendingLoads() {
 
 void AudioEngine::cancelAllActiveSources() {
     std::shared_ptr<LoadSessionToken> activeSession;
+    std::shared_ptr<IAudioDataSource> dataSrc;
     {
         std::lock_guard<std::mutex> lock(mSourceCancelMutex);
         activeSession = mActiveLoadSession;
-        if (mDataSource) mDataSource->cancel();
-        if (mPrimarySource) mPrimarySource->cancel();
-        if (mSecondarySource) mSecondarySource->cancel();
+        dataSrc = mDataSource;
     }
     if (activeSession) {
         activeSession->cancel();
+    }
+    if (dataSrc) {
+        dataSrc->cancel();
     }
 }
 
@@ -328,20 +339,13 @@ void AudioEngine::closeOboeStream() {
 }
 
 // ===========================================================================
-// Internal: stop all playback components (preserving warm Oboe stream & DRM LRU)
+// Internal: stop all playback components (preserving warm Oboe stream)
 // ===========================================================================
 
 void AudioEngine::stopPlayback(EngineState targetState) {
-    // 1. Silence hardware output deterministically BEFORE any worker join or Oboe wait:
-    //    onAudioReady() zeroes output whenever mState != Playing, and resetting the ring
-    //    buffer + monitor lifecycle prevents stale frames or monitor wakeups from racing.
     silenceAndResetTelemetry(targetState);
-
-    // 2. Abort all active I/O sources and wake traffic waiters so blocking transfers exit in <1ms.
     cancelPendingLoads();
 
-    // 3. Synchronously pause and flush the warm Oboe stream (WaitForStateChange -> Paused -> Flush)
-    //    so already-submitted HAL/FIFO bursts do not drain into the next track or silence window.
     std::shared_ptr<oboe::AudioStream> dirtyStreamToClose;
     {
         std::lock_guard<std::mutex> lifecycleLock(mStreamLifecycleMutex);
@@ -363,26 +367,14 @@ void AudioEngine::stopPlayback(EngineState targetState) {
         dirtyStreamToClose->close();
     }
 
-    // 4. Join monitor thread before touching decoders/workers so it can never call requestStart() after pause.
-    joinMonitorThread();
+    waitUntilSeekWorkerIdle();
 
-    if (mSecondaryWorkerThread.joinable()) {
-        mSecondaryWorkerThread.join();
-    }
+    std::lock_guard<std::mutex> pipeLock(mPipelineMutex);
+    joinMonitorThread();
 
     if (mDecoder) {
         mDecoder->stop();
         mDecoder.reset();
-    }
-
-    if (mPrimaryDecoder) {
-        mPrimaryDecoder->stop();
-        mPrimaryDecoder.reset();
-    }
-
-    if (mSecondaryDecoder) {
-        mSecondaryDecoder->stop();
-        mSecondaryDecoder.reset();
     }
 
     {
@@ -392,26 +384,14 @@ void AudioEngine::stopPlayback(EngineState targetState) {
         }
     }
 
-    std::unique_ptr<IAudioDataSource> dataSrc;
-    std::unique_ptr<IAudioDataSource> primarySrc;
-    std::unique_ptr<HttpMediaDataSource> secondarySrc;
+    std::shared_ptr<IAudioDataSource> dataSrc;
     {
         std::lock_guard<std::mutex> lock(mSourceCancelMutex);
         dataSrc = std::move(mDataSource);
-        primarySrc = std::move(mPrimarySource);
-        secondarySrc = std::move(mSecondarySource);
     }
-
-    if (dataSrc) dataSrc->close();
-    if (primarySrc) primarySrc->close();
-    if (secondarySrc) secondarySrc->close();
-
-    if (mSecondaryCrypto) {
-        AMediaCrypto_delete(mSecondaryCrypto);
-        mSecondaryCrypto = nullptr;
+    if (dataSrc) {
+        dataSrc->close();
     }
-    // Keep the underlying Widevine AMediaDrm session active in WidevineLicenseClient's LRU cache
-    // so replaying or switching between cached tracks incurs 0 license network calls.
 
     mRingBuffer.reset();
 
@@ -422,18 +402,11 @@ void AudioEngine::stopPlayback(EngineState targetState) {
         mDurationAuthority.store(DurationAuthority::Estimated, std::memory_order_release);
     }
     mDecoderStreamState.store(DecoderStreamState::Decoding, std::memory_order_release);
-    mSourceTopology.store(SourceTopology::SingleStream, std::memory_order_release);
-    mSecondaryPhase.store(SecondaryStreamPhase::Inactive, std::memory_order_release);
-    mHandoffTargetMs.store(-1, std::memory_order_release);
-    mHandoffActualMs.store(0, std::memory_order_release);
-    mPrimaryDurationMs.store(0, std::memory_order_release);
-    mPendingSeekOverrideMs.store(-1, std::memory_order_release);
-    mPrimaryHeadState.store(PrimaryHeadState::Released, std::memory_order_release);
     mEosNotificationState.store(EosNotificationState::Pending, std::memory_order_relaxed);
 }
 
 // ===========================================================================
-// Control: loadLocal
+// Control: loadLocal & loadOggPlayPlayTrack
 // ===========================================================================
 
 EngineStatus AudioEngine::loadLocal(const char* filePath,
@@ -444,10 +417,8 @@ EngineStatus AudioEngine::loadLocal(const char* filePath,
     }
 
     stopPlayback(EngineState::Loading);
-    mEncryptionMode = SourceEncryptionMode::Cleartext;
-    mSourceTopology.store(SourceTopology::SingleStream, std::memory_order_release);
 
-    std::unique_ptr<IAudioDataSource> source;
+    std::shared_ptr<IAudioDataSource> source;
     if (std::strncmp(filePath, "http://", 7) == 0 || std::strncmp(filePath, "https://", 8) == 0) {
         std::vector<std::string> urls;
         urls.reserve(1 + fallbackUrls.size());
@@ -457,967 +428,57 @@ EngineStatus AudioEngine::loadLocal(const char* filePath,
                 urls.push_back(std::move(u));
             }
         }
-        source = std::make_unique<HttpMediaDataSource>(
-            std::move(urls), nullptr, std::move(urlRefreshCb));
+        source = std::make_shared<HttpMediaDataSource>(
+            std::move(urls), std::move(urlRefreshCb));
     } else {
-        source = std::make_unique<LocalFileDataSource>(filePath);
+        source = std::make_shared<LocalFileDataSource>(filePath);
     }
     return loadSource(std::move(source));
 }
 
-// ===========================================================================
-// Control: loadTrackWithHead
-// ===========================================================================
-
-EngineStatus AudioEngine::loadTrackWithHead(const char* fileIdHex,
-                                            const char* fullTrackUrl,
-                                            const char* cacheDir,
-                                            const char* licenseServerUrl,
-                                            const char* authHeader,
-                                            int64_t trackDurationMs) {
-    if (!fileIdHex || fileIdHex[0] == '\0') {
-        return EngineStatus::ErrorInvalidArg;
-    }
-
-    stopPlayback(EngineState::Loading);
-    mEncryptionMode = SourceEncryptionMode::Cleartext;
-    mSourceTopology.store(SourceTopology::SingleStream, std::memory_order_release);
-    mSecondaryPhase.store(SecondaryStreamPhase::Attaching, std::memory_order_release);
-    mHandoffTargetMs.store(-1, std::memory_order_release);
-    mHandoffActualMs.store(0, std::memory_order_release);
-
-    std::string headPath;
-    if (cacheDir && cacheDir[0] != '\0') {
-        headPath = std::string(cacheDir) + "/heads/" + std::string(fileIdHex) + ".ogg";
-    } else {
-        headPath = std::string("/data/data/um.musify.mu.musify_mu/cache/heads/") + std::string(fileIdHex) + ".ogg";
-    }
-
-    std::string partPath = headPath + ".part";
-
-    // 1. Check if complete cached head file exists (size >= 512 bytes)
-    struct stat st{};
-    const bool isCached = (::stat(headPath.c_str(), &st) == 0 && st.st_size >= 512);
-
-    std::unique_ptr<IAudioDataSource> primarySource;
-
-    if (isCached) {
-        LOGI("Head file cache HIT for %s (%s, size=%lld)", fileIdHex, headPath.c_str(), (long long)st.st_size);
-        primarySource = std::make_unique<LocalFileDataSource>(headPath.c_str());
-    } else {
-        LOGI("Head file cache MISS for %s - initiating progressive stream to %s", fileIdHex, partPath.c_str());
-        const bool streamStarted = downloadHeadFileNative(fileIdHex, headPath.c_str());
-        if (!streamStarted) {
-            LOGE("Native head file streaming failed for %s", fileIdHex);
-            if (fullTrackUrl && fullTrackUrl[0] != '\0') {
-                LOGI("Falling back to full track stream: %s", fullTrackUrl);
-                if (licenseServerUrl && licenseServerUrl[0] != '\0') {
-                    return loadEncryptedStream(fullTrackUrl, licenseServerUrl, authHeader);
-                }
-                return loadLocal(fullTrackUrl);
-            }
-            return EngineStatus::ErrorIO;
-        }
-
-        if (::stat(headPath.c_str(), &st) == 0 && st.st_size >= 512) {
-            primarySource = std::make_unique<LocalFileDataSource>(headPath.c_str());
-        } else {
-            primarySource = std::make_unique<ProgressiveFileDataSource>(partPath.c_str());
-        }
-    }
-
-    LOGI("Head chunk ready. Loading primary decoder (full stream: %s)", (fullTrackUrl && fullTrackUrl[0] != '\0') ? fullTrackUrl : "none");
-    EngineStatus status = loadDualSource(
-        std::move(primarySource),
-        fullTrackUrl,
-        licenseServerUrl,
-        authHeader,
-        -1,
-        trackDurationMs);
-    if (status == EngineStatus::Ok) {
-        if (!fullTrackUrl || fullTrackUrl[0] == '\0') {
-            mSecondaryPhase.store(SecondaryStreamPhase::Attaching, std::memory_order_release);
-        }
-        mDecoderStreamState.store(DecoderStreamState::Decoding, std::memory_order_release);
-    }
-    return status;
-}
-
-void AudioEngine::prefetchHead(const char* fileIdHex, const char* cacheDir) {
-    if (!fileIdHex || fileIdHex[0] == '\0') return;
-    std::string fid(fileIdHex);
-    std::string dir(cacheDir ? cacheDir : "");
-    std::thread([fid, dir]() {
-        std::string headPath = (!dir.empty() ? dir : "/data/data/um.musify.mu.musify_mu/cache") + "/heads/" + fid + ".ogg";
-        LOGI("Prefetch: start prefetching head file for track %s : %s", fid.c_str(), headPath.c_str());
-        downloadHeadFileNative(fid.c_str(), headPath.c_str());
-    }).detach();
-}
-
-bool AudioEngine::downloadHeadFileNative(const char* fileIdHex, const char* targetFilePath) {
-    if (!fileIdHex || fileIdHex[0] == '\0' || !targetFilePath || targetFilePath[0] == '\0') {
-        return false;
-    }
-
-    return spotify::content_delivery::HeadFileManager::streamHeadFile(
-        spotify::network::NativeHttpClient::defaultInstance(),
-        fileIdHex,
-        targetFilePath);
-}
-
-// ===========================================================================
-// Control: loadDualSource
-// ===========================================================================
-
-EngineStatus AudioEngine::loadDualSource(const char* primaryPath,
-                                        const char* secondaryUrl,
-                                        const char* licenseServerUrl,
-                                        const char* authHeader,
-                                        int64_t handoffPositionMs,
-                                        int64_t trackDurationMs) {
-    if (!primaryPath || primaryPath[0] == '\0') {
-        return EngineStatus::ErrorInvalidArg;
-    }
-
-    std::unique_ptr<IAudioDataSource> primarySource;
-    if (std::strncmp(primaryPath, "http://", 7) == 0 || std::strncmp(primaryPath, "https://", 8) == 0) {
-        primarySource = std::make_unique<HttpMediaDataSource>(primaryPath);
-    } else {
-        primarySource = std::make_unique<LocalFileDataSource>(primaryPath);
-    }
-
-    return loadDualSource(
-        std::move(primarySource),
-        secondaryUrl,
-        licenseServerUrl,
-        authHeader,
-        handoffPositionMs,
-        trackDurationMs);
-}
-
-EngineStatus AudioEngine::loadDualSource(std::unique_ptr<IAudioDataSource> primarySource,
-                                        const char* secondaryUrl,
-                                        const char* licenseServerUrl,
-                                        const char* authHeader,
-                                        int64_t handoffPositionMs,
-                                        int64_t trackDurationMs) {
-    if (!primarySource) {
+EngineStatus AudioEngine::loadOggPlayPlayTrack(std::string fileIdHex,
+                                               std::string headPath,
+                                               int64_t trackDurationMs,
+                                               OggBodyResolveCallback resolveBodyCb) {
+    if (fileIdHex.empty() && headPath.empty()) {
         return EngineStatus::ErrorInvalidArg;
     }
 
     stopPlayback(EngineState::Loading);
     auto sessionToken = beginNewLoadSession();
 
-    mEncryptionMode = SourceEncryptionMode::Cleartext;
-    mSourceTopology.store(SourceTopology::DualHeadAndCdn, std::memory_order_release);
-    if (secondaryUrl && secondaryUrl[0] != '\0') {
-        mSecondaryPhase.store(SecondaryStreamPhase::Attaching, std::memory_order_release);
-    } else {
-        mSecondaryPhase.store(SecondaryStreamPhase::Inactive, std::memory_order_release);
-    }
-    mHandoffTargetMs.store(handoffPositionMs, std::memory_order_release);
+    const int64_t knownDurationUs =
+        (trackDurationMs > 0) ? (trackDurationMs * 1000LL) : 0LL;
 
-    mState.store(EngineState::Loading, std::memory_order_release);
+    auto source = std::make_shared<OggPlayPlayDataSource>(
+        std::move(fileIdHex),
+        std::move(headPath),
+        knownDurationUs,
+        std::move(resolveBodyCb),
+        [this, sessionToken](EngineStatus /*st*/, const std::string& msg) {
+            onAsyncStreamFailure(sessionToken, msg);
+        });
 
-    sessionToken->bindOpeningSource(primarySource.get());
-    EngineStatus status = primarySource->open();
-    sessionToken->bindOpeningSource(nullptr);
-
-    if (sessionToken->isCancelled()) {
-        primarySource->close();
-        mState.store(EngineState::Idle, std::memory_order_release);
-        return EngineStatus::ErrorIO;
-    }
-    if (status != EngineStatus::Ok) {
-        LOGE("Primary source open failed: %d", static_cast<int>(status));
-        mState.store(EngineState::Faulted, std::memory_order_release);
-        return status;
-    }
-
-    mSampleRate = primarySource->getSampleRate();
-    mSourceChannelCount = primarySource->getChannelCount();
-    const int64_t primaryHeadDurMs = std::max<int64_t>(0, primarySource->getDurationUs() / 1000);
-    mPrimaryDurationMs.store(primaryHeadDurMs, std::memory_order_release);
-    mPendingSeekOverrideMs.store(-1, std::memory_order_release);
-    mPrimaryHeadState.store(PrimaryHeadState::Active, std::memory_order_release);
-    mDurationMs.store(trackDurationMs > 0 ? trackDurationMs : 0, std::memory_order_release);
-    mDurationAuthority.store(DurationAuthority::Estimated, std::memory_order_release);
-
-    int64_t maxFramesToDecode = -1;
-    if (handoffPositionMs > 0 && mSampleRate > 0) {
-        maxFramesToDecode = (handoffPositionMs * mSampleRate) / 1000;
-    }
-
-    LOGI("Primary source opened: sr=%d cc=%d headDurMs=%lld handoffTargetMs=%lld maxFrames=%lld",
-         mSampleRate, mSourceChannelCount, static_cast<long long>(primarySource->getDurationUs() / 1000),
-         static_cast<long long>(handoffPositionMs), static_cast<long long>(maxFramesToDecode));
-
-    // 2. Configure Primary Decoder with event-driven monitor wakeup callback
-    auto primaryDecoder = std::make_unique<NativeDecoder>(
-        mRingBuffer,
-        primarySource->getExtractor(),
-        primarySource->getMimeType(),
-        primarySource->getTrackFormat(),
-        mSourceChannelCount,
-        nullptr,
-        maxFramesToDecode,
-        0,
-        [this]() { wakeMonitor(); });
-
-    status = primaryDecoder->configure();
-    if (status != EngineStatus::Ok) {
-        LOGE("Primary decoder configure failed: %d", static_cast<int>(status));
-        primarySource->close();
-        mState.store(EngineState::Faulted, std::memory_order_release);
-        return status;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(mSourceCancelMutex);
-        mPrimarySource = std::move(primarySource);
-    }
-    mPrimaryDecoder = std::move(primaryDecoder);
-
-    // 3. Open or reuse warm Oboe Stream
-    status = openOboeStream();
-    if (status != EngineStatus::Ok) {
-        LOGE("Oboe stream open failed: %d", static_cast<int>(status));
-        mPrimaryDecoder->stop();
-        mPrimaryDecoder.reset();
-        std::unique_ptr<IAudioDataSource> primaryToClose;
-        {
-            std::lock_guard<std::mutex> lock(mSourceCancelMutex);
-            primaryToClose = std::move(mPrimarySource);
-        }
-        if (primaryToClose) primaryToClose->close();
-        mState.store(EngineState::Faulted, std::memory_order_release);
-        return status;
-    }
-
-    // Reset telemetry
-    mRingBuffer.reset();
-    mFramesConsumedByHardware.store(0, std::memory_order_relaxed);
-    mSeekPositionMs.store(0, std::memory_order_relaxed);
-    mUnderrunCount.store(0, std::memory_order_relaxed);
-    mDecoderStreamState.store(DecoderStreamState::Decoding, std::memory_order_relaxed);
-
-    if (sessionToken->isCancelled()) {
-        if (mPrimaryDecoder) {
-            mPrimaryDecoder->stop();
-            mPrimaryDecoder.reset();
-        }
-        std::unique_ptr<IAudioDataSource> primaryToClose;
-        {
-            std::lock_guard<std::mutex> lock(mSourceCancelMutex);
-            primaryToClose = std::move(mPrimarySource);
-        }
-        if (primaryToClose) primaryToClose->close();
-        mState.store(EngineState::Idle, std::memory_order_release);
-        return EngineStatus::ErrorIO;
-    }
-
-    mState.store(EngineState::Prebuffering, std::memory_order_release);
-
-    // 4. Start primary decoder immediately for ultra-low TTFA
-    status = mPrimaryDecoder->start();
-    if (status != EngineStatus::Ok) {
-        LOGE("Primary decoder start failed: %d", static_cast<int>(status));
-        closeOboeStream();
-        mPrimaryDecoder.reset();
-        std::unique_ptr<IAudioDataSource> primaryToClose;
-        {
-            std::lock_guard<std::mutex> lock(mSourceCancelMutex);
-            primaryToClose = std::move(mPrimarySource);
-        }
-        if (primaryToClose) primaryToClose->close();
-        mState.store(EngineState::Faulted, std::memory_order_release);
-        return status;
-    }
-
-    // 5. Start background worker for Secondary (AAC DRM CDN stream) if provided
-    if (secondaryUrl && secondaryUrl[0] != '\0') {
-        if (mSecondaryWorkerThread.joinable()) {
-            cancelActiveLoadSession();
-            wakeMonitor();
-            mSecondaryWorkerThread.join();
-            sessionToken = beginNewLoadSession();
-        }
-        mSecondaryWorkerThread = std::thread(
-            &AudioEngine::secondaryWorkerFunc,
-            this,
-            sessionToken,
-            std::vector<std::string>{std::string(secondaryUrl)},
-            licenseServerUrl ? std::string(licenseServerUrl) : std::string(),
-            authHeader ? std::string(authHeader) : std::string(),
-            handoffPositionMs,
-            nullptr
-        );
-    }
-
-    // 6. Start monitor thread
-    joinMonitorThread();
-    mMonitorLifecycle.store(MonitorLifecycle::Running, std::memory_order_release);
-    mMonitorThread = std::thread(&AudioEngine::decoderMonitorFunc, this);
-
-    return EngineStatus::Ok;
+    return loadSourceInternal(std::move(source), std::move(sessionToken), trackDurationMs);
 }
 
-// ===========================================================================
-// Control: loadEncryptedStream (direct single-stream encrypted playback)
-// ===========================================================================
-
-EngineStatus AudioEngine::loadEncryptedStream(const char* url,
-                                             const char* licenseServerUrl,
-                                             const char* authHeader,
-                                             std::vector<std::string> fallbackUrls,
-                                             spotify::network::UrlRefreshCallback urlRefreshCb) {
-    if (!url || url[0] == '\0') {
-        return EngineStatus::ErrorInvalidArg;
-    }
-
-    stopPlayback(EngineState::Loading);
-    const auto sessionToken = beginNewLoadSession();
-    const auto cancelPred = sessionToken->asCancelPredicate();
-
-    mEncryptionMode = SourceEncryptionMode::Encrypted;
-    mSourceTopology.store(SourceTopology::SingleStream, std::memory_order_release);
-    mSecondaryPhase.store(SecondaryStreamPhase::Inactive, std::memory_order_release);
-    mHandoffTargetMs.store(-1, std::memory_order_release);
-    mHandoffActualMs.store(0, std::memory_order_release);
-
-    mState.store(EngineState::Loading, std::memory_order_release);
-
-    const std::string primaryUrlStr(url);
-    const std::string licenseUrlStr = licenseServerUrl ? std::string(licenseServerUrl) : std::string();
-    const std::string authHeaderStr = authHeader ? std::string(authHeader) : std::string();
-
-    // Launch Widevine license acquisition concurrently with MP4 header fetch when URL carries a 40-hex fileId.
-    std::future<std::pair<AMediaCrypto*, int32_t>> parallelCryptoFuture;
-    std::vector<uint8_t> attemptedParallelPssh;
-    {
-        std::vector<uint8_t> derivedPssh;
-        if (HttpMediaDataSource::deriveWidevinePsshFromUrl(primaryUrlStr.c_str(), derivedPssh, 0x63626373) &&
-            !derivedPssh.empty()) {
-            attemptedParallelPssh = derivedPssh;
-            parallelCryptoFuture = std::async(
-                std::launch::async,
-                [this, derivedPssh = std::move(derivedPssh), licenseUrlStr, authHeaderStr, cancelPred]() {
-                    int32_t httpStatus = 0;
-                    AMediaCrypto* c = acquireWidevineCrypto(
-                        derivedPssh, licenseUrlStr, authHeaderStr, cancelPred, &httpStatus);
-                    return std::make_pair(c, httpStatus);
-                });
-        }
-    }
-
-    std::unique_ptr<IAudioDataSource> source;
-    if (std::strncmp(url, "http://", 7) == 0 || std::strncmp(url, "https://", 8) == 0) {
-        std::vector<std::string> urls;
-        urls.reserve(1 + fallbackUrls.size());
-        urls.emplace_back(url);
-        for (auto& u : fallbackUrls) {
-            if (!u.empty() && u != urls.front()) {
-                urls.push_back(std::move(u));
-            }
-        }
-        source = std::make_unique<HttpMediaDataSource>(
-            std::move(urls), authHeader, std::move(urlRefreshCb));
-    } else {
-        source = std::make_unique<LocalFileDataSource>(url);
-    }
-
-    sessionToken->bindOpeningSource(source.get());
-    EngineStatus status = source->open();
-    sessionToken->bindOpeningSource(nullptr);
-
-    if (sessionToken->isCancelled()) {
-        if (parallelCryptoFuture.valid()) {
-            if (AMediaCrypto* unusedCrypto = parallelCryptoFuture.get().first) {
-                AMediaCrypto_delete(unusedCrypto);
-            }
-        }
-        source->close();
-        mState.store(EngineState::Idle, std::memory_order_release);
-        return EngineStatus::ErrorIO;
-    }
-
-    if (status != EngineStatus::Ok) {
-        if (parallelCryptoFuture.valid()) {
-            if (AMediaCrypto* unusedCrypto = parallelCryptoFuture.get().first) {
-                AMediaCrypto_delete(unusedCrypto);
-            }
-        }
-        LOGE("Encrypted stream data source open failed: %d", static_cast<int>(status));
-        mState.store(EngineState::Faulted, std::memory_order_release);
-        return status;
-    }
-
-    mSampleRate = source->getSampleRate();
-    mSourceChannelCount = source->getChannelCount();
-    const int64_t durMs = source->getDurationUs() / 1000;
-    mDurationMs.store(durMs, std::memory_order_release);
-    mDurationAuthority.store(
-        durMs > 0 ? DurationAuthority::ContainerVerified : DurationAuthority::Estimated,
-        std::memory_order_release);
-
-    if (mSampleRate <= 0 || mSourceChannelCount <= 0) {
-        if (parallelCryptoFuture.valid()) {
-            if (AMediaCrypto* unusedCrypto = parallelCryptoFuture.get().first) {
-                AMediaCrypto_delete(unusedCrypto);
-            }
-        }
-        LOGE("Invalid format for encrypted stream: sr=%d cc=%d", mSampleRate, mSourceChannelCount);
-        source->close();
-        mState.store(EngineState::Faulted, std::memory_order_release);
-        return EngineStatus::ErrorCodec;
-    }
-
-    LOGI("Encrypted source opened: sr=%d cc=%d dur=%lldms mime=%s",
-         mSampleRate, mSourceChannelCount, static_cast<long long>(durMs), source->getMimeType());
-    notifyStateChanged(mState.load(std::memory_order_acquire));
-
-    AMediaCrypto* crypto = nullptr;
-    int32_t parallelHttpStatus = 0;
-    if (parallelCryptoFuture.valid()) {
-        const auto res = parallelCryptoFuture.get();
-        crypto = res.first;
-        parallelHttpStatus = res.second;
-    }
-
-    if (sessionToken->isCancelled()) {
-        if (crypto) {
-            AMediaCrypto_delete(crypto);
-        }
-        source->close();
-        mState.store(EngineState::Idle, std::memory_order_release);
-        return EngineStatus::ErrorIO;
-    }
-
-    const bool parallelNonRetryableHttp =
-        parallelHttpStatus == 429 ||
-        (parallelHttpStatus >= 400 && parallelHttpStatus < 500 && parallelHttpStatus != 408);
-
-    if (!crypto && !parallelNonRetryableHttp && (source->hasWidevinePssh() || !licenseUrlStr.empty())) {
-        LOGI("Encrypted stream requires Widevine DRM key exchange (licenseUrl=%s)",
-             licenseServerUrl ? licenseServerUrl : "null");
-        std::vector<uint8_t> psshData = source->getPsshBytes();
-        if (psshData.empty()) {
-            uint32_t protectionScheme = 0x63626373;
-            int32_t cryptoMode = 0;
-            if (source->getTrackFormat() &&
-                AMediaFormat_getInt32(source->getTrackFormat(), "crypto-mode", &cryptoMode)) {
-                if (cryptoMode == 1) protectionScheme = 0x63656e63;
-                else if (cryptoMode == 2) protectionScheme = 0x63626373;
-            }
-            (void)HttpMediaDataSource::deriveWidevinePsshFromUrl(primaryUrlStr.c_str(), psshData, protectionScheme);
-        }
-
-        if (attemptedParallelPssh.empty() || psshData != attemptedParallelPssh) {
-            crypto = acquireWidevineCrypto(psshData, licenseUrlStr, authHeaderStr, cancelPred);
-        }
-    }
-
-    if (sessionToken->isCancelled()) {
-        if (crypto) {
-            AMediaCrypto_delete(crypto);
-        }
-        source->close();
-        mState.store(EngineState::Idle, std::memory_order_release);
-        return EngineStatus::ErrorIO;
-    }
-
-    if (source->hasWidevinePssh() || !licenseUrlStr.empty()) {
-        if (!crypto) {
-            LOGE("Failed to acquire Widevine crypto session for encrypted stream");
-            source->close();
-            mState.store(EngineState::Faulted, std::memory_order_release);
-            return EngineStatus::ErrorCodec;
-        }
-        mSecondaryCrypto = crypto;
-    }
-
-    auto decoder = std::make_unique<NativeDecoder>(
-        mRingBuffer,
-        source->getExtractor(),
-        source->getMimeType(),
-        source->getTrackFormat(),
-        mSourceChannelCount,
-        crypto,
-        -1,
-        0,
-        [this]() { wakeMonitor(); });
-
-    status = decoder->configure();
-    if (status != EngineStatus::Ok) {
-        LOGE("Encrypted stream decoder configure failed: %d", static_cast<int>(status));
-        source->close();
-        mState.store(EngineState::Faulted, std::memory_order_release);
-        return status;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(mSourceCancelMutex);
-        mDataSource = std::move(source);
-    }
-    mDecoder = std::move(decoder);
-
-    status = openOboeStream();
-    if (status != EngineStatus::Ok) {
-        LOGE("Encrypted stream Oboe stream open failed: %d", static_cast<int>(status));
-        mDecoder->stop();
-        mDecoder.reset();
-        std::unique_ptr<IAudioDataSource> dataToClose;
-        {
-            std::lock_guard<std::mutex> lock(mSourceCancelMutex);
-            dataToClose = std::move(mDataSource);
-        }
-        if (dataToClose) dataToClose->close();
-        mState.store(EngineState::Faulted, std::memory_order_release);
-        return status;
-    }
-
-    mRingBuffer.reset();
-    mFramesConsumedByHardware.store(0, std::memory_order_relaxed);
-    mSeekPositionMs.store(0, std::memory_order_relaxed);
-    mUnderrunCount.store(0, std::memory_order_relaxed);
-    mDecoderStreamState.store(DecoderStreamState::Decoding, std::memory_order_relaxed);
-
-    if (sessionToken->isCancelled()) {
-        if (mDecoder) {
-            mDecoder->stop();
-            mDecoder.reset();
-        }
-        std::unique_ptr<IAudioDataSource> dataToClose;
-        {
-            std::lock_guard<std::mutex> lock(mSourceCancelMutex);
-            dataToClose = std::move(mDataSource);
-        }
-        if (dataToClose) dataToClose->close();
-        mState.store(EngineState::Idle, std::memory_order_release);
-        return EngineStatus::ErrorIO;
-    }
-
-    mState.store(EngineState::Prebuffering, std::memory_order_release);
-
-    status = mDecoder->start();
-    if (status != EngineStatus::Ok) {
-        LOGE("Encrypted stream decoder start failed: %d", static_cast<int>(status));
-        closeOboeStream();
-        mDecoder.reset();
-        std::unique_ptr<IAudioDataSource> dataToClose;
-        {
-            std::lock_guard<std::mutex> lock(mSourceCancelMutex);
-            dataToClose = std::move(mDataSource);
-        }
-        if (dataToClose) dataToClose->close();
-        mState.store(EngineState::Faulted, std::memory_order_release);
-        return status;
-    }
-
-    joinMonitorThread();
-    mMonitorLifecycle.store(MonitorLifecycle::Running, std::memory_order_release);
-    mMonitorThread = std::thread(&AudioEngine::decoderMonitorFunc, this);
-
-    LOGI("Encrypted stream started successfully: mime=%s dur=%lldms",
-         mDataSource->getMimeType(), static_cast<long long>(mDurationMs.load(std::memory_order_acquire)));
-    return EngineStatus::Ok;
-}
-
-EngineStatus AudioEngine::attachSecondaryStream(const char* secondaryUrl,
-                                                const char* licenseServerUrl,
-                                                const char* authHeader,
-                                                int64_t handoffPositionMs,
-                                                std::vector<std::string> fallbackUrls,
-                                                spotify::network::UrlRefreshCallback urlRefreshCb) {
-    if (!secondaryUrl || secondaryUrl[0] == '\0') {
-        return EngineStatus::ErrorInvalidArg;
-    }
-
-    if (mSourceTopology.load(std::memory_order_acquire) != SourceTopology::DualHeadAndCdn) {
-        LOGW("attachSecondaryStream: not in dual source mode");
-        return EngineStatus::ErrorInvalidState;
-    }
-
-    if (mSecondaryPhase.load(std::memory_order_acquire) == SecondaryStreamPhase::HandedOff) {
-        LOGW("attachSecondaryStream: handoff already completed");
-        return EngineStatus::ErrorInvalidState;
-    }
-
-    std::vector<std::string> urls;
-    urls.reserve(1 + fallbackUrls.size());
-    urls.emplace_back(secondaryUrl);
-    for (auto& u : fallbackUrls) {
-        if (!u.empty() && u != urls.front()) {
-            urls.push_back(std::move(u));
-        }
-    }
-
-    LOGI("Attaching secondary stream (%zu CDN URLs): %s", urls.size(), secondaryUrl);
-    if (mSecondaryWorkerThread.joinable()) {
-        cancelActiveLoadSession();
-        wakeMonitor();
-        cancelAllActiveSources();
-        mSecondaryWorkerThread.join();
-    }
-
-    const auto sessionToken = beginNewLoadSession();
-    mSecondaryPhase.store(SecondaryStreamPhase::Attaching, std::memory_order_release);
-    mDecoderStreamState.store(DecoderStreamState::Decoding, std::memory_order_release);
-
-    mSecondaryWorkerThread = std::thread(
-        &AudioEngine::secondaryWorkerFunc,
-        this,
-        sessionToken,
-        std::move(urls),
-        licenseServerUrl ? std::string(licenseServerUrl) : std::string(),
-        authHeader ? std::string(authHeader) : std::string(),
-        handoffPositionMs,
-        std::move(urlRefreshCb)
-    );
-
-    if (!mMonitorThread.joinable()) {
-        mMonitorLifecycle.store(MonitorLifecycle::Running, std::memory_order_release);
-        mMonitorThread = std::thread(&AudioEngine::decoderMonitorFunc, this);
-    }
-
-    return EngineStatus::Ok;
-}
-
-void AudioEngine::abortSecondaryAttachment(const std::string& reason) {
-    if (mSourceTopology.load(std::memory_order_acquire) != SourceTopology::DualHeadAndCdn) {
-        return;
-    }
-    SecondaryStreamPhase expected = SecondaryStreamPhase::Attaching;
-    if (mSecondaryPhase.compare_exchange_strong(
-            expected, SecondaryStreamPhase::Failed, std::memory_order_acq_rel)) {
-        LOGE("Secondary attachment aborted: %s", reason.c_str());
-        wakeMonitor();
-        SecondaryFailureCallback cb;
-        {
-            std::lock_guard<std::mutex> lock(mEosMutex);
-            cb = mSecondaryFailureCallback;
-        }
-        if (cb) {
-            cb(reason);
-        }
-    }
-}
-
-// ===========================================================================
-// Background Secondary Loader & DRM Negotiator
-// ===========================================================================
-
-void AudioEngine::secondaryWorkerFunc(std::shared_ptr<LoadSessionToken> sessionToken,
-                                      std::vector<std::string> secondaryUrls,
-                                      std::string licenseServerUrl,
-                                      std::string authHeader,
-                                      int64_t handoffMs,
-                                      spotify::network::UrlRefreshCallback urlRefreshCb) {
-    if (secondaryUrls.empty()) {
-        failSecondary(sessionToken, "Secondary URL list is empty");
-        return;
-    }
-    const std::string secondaryUrl = secondaryUrls.front();
-    LOGI("Secondary worker started for URL: %s", secondaryUrl.c_str());
-
-    const auto cancelPred = sessionToken->asCancelPredicate();
-
-    // Launch Widevine license exchange in parallel with MP4 header download when PSSH is derivable from URL.
-    std::future<std::pair<AMediaCrypto*, int32_t>> parallelCryptoFuture;
-    std::vector<uint8_t> attemptedParallelPssh;
-    if (!licenseServerUrl.empty() || !authHeader.empty()) {
-        std::vector<uint8_t> derivedPssh;
-        if (HttpMediaDataSource::deriveWidevinePsshFromUrl(secondaryUrl.c_str(), derivedPssh, 0x63626373) &&
-            !derivedPssh.empty()) {
-            attemptedParallelPssh = derivedPssh;
-            parallelCryptoFuture = std::async(
-                std::launch::async,
-                [this, derivedPssh = std::move(derivedPssh), licenseServerUrl, authHeader, cancelPred]() {
-                    int32_t httpStatus = 0;
-                    AMediaCrypto* c = acquireWidevineCrypto(
-                        derivedPssh, licenseServerUrl, authHeader, cancelPred, &httpStatus);
-                    return std::make_pair(c, httpStatus);
-                });
-        }
-    }
-
-    auto secSource = std::make_unique<HttpMediaDataSource>(
-        std::move(secondaryUrls), authHeader.c_str(), std::move(urlRefreshCb));
-
-    sessionToken->bindOpeningSource(secSource.get());
-    EngineStatus status = secSource->open();
-    sessionToken->bindOpeningSource(nullptr);
-
-    AMediaCrypto* crypto = nullptr;
-    int32_t parallelHttpStatus = 0;
-    if (parallelCryptoFuture.valid()) {
-        const auto res = parallelCryptoFuture.get();
-        crypto = res.first;
-        parallelHttpStatus = res.second;
-    }
-
-    if (sessionToken->isCancelled()) {
-        if (crypto) {
-            AMediaCrypto_delete(crypto);
-        }
-        secSource->close();
-        mSecondaryPhase.store(SecondaryStreamPhase::Inactive, std::memory_order_release);
-        return;
-    }
-    if (status != EngineStatus::Ok) {
-        if (crypto) {
-            AMediaCrypto_delete(crypto);
-        }
-        failSecondary(sessionToken, "Secondary remote source open failed: " + std::to_string(static_cast<int>(status)));
-        secSource->close();
-        return;
-    }
-
-    // Update authoritative container duration (both up and down vs metadata hint).
-    const int64_t secDurUs = secSource->getDurationUs();
-    if (secDurUs > 0) {
-        const int64_t secDurMs = secDurUs / 1000;
-        mDurationMs.store(secDurMs, std::memory_order_release);
-        mDurationAuthority.store(DurationAuthority::ContainerVerified, std::memory_order_release);
-        LOGI("Authoritative container duration from secondary MP4: %lld ms",
-             static_cast<long long>(secDurMs));
-        notifyStateChanged(mState.load(std::memory_order_acquire));
-    }
-
-    const bool parallelNonRetryableHttp =
-        parallelHttpStatus == 429 ||
-        (parallelHttpStatus >= 400 && parallelHttpStatus < 500 && parallelHttpStatus != 408);
-
-    if (!crypto && !parallelNonRetryableHttp && (secSource->hasWidevinePssh() || !licenseServerUrl.empty())) {
-        LOGI("Secondary source requires Widevine DRM key exchange (licenseUrl=%s)", licenseServerUrl.c_str());
-        std::vector<uint8_t> psshData = secSource->getPsshBytes();
-        if (psshData.empty()) {
-            uint32_t protectionScheme = 0x63626373;
-            int32_t cryptoMode = 0;
-            if (secSource->getTrackFormat() &&
-                AMediaFormat_getInt32(secSource->getTrackFormat(), "crypto-mode", &cryptoMode)) {
-                if (cryptoMode == 1) {
-                    protectionScheme = 0x63656e63;
-                } else if (cryptoMode == 2) {
-                    protectionScheme = 0x63626373;
-                }
-            }
-            (void)HttpMediaDataSource::deriveWidevinePsshFromUrl(secondaryUrl.c_str(), psshData, protectionScheme);
-        }
-
-        if (attemptedParallelPssh.empty() || psshData != attemptedParallelPssh) {
-            crypto = acquireWidevineCrypto(psshData, licenseServerUrl, authHeader, cancelPred);
-        }
-    }
-
-    if (secSource->hasWidevinePssh() || !licenseServerUrl.empty()) {
-        if (!crypto) {
-            failSecondary(sessionToken, "Widevine license acquisition failed (see MusifyWidevineClient logs)");
-            secSource->close();
-            return;
-        }
-        mSecondaryCrypto = crypto;
-        LOGI("Widevine crypto successfully acquired and attached to secondary decoder: %p", crypto);
-    }
-
-    if (sessionToken->isCancelled()) {
-        secSource->close();
-        mSecondaryPhase.store(SecondaryStreamPhase::Inactive, std::memory_order_release);
-        return;
-    }
-
-    if (secSource->getSampleRate() != mSampleRate) {
-        failSecondary(sessionToken,
-                      "Secondary sample rate " + std::to_string(secSource->getSampleRate()) +
-                      " differs from primary " + std::to_string(mSampleRate) +
-                      "; ring buffer has no resampler");
-        secSource->close();
-        return;
-    }
-
-    const int64_t seekOverride = mPendingSeekOverrideMs.load(std::memory_order_acquire);
-    int64_t handoffUs = handoffMs * 1000LL;
-    if (seekOverride >= 0 ||
-        mPrimaryHeadState.load(std::memory_order_acquire) == PrimaryHeadState::SuspendedForOutOfRangeSeek) {
-        const int64_t latestOverride = mPendingSeekOverrideMs.load(std::memory_order_acquire);
-        handoffUs = (latestOverride >= 0 ? latestOverride : 0) * 1000LL;
-    } else if (handoffMs <= 0 && mPrimaryDecoder) {
-        while (!mPrimaryDecoder->isEndOfStream() &&
-               mPrimaryHeadState.load(std::memory_order_acquire) == PrimaryHeadState::Active &&
-               mPendingSeekOverrideMs.load(std::memory_order_acquire) < 0) {
-            if (sessionToken->isCancelled()) {
-                secSource->close();
-                mSecondaryPhase.store(SecondaryStreamPhase::Inactive, std::memory_order_release);
-                return;
-            }
-            std::unique_lock<std::mutex> lock(mMonitorMutex);
-            mMonitorCv.wait_for(lock, std::chrono::milliseconds(2));
-        }
-        const int64_t overrideAfterWait =
-            mPendingSeekOverrideMs.load(std::memory_order_acquire);
-        if (overrideAfterWait >= 0) {
-            handoffUs = overrideAfterWait * 1000LL;
-        } else if (mPrimaryDecoder) {
-            handoffUs = (mPrimaryDecoder->getDecodedFrames() * 1000000LL) / mSampleRate;
-        }
-    }
-    const int64_t consumedOverride = mPendingSeekOverrideMs.exchange(-1, std::memory_order_acq_rel);
-    if (consumedOverride >= 0) {
-        handoffUs = consumedOverride * 1000LL;
-    }
-    int64_t targetSeekMs = handoffUs / 1000LL;
-
-    const int64_t secOriginUs = AMediaExtractor_getSampleTime(secSource->getExtractor());
-    const int64_t adjustedHandoffUs =
-        (handoffUs > 0 && secOriginUs > 0 && secOriginUs < 1000000LL)
-            ? (handoffUs + secOriginUs)
-            : handoffUs;
-
-    if (adjustedHandoffUs > 0) {
-        media_status_t seekStatus = AMediaExtractor_seekTo(
-            secSource->getExtractor(), adjustedHandoffUs, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
-        int64_t actualPtsUs = AMediaExtractor_getSampleTime(secSource->getExtractor());
-        LOGI("Secondary extractor pre-seeked: target=%lld us (origin=%lld us), actualPts=%lld us (status=%d)",
-             static_cast<long long>(adjustedHandoffUs),
-             static_cast<long long>(secOriginUs),
-             static_cast<long long>(actualPtsUs),
-             static_cast<int>(seekStatus));
-    }
-
-    auto secDecoder = std::make_unique<NativeDecoder>(
-        mRingBuffer,
-        secSource->getExtractor(),
-        secSource->getMimeType(),
-        secSource->getTrackFormat(),
-        secSource->getChannelCount(),
-        mSecondaryCrypto,
-        -1,
-        adjustedHandoffUs,
-        [this]() { wakeMonitor(); }
-    );
-
-    status = secDecoder->configure();
-    if (status != EngineStatus::Ok) {
-        failSecondary(sessionToken, "Secondary decoder configure failed: " + std::to_string(static_cast<int>(status)));
-        secSource->close();
-        return;
-    }
-
-    EngineStatus startStatus = secDecoder->start();
-    if (startStatus != EngineStatus::Ok) {
-        failSecondary(sessionToken, "Secondary decoder failed to start: " + std::to_string(static_cast<int>(startStatus)));
-        secSource->close();
-        return;
-    }
-
-    // If a seek arrived while secDecoder was configuring/starting, dispatch it directly to secDecoder.
-    const int64_t lateOverride = mPendingSeekOverrideMs.exchange(-1, std::memory_order_acq_rel);
-    if (lateOverride >= 0) {
-        targetSeekMs = lateOverride;
-        secDecoder->requestSeek(lateOverride * 1000LL);
-    }
-
-    mHandoffActualMs.store(targetSeekMs, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(mSourceCancelMutex);
-        mSecondarySource = std::move(secSource);
-    }
-    mSecondaryDecoder = std::move(secDecoder);
-    mSecondaryPhase.store(SecondaryStreamPhase::HandedOff, std::memory_order_release);
-    mDecoderStreamState.store(DecoderStreamState::Decoding, std::memory_order_release);
-    wakeMonitor();
-    LOGI("Seamless dual-source handoff initiated: secondary decoder actively buffering ahead at %lld ms",
-         static_cast<long long>(targetSeekMs));
-}
-
-AMediaCrypto* AudioEngine::acquireWidevineCrypto(
-    const std::vector<uint8_t>& psshData,
-    const std::string& licenseServerUrl,
-    const std::string& authHeader,
-    const spotify::network::CancelPredicate& cancelPred,
-    int32_t* outHttpStatus) {
-    if (outHttpStatus) {
-        *outHttpStatus = 0;
-    }
-    if (psshData.empty()) {
-        LOGE("Cannot acquire Widevine crypto: empty PSSH data");
-        return nullptr;
-    }
-
-    const std::vector<uint8_t> sessionId =
-        spotify::drm::WidevineLicenseClient::defaultInstance().acquireStreamingSession(
-            psshData,
-            licenseServerUrl,
-            authHeader,
-            3,
-            cancelPred,
-            spotify::drm::MediaType::Audio,
-            outHttpStatus);
-    if (sessionId.empty()) {
-        LOGE("WidevineLicenseClient::acquireStreamingSession returned empty sessionId");
-        return nullptr;
-    }
-
-    mActiveDrmSessionId = sessionId;
-    AMediaCrypto* crypto = AMediaCrypto_new(
-        kWidevineUuid,
-        reinterpret_cast<const void*>(sessionId.data()),
-        sessionId.size());
-    if (!crypto) {
-        LOGE("AMediaCrypto_new failed for Widevine session (%zu bytes)", sessionId.size());
-        return nullptr;
-    }
-
-    LOGI("AMediaCrypto_new created native crypto instance: %p", crypto);
-    return crypto;
-}
-
-void AudioEngine::closeActiveDrmSession() {
-    if (mActiveDrmSessionId.empty()) {
-        return;
-    }
-    spotify::drm::WidevineLicenseClient::defaultInstance().closeSession(mActiveDrmSessionId);
-    mActiveDrmSessionId.clear();
-}
-
-EngineStatus AudioEngine::setDrmSessionId(const uint8_t* sessionId, int32_t sessionLen) {
-    if (!sessionId || sessionLen <= 0) {
-        return EngineStatus::ErrorInvalidArg;
-    }
-
-    if (mSecondaryCrypto) {
-        AMediaCrypto_delete(mSecondaryCrypto);
-        mSecondaryCrypto = nullptr;
-    }
-
-    mSecondaryCrypto = AMediaCrypto_new(kWidevineUuid, sessionId, static_cast<size_t>(sessionLen));
-    if (!mSecondaryCrypto) {
-        LOGE("AMediaCrypto_new failed in setDrmSessionId");
-        return EngineStatus::ErrorCodec;
-    }
-
-    LOGI("AMediaCrypto manually initialized via setDrmSessionId: %p", mSecondaryCrypto);
-    return EngineStatus::Ok;
-}
-
-// ===========================================================================
-// Control: loadSource (single source legacy path)
-// ===========================================================================
-
-EngineStatus AudioEngine::loadSource(std::unique_ptr<IAudioDataSource> source) {
+EngineStatus AudioEngine::loadSource(std::shared_ptr<IAudioDataSource> source) {
     if (!source) {
         return EngineStatus::ErrorInvalidArg;
     }
-
     stopPlayback(EngineState::Loading);
-    const auto sessionToken = beginNewLoadSession();
+    auto sessionToken = beginNewLoadSession();
+    return loadSourceInternal(std::move(source), std::move(sessionToken), -1);
+}
 
-    mEncryptionMode = SourceEncryptionMode::Cleartext;
-    mSourceTopology.store(SourceTopology::SingleStream, std::memory_order_release);
-    mSecondaryPhase.store(SecondaryStreamPhase::Inactive, std::memory_order_release);
-    mHandoffTargetMs.store(-1, std::memory_order_release);
-    mHandoffActualMs.store(0, std::memory_order_release);
+EngineStatus AudioEngine::loadSourceInternal(std::shared_ptr<IAudioDataSource> source,
+                                             std::shared_ptr<LoadSessionToken> sessionToken,
+                                             int64_t fallbackDurationMs) {
+    if (!source || !sessionToken) {
+        return EngineStatus::ErrorInvalidArg;
+    }
 
+    std::lock_guard<std::mutex> pipeLock(mPipelineMutex);
     mState.store(EngineState::Loading, std::memory_order_release);
 
     sessionToken->bindOpeningSource(source.get());
@@ -1438,7 +499,8 @@ EngineStatus AudioEngine::loadSource(std::unique_ptr<IAudioDataSource> source) {
 
     mSampleRate = source->getSampleRate();
     mSourceChannelCount = source->getChannelCount();
-    const int64_t durMs = source->getDurationUs() / 1000;
+    const int64_t sourceDurMs = source->getDurationUs() / 1000LL;
+    const int64_t durMs = (sourceDurMs > 0) ? sourceDurMs : std::max<int64_t>(0, fallbackDurationMs);
     mDurationMs.store(durMs, std::memory_order_release);
     mDurationAuthority.store(
         durMs > 0 ? DurationAuthority::ContainerVerified : DurationAuthority::Estimated,
@@ -1462,9 +524,6 @@ EngineStatus AudioEngine::loadSource(std::unique_ptr<IAudioDataSource> source) {
         source->getMimeType(),
         source->getTrackFormat(),
         mSourceChannelCount,
-        nullptr,
-        -1,
-        0,
         [this]() { wakeMonitor(); });
 
     status = decoder->configure();
@@ -1486,7 +545,7 @@ EngineStatus AudioEngine::loadSource(std::unique_ptr<IAudioDataSource> source) {
         LOGE("Oboe stream open failed: %d", static_cast<int>(status));
         mDecoder->stop();
         mDecoder.reset();
-        std::unique_ptr<IAudioDataSource> dataToClose;
+        std::shared_ptr<IAudioDataSource> dataToClose;
         {
             std::lock_guard<std::mutex> lock(mSourceCancelMutex);
             dataToClose = std::move(mDataSource);
@@ -1507,7 +566,7 @@ EngineStatus AudioEngine::loadSource(std::unique_ptr<IAudioDataSource> source) {
             mDecoder->stop();
             mDecoder.reset();
         }
-        std::unique_ptr<IAudioDataSource> dataToClose;
+        std::shared_ptr<IAudioDataSource> dataToClose;
         {
             std::lock_guard<std::mutex> lock(mSourceCancelMutex);
             dataToClose = std::move(mDataSource);
@@ -1518,13 +577,14 @@ EngineStatus AudioEngine::loadSource(std::unique_ptr<IAudioDataSource> source) {
     }
 
     mState.store(EngineState::Prebuffering, std::memory_order_release);
+    notifyStateChanged(EngineState::Prebuffering);
 
     status = mDecoder->start();
     if (status != EngineStatus::Ok) {
         LOGE("Decoder start failed: %d", static_cast<int>(status));
         closeOboeStream();
         mDecoder.reset();
-        std::unique_ptr<IAudioDataSource> dataToClose;
+        std::shared_ptr<IAudioDataSource> dataToClose;
         {
             std::lock_guard<std::mutex> lock(mSourceCancelMutex);
             dataToClose = std::move(mDataSource);
@@ -1542,58 +602,30 @@ EngineStatus AudioEngine::loadSource(std::unique_ptr<IAudioDataSource> source) {
 }
 
 // ===========================================================================
-// Monitor thread: watermark detection, stall/resume sync, handoff & EOS
+// Monitor thread: watermark detection, stall/resume sync & EOS
 // ===========================================================================
 
 void AudioEngine::decoderMonitorFunc() {
     size_t emptyRingTicks = 0;
 
     while (mMonitorLifecycle.load(std::memory_order_acquire) == MonitorLifecycle::Running) {
-        if (mRingBuffer.availableToWrite() > 0) {
-            if (mDecoder) mDecoder->notifyRingSpaceAvailable();
-            if (mPrimaryDecoder) mPrimaryDecoder->notifyRingSpaceAvailable();
-            if (mSecondaryDecoder) mSecondaryDecoder->notifyRingSpaceAvailable();
+        if (mRingBuffer.availableToWrite() > 0 && mDecoder) {
+            mDecoder->notifyRingSpaceAvailable();
         }
 
         const EngineState currentState = mState.load(std::memory_order_acquire);
-        const bool isDual =
-            mSourceTopology.load(std::memory_order_acquire) == SourceTopology::DualHeadAndCdn;
-        const SecondaryStreamPhase secPhase = mSecondaryPhase.load(std::memory_order_acquire);
 
         // 1. Prebuffering watermark detection (initial load, seek, or stall recovery)
-        if (currentState == EngineState::Prebuffering) {
+        if (currentState == EngineState::Prebuffering &&
+            !mAsyncSeekInProgress.load(std::memory_order_acquire)) {
             emptyRingTicks = 0;
-            const bool waitingForPendingSeekSecondary =
-                isDual &&
-                secPhase != SecondaryStreamPhase::HandedOff &&
-                (mPrimaryHeadState.load(std::memory_order_acquire) ==
-                     PrimaryHeadState::SuspendedForOutOfRangeSeek ||
-                 mPendingSeekOverrideMs.load(std::memory_order_acquire) >= 0);
             const size_t available = mRingBuffer.availableToRead();
-            bool eos = false;
-            if (isDual) {
-                if (secPhase == SecondaryStreamPhase::HandedOff) {
-                    eos = mSecondaryDecoder && mSecondaryDecoder->isEndOfStream();
-                } else {
-                    eos = mPrimaryDecoder && mPrimaryDecoder->isEndOfStream() &&
-                          secPhase != SecondaryStreamPhase::Attaching &&
-                          !mSecondaryWorkerThread.joinable();
-                }
-            } else {
-                eos = mDecoder && mDecoder->isEndOfStream();
-            }
-
+            const bool eos = mDecoder && mDecoder->isEndOfStream();
             const size_t watermark = static_cast<size_t>(mSampleRate) * 25 / 1000;
 
-            if (!waitingForPendingSeekSecondary &&
-                (available >= watermark || (eos && available > 0))) {
-                NativeDecoder* activeDec = isDual
-                    ? (secPhase == SecondaryStreamPhase::HandedOff
-                           ? mSecondaryDecoder.get()
-                           : mPrimaryDecoder.get())
-                    : mDecoder.get();
-                if (activeDec) {
-                    const int64_t landedSeekMs = activeDec->consumeActualSeekMs();
+            if (available >= watermark || (eos && available > 0)) {
+                if (mDecoder) {
+                    const int64_t landedSeekMs = mDecoder->consumeActualSeekMs();
                     if (landedSeekMs >= 0) {
                         const int64_t requestedMs = mSeekPositionMs.load(std::memory_order_acquire);
                         if (std::abs(landedSeekMs - requestedMs) > 120) {
@@ -1616,9 +648,26 @@ void AudioEngine::decoderMonitorFunc() {
                             notifyStateChanged(EngineState::Faulted);
                         } else {
                             LOGI("Playback started/resumed (buffered=%zu frames)", available);
+                            // Fire deferred StorageResolve + PlayPlay queries AFTER playback starts.
+                            std::shared_ptr<IAudioDataSource> dataSrc;
+                            {
+                                std::lock_guard<std::mutex> lock(mSourceCancelMutex);
+                                dataSrc = mDataSource;
+                            }
+                            if (dataSrc) {
+                                dataSrc->startBackgroundSetup();
+                            }
                             notifyStateChanged(EngineState::Playing);
                         }
                     } else {
+                        std::shared_ptr<IAudioDataSource> dataSrc;
+                        {
+                            std::lock_guard<std::mutex> lock(mSourceCancelMutex);
+                            dataSrc = mDataSource;
+                        }
+                        if (dataSrc) {
+                            dataSrc->startBackgroundSetup();
+                        }
                         LOGI("Prebuffer watermark reached in paused state (%zu frames)", available);
                         notifyStateChanged(EngineState::Paused);
                     }
@@ -1626,82 +675,13 @@ void AudioEngine::decoderMonitorFunc() {
             }
         }
 
-        // 2. Dual-source handoff cleanup / boundary handling
-        if (isDual) {
-            if (secPhase == SecondaryStreamPhase::HandedOff) {
-                if (mPrimaryDecoder) {
-                    mPrimaryDecoder->stop();
-                    mPrimaryDecoder.reset();
-                    std::unique_ptr<IAudioDataSource> primaryToClose;
-                    {
-                        std::lock_guard<std::mutex> lock(mSourceCancelMutex);
-                        primaryToClose = std::move(mPrimarySource);
-                    }
-                    if (primaryToClose) primaryToClose->close();
-                    mPrimaryHeadState.store(PrimaryHeadState::Released, std::memory_order_release);
-                    LOGI("Primary decoder resources safely released after handoff to secondary");
-                }
-            } else if (secPhase == SecondaryStreamPhase::Failed) {
-                if (mRingBuffer.availableToRead() == 0) {
-                    LOGI("Pausing at handoff boundary due to secondary source/DRM failure");
-                    std::shared_ptr<oboe::AudioStream> streamSnapshot;
-                    {
-                        std::lock_guard<std::mutex> lock(mStreamMutex);
-                        streamSnapshot = mStream;
-                    }
-                    if (streamSnapshot) streamSnapshot->requestPause();
-                    if (mState.exchange(EngineState::Paused, std::memory_order_acq_rel) != EngineState::Paused) {
-                        notifyStateChanged(EngineState::Paused);
-                    }
-                    std::unique_lock<std::mutex> lock(mMonitorMutex);
-                    mMonitorCv.wait_for(lock, std::chrono::milliseconds(10));
-                    continue;
-                }
-            } else if (mPrimaryDecoder && mPrimaryDecoder->isEndOfStream() &&
-                       !mSecondaryWorkerThread.joinable() &&
-                       secPhase != SecondaryStreamPhase::Attaching) {
-                if (mRingBuffer.availableToRead() == 0) {
-                    LOGI("Pausing cleanly at chunk 0 EOF (no secondary stream attached or pending)");
-                    std::shared_ptr<oboe::AudioStream> streamSnapshot;
-                    {
-                        std::lock_guard<std::mutex> lock(mStreamMutex);
-                        streamSnapshot = mStream;
-                    }
-                    if (streamSnapshot) streamSnapshot->requestPause();
-                    if (mState.exchange(EngineState::Paused, std::memory_order_acq_rel) != EngineState::Paused) {
-                        notifyStateChanged(EngineState::Paused);
-                    }
-                    std::unique_lock<std::mutex> lock(mMonitorMutex);
-                    mMonitorCv.wait_for(lock, std::chrono::milliseconds(10));
-                    continue;
-                }
-            }
-        }
+        // 2. Propagate EOS state to Oboe callback
+        const bool singleEos = mDecoder && mDecoder->isEndOfStream();
+        mDecoderStreamState.store(
+            singleEos ? DecoderStreamState::EndOfStreamReached : DecoderStreamState::Decoding,
+            std::memory_order_release);
 
-        // 3. Propagate EOS state to Oboe callback
-        if (isDual) {
-            if (secPhase == SecondaryStreamPhase::HandedOff) {
-                const bool secEos = mSecondaryDecoder && mSecondaryDecoder->isEndOfStream();
-                mDecoderStreamState.store(
-                    secEos ? DecoderStreamState::EndOfStreamReached : DecoderStreamState::Decoding,
-                    std::memory_order_release);
-            } else if (secPhase != SecondaryStreamPhase::Attaching &&
-                       !mSecondaryWorkerThread.joinable() &&
-                       mPrimaryDecoder && mPrimaryDecoder->isEndOfStream()) {
-                mDecoderStreamState.store(
-                    DecoderStreamState::EndOfStreamReached, std::memory_order_release);
-            } else {
-                mDecoderStreamState.store(
-                    DecoderStreamState::Decoding, std::memory_order_release);
-            }
-        } else {
-            const bool singleEos = mDecoder && mDecoder->isEndOfStream();
-            mDecoderStreamState.store(
-                singleEos ? DecoderStreamState::EndOfStreamReached : DecoderStreamState::Decoding,
-                std::memory_order_release);
-        }
-
-        // 4. Mid-stream stall detection: freeze hardware clock cleanly instead of spinning underruns
+        // 3. Mid-stream stall detection
         if (mState.load(std::memory_order_acquire) == EngineState::Playing) {
             if (mRingBuffer.availableToRead() == 0 &&
                 mDecoderStreamState.load(std::memory_order_acquire) !=
@@ -1728,7 +708,7 @@ void AudioEngine::decoderMonitorFunc() {
             }
         }
 
-        // 5. Handle EOS hardware drain completion
+        // 4. Handle EOS hardware drain completion
         const EngineState afterState = mState.load(std::memory_order_acquire);
         if (afterState == EngineState::Stopped) {
             if (mEosNotificationState.exchange(
@@ -1916,6 +896,14 @@ EngineStatus AudioEngine::play() {
     if (current == EngineState::Paused || current == EngineState::Stopped) {
         mState.store(EngineState::Playing, std::memory_order_release);
         startOrReopenOboeStream();
+        std::shared_ptr<IAudioDataSource> dataSrc;
+        {
+            std::lock_guard<std::mutex> lock(mSourceCancelMutex);
+            dataSrc = mDataSource;
+        }
+        if (dataSrc) {
+            dataSrc->startBackgroundSetup();
+        }
         wakeMonitor();
         notifyStateChanged(EngineState::Playing);
         return EngineStatus::Ok;
@@ -1955,6 +943,180 @@ EngineStatus AudioEngine::pause() {
     return EngineStatus::ErrorInvalidState;
 }
 
+void AudioEngine::clearPendingSeekLocked() {
+    mSeekPending = false;
+    mPendingSeekSource.reset();
+    mPendingSeekToken.reset();
+}
+
+void AudioEngine::waitUntilSeekWorkerIdle() {
+    std::unique_lock<std::mutex> slk(mSeekMutex);
+    clearPendingSeekLocked();
+    if (mSeekThread.get_id() != std::this_thread::get_id()) {
+        mSeekDoneCv.wait(slk, [this]() { return !mSeekRunning; });
+    }
+    mAsyncSeekInProgress.store(false, std::memory_order_release);
+}
+
+void AudioEngine::seekWorkerFunc() {
+    while (true) {
+        std::shared_ptr<IAudioDataSource> source;
+        std::shared_ptr<LoadSessionToken> sessionToken;
+        {
+            std::unique_lock<std::mutex> lock(mSeekMutex);
+            mSeekCv.wait(lock, [this]() {
+                return mSeekPending || mSeekWorkerStopping;
+            });
+            if (mSeekWorkerStopping) {
+                break;
+            }
+            source = std::move(mPendingSeekSource);
+            sessionToken = std::move(mPendingSeekToken);
+            mSeekPending = false;
+            mSeekRunning = true;
+            mActiveSeekSource = source;
+        }
+
+        auto finishSeekRun = [&](bool& cleared) {
+            if (!cleared) {
+                std::lock_guard<std::mutex> lock(mSeekMutex);
+                mSeekRunning = false;
+                mAsyncSeekInProgress.store(false, std::memory_order_release);
+                mActiveSeekSource.reset();
+                mSeekDoneCv.notify_all();
+                cleared = true;
+            }
+        };
+
+        bool cleared = false;
+        if (!source || (sessionToken && sessionToken->isCancelled())) {
+            finishSeekRun(cleared);
+            continue;
+        }
+
+        // Step A: tear down old monitor & decoder cleanly before pausing Oboe under mPipelineMutex.
+        bool staleSource = false;
+        {
+            std::lock_guard<std::mutex> pipeLock(mPipelineMutex);
+            if ((sessionToken && sessionToken->isCancelled()) || source != mDataSource) {
+                staleSource = true;
+            } else {
+                joinMonitorThread();
+                mState.store(EngineState::Prebuffering, std::memory_order_release);
+                if (mDecoder) {
+                    mDecoder->stop();
+                    mDecoder.reset();
+                }
+                mRingBuffer.reset();
+                {
+                    std::shared_ptr<oboe::AudioStream> streamSnapshot;
+                    {
+                        std::lock_guard<std::mutex> lock(mStreamMutex);
+                        streamSnapshot = mStream;
+                    }
+                    if (streamSnapshot) {
+                        streamSnapshot->requestPause();
+                    }
+                }
+            }
+        }
+        if (staleSource) {
+            finishSeekRun(cleared);
+            continue;
+        }
+
+        // Step B: reopen extractor with full known size outside mPipelineMutex so
+        // UI calls and cancellation remain completely non-blocking.
+        source->onSeek();
+        const EngineStatus reopenSt = source->prepareAndReopenExtractorForSeek();
+        if (reopenSt != EngineStatus::Ok ||
+            (sessionToken && sessionToken->isCancelled())) {
+            LOGW("Extractor reopen for seek canceled/failed: %d", static_cast<int>(reopenSt));
+            finishSeekRun(cleared);
+            if (!(sessionToken && sessionToken->isCancelled())) {
+                std::lock_guard<std::mutex> pipeLock(mPipelineMutex);
+                if (source == mDataSource) {
+                    mState.store(EngineState::Faulted, std::memory_order_release);
+                    notifyStateChanged(EngineState::Faulted);
+                }
+            }
+            continue;
+        }
+
+        // Step C: mount reconfigured extractor + decoder at the latest coalesced target.
+        bool faulted = false;
+        {
+            std::lock_guard<std::mutex> pipeLock(mPipelineMutex);
+            if ((sessionToken && sessionToken->isCancelled()) || source != mDataSource) {
+                finishSeekRun(cleared);
+                continue;
+            }
+
+            uint64_t appliedGen = 0;
+            int64_t targetMs = 0;
+            {
+                std::lock_guard<std::mutex> slk(mSeekMutex);
+                appliedGen = mSeekGeneration.load(std::memory_order_acquire);
+                targetMs = mSeekPositionMs.load(std::memory_order_acquire);
+            }
+
+            auto decoder = std::make_unique<NativeDecoder>(
+                mRingBuffer,
+                source->getExtractor(),
+                source->getMimeType(),
+                source->getTrackFormat(),
+                source->getChannelCount(),
+                [this]() { wakeMonitor(); });
+
+            const EngineStatus cfgSt = decoder->configure();
+            if (cfgSt != EngineStatus::Ok) {
+                LOGE("Decoder reconfigure failed during seek reopen: %d", static_cast<int>(cfgSt));
+                faulted = true;
+            } else {
+                mRingBuffer.reset();
+                decoder->requestSeek(targetMs * 1000LL);
+                const EngineStatus startSt = decoder->start();
+                if (startSt != EngineStatus::Ok) {
+                    LOGE("Decoder restart failed during seek reopen: %d", static_cast<int>(startSt));
+                    faulted = true;
+                } else {
+                    mDecoder = std::move(decoder);
+
+                    {
+                        std::lock_guard<std::mutex> slk(mSeekMutex);
+                        const uint64_t latestGen = mSeekGeneration.load(std::memory_order_acquire);
+                        if (latestGen != appliedGen) {
+                            const int64_t newerMs = mSeekPositionMs.load(std::memory_order_acquire);
+                            mDecoder->requestSeek(newerMs * 1000LL);
+                            mRingBuffer.reset();
+                            source->onSeek();
+                        }
+                        mSeekRunning = false;
+                        mAsyncSeekInProgress.store(false, std::memory_order_release);
+                        mActiveSeekSource.reset();
+                        mSeekDoneCv.notify_all();
+                        cleared = true;
+                    }
+
+                    mMonitorLifecycle.store(MonitorLifecycle::Running, std::memory_order_release);
+                    mMonitorThread = std::thread(&AudioEngine::decoderMonitorFunc, this);
+                }
+            }
+
+            if (faulted) {
+                mState.store(EngineState::Faulted, std::memory_order_release);
+                notifyStateChanged(EngineState::Faulted);
+            }
+        }
+
+        if (faulted) {
+            finishSeekRun(cleared);
+        } else {
+            wakeMonitor();
+        }
+    }
+}
+
 EngineStatus AudioEngine::seekMs(int64_t positionMs) {
     const EngineState current = mState.load(std::memory_order_acquire);
     if (current != EngineState::Playing &&
@@ -1969,88 +1131,76 @@ EngineStatus AudioEngine::seekMs(int64_t positionMs) {
     }
 
     const int64_t knownDurMs = mDurationMs.load(std::memory_order_acquire);
-    const bool isDual =
-        mSourceTopology.load(std::memory_order_relaxed) == SourceTopology::DualHeadAndCdn;
-    if (!isDual && knownDurMs > 0 && positionMs > knownDurMs) {
+    if (knownDurMs > 0 && positionMs > knownDurMs) {
         return EngineStatus::ErrorInvalidArg;
     }
 
-    mSeekGeneration.fetch_add(1, std::memory_order_acq_rel);
+    std::shared_ptr<IAudioDataSource> dataSrc;
+    std::shared_ptr<LoadSessionToken> sessionToken;
+    {
+        std::lock_guard<std::mutex> lock(mSourceCancelMutex);
+        dataSrc = mDataSource;
+        sessionToken = mActiveLoadSession;
+    }
 
-    // Move Playing -> Prebuffering before resetting mRingBuffer so Oboe outputs clean
-    // digital silence without hitting emptyRingTicks + requestPause()/requestStart() HAL latency.
+    bool shouldNotifyAsyncReopen = false;
+    bool notifyWorker = false;
+    {
+        std::lock_guard<std::mutex> slk(mSeekMutex);
+        mSeekGeneration.fetch_add(1, std::memory_order_acq_rel);
+        mSeekPositionMs.store(positionMs, std::memory_order_release);
+        mFramesConsumedByHardware.store(0, std::memory_order_release);
+        mDecoderStreamState.store(DecoderStreamState::Decoding, std::memory_order_release);
+        mEosNotificationState.store(EosNotificationState::Pending, std::memory_order_release);
+
+        const bool activeReopen =
+            (mSeekRunning && mActiveSeekSource == dataSrc) ||
+            (mSeekPending && mPendingSeekSource == dataSrc);
+        const bool needReopen =
+            activeReopen || (dataSrc && dataSrc->needsExtractorReopenForSeek());
+
+        if (needReopen) {
+            mAsyncSeekInProgress.store(true, std::memory_order_release);
+            mState.store(EngineState::Prebuffering, std::memory_order_release);
+            if (!activeReopen) {
+                mPendingSeekSource = dataSrc;
+                mPendingSeekToken = sessionToken;
+                mSeekPending = true;
+                notifyWorker = true;
+            }
+            shouldNotifyAsyncReopen = true;
+        }
+    }
+
+    if (shouldNotifyAsyncReopen) {
+        if (notifyWorker) {
+            mSeekCv.notify_one();
+        }
+        notifyStateChanged(EngineState::Prebuffering);
+        return EngineStatus::Ok;
+    }
+
     if (current == EngineState::Playing) {
         mState.store(EngineState::Prebuffering, std::memory_order_release);
     }
 
-    mSeekPositionMs.store(positionMs, std::memory_order_release);
-    mFramesConsumedByHardware.store(0, std::memory_order_release);
-    mDecoderStreamState.store(DecoderStreamState::Decoding, std::memory_order_release);
-    mEosNotificationState.store(EosNotificationState::Pending, std::memory_order_release);
+    std::lock_guard<std::mutex> pipeLock(mPipelineMutex);
+    if (dataSrc != mDataSource) {
+        return EngineStatus::Ok;
+    }
 
-    // CRITICAL ORDERING: Arm mSeekRequested on the active NativeDecoder(s) BEFORE calling
-    // onSeek() on the data sources. If the decoder is currently parked in AMediaExtractor_readSampleData
-    // waiting on an uncached block while offline, onSeek() will unblock readAt() with -1; having
-    // mSeekRequested == true beforehand guarantees NativeDecoder::feedInputBuffer() never mistakes
-    // the seek interruption for End-Of-Stream.
-    bool waitingForPendingSecondary = false;
-    if (isDual) {
-        const int64_t primaryDurMs = mPrimaryDurationMs.load(std::memory_order_acquire);
-        const SecondaryStreamPhase secPhase = mSecondaryPhase.load(std::memory_order_acquire);
-        if (secPhase == SecondaryStreamPhase::HandedOff) {
-            if (mSecondaryDecoder) {
-                mSecondaryDecoder->requestSeek(positionMs * 1000);
-            }
-        } else if (primaryDurMs > 0 && positionMs < primaryDurMs && mPrimaryDecoder) {
-            mPendingSeekOverrideMs.store(-1, std::memory_order_release);
-            mPrimaryHeadState.store(PrimaryHeadState::Active, std::memory_order_release);
-            mPrimaryDecoder->requestSeek(positionMs * 1000);
-        } else if (mSecondaryDecoder) {
-            mSecondaryDecoder->requestSeek(positionMs * 1000);
-        } else {
-            // Seek landed past Chunk 0 while secondary MP4 is still opening (or waiting for online):
-            // suspend mPrimaryDecoder without destroying it so seeking back into Chunk 0 offline
-            // still works, and steer secondaryWorkerFunc to open directly at positionMs.
-            mPendingSeekOverrideMs.store(positionMs, std::memory_order_release);
-            mPrimaryHeadState.store(
-                PrimaryHeadState::SuspendedForOutOfRangeSeek, std::memory_order_release);
-            if (mPrimaryDecoder) {
-                mPrimaryDecoder->suspend();
-            }
-            waitingForPendingSecondary = (secPhase == SecondaryStreamPhase::Attaching) ||
-                                         mSecondaryWorkerThread.joinable();
-        }
-    } else {
-        if (mDecoder) {
-            mDecoder->requestSeek(positionMs * 1000);
-        }
+    if (mDecoder) {
+        mDecoder->requestSeek(positionMs * 1000LL);
     }
 
     mRingBuffer.reset();
-
-    // Advance data source seek epoch so any stale foreground download or offline P0 queue wait
-    // from an earlier position is immediately aborted and the HTTP/2 connection is freed.
-    {
-        std::lock_guard<std::mutex> lock(mSourceCancelMutex);
-        if (mDataSource) mDataSource->onSeek();
-        if (mPrimarySource) mPrimarySource->onSeek();
-        if (mSecondarySource) mSecondarySource->onSeek();
+    if (dataSrc) {
+        dataSrc->onSeek();
     }
 
     wakeMonitor();
 
-    if (waitingForPendingSecondary) {
-        std::shared_ptr<oboe::AudioStream> streamSnapshot;
-        {
-            std::lock_guard<std::mutex> lock(mStreamMutex);
-            streamSnapshot = mStream;
-        }
-        if (streamSnapshot) {
-            streamSnapshot->requestPause();
-        }
-        mState.store(EngineState::Prebuffering, std::memory_order_release);
-        notifyStateChanged(EngineState::Prebuffering);
-    } else if (current == EngineState::Stopped) {
+    if (current == EngineState::Stopped) {
         const EngineState next =
             (mStartPolicy.load(std::memory_order_acquire) == StartPolicy::AutoPlayOnWatermark)
                 ? EngineState::Prebuffering
@@ -2075,7 +1225,7 @@ int64_t AudioEngine::getPositionMs() const {
     const int64_t seekBase = mSeekPositionMs.load(std::memory_order_acquire);
     if (mSampleRate <= 0) return seekBase;
 
-    const int64_t playedSinceSeekMs = (consumed * 1000) / mSampleRate;
+    const int64_t playedSinceSeekMs = (consumed * 1000LL) / mSampleRate;
     int64_t posMs = seekBase + playedSinceSeekMs;
 
     if (mState.load(std::memory_order_acquire) == EngineState::Playing) {
@@ -2134,7 +1284,6 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
 
     const size_t framesRead = mRingBuffer.read(output, requestedFrames);
 
-    // Symmetric ramp-up after underrun recovery: prevent zero-to-full click
     if (mUnderrunRecovery == UnderrunRecoveryState::NeedsRampUp && framesRead > 0) {
         constexpr size_t kRampUpFrames = 64;
         const size_t ramp = std::min(kRampUpFrames, framesRead);
@@ -2162,7 +1311,6 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             return oboe::DataCallbackResult::Continue;
         }
 
-        // Apply linear ramp-down on underrun trailing edge to prevent click/pop
         constexpr size_t kRampFrames = 64;
         if (framesRead > kRampFrames) {
             const size_t rampStart = framesRead - kRampFrames;

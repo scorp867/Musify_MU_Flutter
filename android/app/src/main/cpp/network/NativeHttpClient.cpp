@@ -40,6 +40,10 @@ constexpr const char* kWebPlayerAppVersion = "1.2.87.215.g6e7e7fc2";
 constexpr const char* kWebPlayerUserAgent =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+constexpr const char* kAndroidAppPlatform = "Android";
+constexpr const char* kAndroidAppVersion = "9.1.92.3058";
+constexpr const char* kAndroidUserAgent =
+    "Spotify/9.1.92.3058 Android/29 (Pixel 4 XL)";
 
 constexpr const char* kApexCaDir = "/apex/com.android.conscrypt/cacerts";
 constexpr const char* kSystemCaDir = "/system/etc/security/cacerts";
@@ -812,7 +816,9 @@ HttpResponse NativeHttpClient::executeWithAuthRetry(
                 }
             }
 
-            if (profile.send_origin_headers) {
+            const bool force_android_headers =
+                (options.platform_headers == PlatformHeaderPolicy::AndroidApp);
+            if (!force_android_headers && profile.send_origin_headers) {
                 if (!hasHeaderCaseInsensitive(extra_headers, "app-platform")) {
                     headers.emplace_back(
                         "app-platform",
@@ -835,20 +841,28 @@ HttpResponse NativeHttpClient::executeWithAuthRetry(
                     headers.emplace_back("Referer", "https://open.spotify.com/");
                 }
             } else {
+                const bool use_android_defaults =
+                    force_android_headers && profile.send_origin_headers;
                 if (!hasHeaderCaseInsensitive(extra_headers, "app-platform")) {
                     headers.emplace_back(
                         "App-Platform",
-                        profile.app_platform.empty() ? "Android" : profile.app_platform);
+                        (use_android_defaults || profile.app_platform.empty())
+                            ? kAndroidAppPlatform
+                            : profile.app_platform);
                 }
                 if (!hasHeaderCaseInsensitive(extra_headers, "spotify-app-version")) {
                     headers.emplace_back(
                         "Spotify-App-Version",
-                        profile.app_version.empty() ? "8.9.18" : profile.app_version);
+                        (use_android_defaults || profile.app_version.empty())
+                            ? kAndroidAppVersion
+                            : profile.app_version);
                 }
                 if (!hasHeaderCaseInsensitive(extra_headers, "user-agent")) {
                     headers.emplace_back(
                         "User-Agent",
-                        profile.user_agent.empty() ? "Spotify/8.9.18 Android/34" : profile.user_agent);
+                        (use_android_defaults || profile.user_agent.empty())
+                            ? kAndroidUserAgent
+                            : profile.user_agent);
                 }
             }
 
@@ -869,7 +883,8 @@ HttpResponse NativeHttpClient::executeWithAuthRetry(
             body,
             options.connect_timeout_ms,
             options.read_timeout_ms,
-            options.cancel_pred);
+            options.cancel_pred,
+            options.follow_redirects);
 
         if (options.cancel_pred && options.cancel_pred()) {
             return HttpResponse{};
@@ -916,7 +931,8 @@ HttpResponse NativeHttpClient::executeOnce(
     const std::vector<uint8_t>* body,
     int connect_timeout_ms,
     int read_timeout_ms,
-    const CancelPredicate& cancel_pred) const {
+    const CancelPredicate& cancel_pred,
+    bool follow_redirects) const {
     HttpResponse out;
     if (url.empty() || (cancel_pred && cancel_pred()) || !hasActiveNetworkRoute()) return out;
 
@@ -930,8 +946,8 @@ HttpResponse NativeHttpClient::executeOnce(
     CancelContext cancel_ctx{nullptr, cancel_pred ? &cancel_pred : nullptr};
 
     curl_easy_setopt(easy.handle, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(easy.handle, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(easy.handle, CURLOPT_MAXREDIRS, 8L);
+    curl_easy_setopt(easy.handle, CURLOPT_FOLLOWLOCATION, follow_redirects ? 1L : 0L);
+    curl_easy_setopt(easy.handle, CURLOPT_MAXREDIRS, follow_redirects ? 8L : 0L);
     curl_easy_setopt(easy.handle, CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
     curl_easy_setopt(easy.handle, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(std::max(1000, connect_timeout_ms)));
     curl_easy_setopt(easy.handle, CURLOPT_TIMEOUT_MS, static_cast<long>(std::max(2000, connect_timeout_ms + read_timeout_ms)));

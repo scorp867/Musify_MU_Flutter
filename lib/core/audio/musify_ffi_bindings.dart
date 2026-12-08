@@ -40,68 +40,6 @@ class MusifyFfiBindings {
               'musify_engine_load_local',
             )
             .asFunction(),
-        _loadDualSource = lib
-            .lookup<
-                NativeFunction<
-                    Int32 Function(
-                      Pointer<Void>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                      Int64,
-                    )>>('musify_engine_load_dual_source')
-            .asFunction(),
-        _loadEncrypted = lib
-            .lookup<
-                NativeFunction<
-                    Int32 Function(
-                      Pointer<Void>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                    )>>('musify_engine_load_encrypted')
-            .asFunction(),
-        _attachSecondaryStream = lib
-            .lookup<
-                NativeFunction<
-                    Int32 Function(
-                      Pointer<Void>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                      Int64,
-                    )>>('musify_engine_attach_secondary_stream')
-            .asFunction(),
-        _loadTrackWithHead = lib
-            .lookup<
-                NativeFunction<
-                    Int32 Function(
-                      Pointer<Void>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                      Int64,
-                    )>>('musify_engine_load_track_with_head')
-            .asFunction(),
-        _prefetchHead = lib
-            .lookup<
-                NativeFunction<
-                    Void Function(
-                      Pointer<Void>,
-                      Pointer<Utf8>,
-                      Pointer<Utf8>,
-                    )>>('musify_engine_prefetch_head')
-            .asFunction(),
-        _setDrmSession = lib
-            .lookup<
-                NativeFunction<
-                    Int32 Function(Pointer<Void>, Pointer<Uint8>, Int32)>>(
-              'musify_engine_set_drm_session',
-            )
-            .asFunction(isLeaf: true),
         _play = lib
             .lookup<NativeFunction<Int32 Function(Pointer<Void>)>>(
               'musify_engine_play',
@@ -142,16 +80,6 @@ class MusifyFfiBindings {
               'musify_engine_get_underrun_count',
             )
             .asFunction(isLeaf: true),
-        _isDualSource = lib
-            .lookup<NativeFunction<Int32 Function(Pointer<Void>)>>(
-              'musify_engine_is_dual_source',
-            )
-            .asFunction(isLeaf: true),
-        _isHandoffCompleted = lib
-            .lookup<NativeFunction<Int32 Function(Pointer<Void>)>>(
-              'musify_engine_is_handoff_completed',
-            )
-            .asFunction(isLeaf: true),
         _freeString = lib
             .lookup<NativeFunction<Void Function(Pointer<Utf8>)>>(
               'musify_free_string',
@@ -190,6 +118,11 @@ class MusifyFfiBindings {
                       Pointer<Utf8>,
                       Int32,
                     )>>('musify_set_client_profile')
+            .asFunction(),
+        _setRuntimeTimezone = lib
+            .lookup<NativeFunction<Void Function(Pointer<Utf8>)>>(
+              'musify_set_runtime_timezone',
+            )
             .asFunction(),
         _metadataSeedExtension = lib
             .lookup<
@@ -580,42 +513,6 @@ class MusifyFfiBindings {
   final Pointer<Void> Function() _create;
   final void Function(Pointer<Void>) _destroy;
   final int Function(Pointer<Void>, Pointer<Utf8>) _loadLocal;
-  final int Function(
-    Pointer<Void>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    int,
-  ) _loadDualSource;
-  final int Function(
-    Pointer<Void>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-  ) _loadEncrypted;
-  final int Function(
-    Pointer<Void>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    int,
-  ) _attachSecondaryStream;
-  final int Function(
-    Pointer<Void>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-    int,
-  ) _loadTrackWithHead;
-  final void Function(
-    Pointer<Void>,
-    Pointer<Utf8>,
-    Pointer<Utf8>,
-  ) _prefetchHead;
-  final int Function(Pointer<Void>, Pointer<Uint8>, int) _setDrmSession;
   final int Function(Pointer<Void>) _play;
   final int Function(Pointer<Void>) _pause;
   final int Function(Pointer<Void>, int) _seekMs;
@@ -624,8 +521,6 @@ class MusifyFfiBindings {
   final int Function(Pointer<Void>) _getDurationMs;
   final int Function(Pointer<Void>) _getState;
   final int Function(Pointer<Void>) _getUnderrunCount;
-  final int Function(Pointer<Void>) _isDualSource;
-  final int Function(Pointer<Void>) _isHandoffCompleted;
 
   final void Function(Pointer<Utf8>) _freeString;
   final void Function(Pointer<Uint8>) _freeBytes;
@@ -647,6 +542,7 @@ class MusifyFfiBindings {
     Pointer<Utf8>,
     int,
   ) _setClientProfile;
+  final void Function(Pointer<Utf8>) _setRuntimeTimezone;
   final void Function(int, Pointer<Utf8>, Pointer<Uint8>, int)
       _metadataSeedExtension;
   final void Function() _resetUserCaches;
@@ -762,78 +658,6 @@ class MusifyFfiBindings {
   Pointer<Void> create() => _create();
   void destroy(Pointer<Void> h) => _destroy(h);
   int loadLocal(Pointer<Void> h, Pointer<Utf8> path) => _loadLocal(h, path);
-  int loadDualSource(
-    Pointer<Void> h,
-    Pointer<Utf8> primaryPath,
-    Pointer<Utf8> secondaryUrl,
-    Pointer<Utf8> licenseServerUrl,
-    Pointer<Utf8> authHeader,
-    int handoffPositionMs,
-  ) =>
-      _loadDualSource(
-        h,
-        primaryPath,
-        secondaryUrl,
-        licenseServerUrl,
-        authHeader,
-        handoffPositionMs,
-      );
-  int loadEncrypted(
-    Pointer<Void> h,
-    Pointer<Utf8> url,
-    Pointer<Utf8> licenseServerUrl,
-    Pointer<Utf8> authHeader,
-  ) =>
-      _loadEncrypted(
-        h,
-        url,
-        licenseServerUrl,
-        authHeader,
-      );
-  int attachSecondaryStream(
-    Pointer<Void> h,
-    Pointer<Utf8> secondaryUrl,
-    Pointer<Utf8> licenseServerUrl,
-    Pointer<Utf8> authHeader,
-    int handoffPositionMs,
-  ) =>
-      _attachSecondaryStream(
-        h,
-        secondaryUrl,
-        licenseServerUrl,
-        authHeader,
-        handoffPositionMs,
-      );
-  int loadTrackWithHead(
-    Pointer<Void> h,
-    Pointer<Utf8> fileIdHex,
-    Pointer<Utf8> fullTrackUrl,
-    Pointer<Utf8> cacheDir,
-    Pointer<Utf8> licenseServerUrl,
-    Pointer<Utf8> authHeader,
-    int trackDurationMs,
-  ) =>
-      _loadTrackWithHead(
-        h,
-        fileIdHex,
-        fullTrackUrl,
-        cacheDir,
-        licenseServerUrl,
-        authHeader,
-        trackDurationMs,
-      );
-  void prefetchHead(
-    Pointer<Void> h,
-    Pointer<Utf8> fileIdHex,
-    Pointer<Utf8> cacheDir,
-  ) =>
-      _prefetchHead(h, fileIdHex, cacheDir);
-  int setDrmSession(
-    Pointer<Void> h,
-    Pointer<Uint8> sessionId,
-    int sessionLen,
-  ) =>
-      _setDrmSession(h, sessionId, sessionLen);
   int play(Pointer<Void> h) => _play(h);
   int pause(Pointer<Void> h) => _pause(h);
   int seekMs(Pointer<Void> h, int positionMs) => _seekMs(h, positionMs);
@@ -842,8 +666,6 @@ class MusifyFfiBindings {
   int getDurationMs(Pointer<Void> h) => _getDurationMs(h);
   int getState(Pointer<Void> h) => _getState(h);
   int getUnderrunCount(Pointer<Void> h) => _getUnderrunCount(h);
-  bool isDualSource(Pointer<Void> h) => _isDualSource(h) != 0;
-  bool isHandoffCompleted(Pointer<Void> h) => _isHandoffCompleted(h) != 0;
 
   void freeString(Pointer<Utf8> str) => _freeString(str);
   void freeBytes(Pointer<Uint8> bytes) => _freeBytes(bytes);
@@ -883,6 +705,9 @@ class MusifyFfiBindings {
         userAgent,
         sendOriginHeaders,
       );
+
+  void setRuntimeTimezone(Pointer<Utf8> timezone) =>
+      _setRuntimeTimezone(timezone);
 
   void metadataSeedExtension(
     int extensionKind,

@@ -79,6 +79,9 @@ final class _BridgeFakeFfiBindings extends Fake implements MusifyFfiBindings {
   }
 
   @override
+  void setRuntimeTimezone(Pointer<Utf8> timezone) {}
+
+  @override
   void setClientProfile({
     required Pointer<Utf8> clientId,
     required Pointer<Utf8> appPlatform,

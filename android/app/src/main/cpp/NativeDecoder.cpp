@@ -21,19 +21,12 @@ NativeDecoder::NativeDecoder(RingBuffer& ringBuffer,
                              const char* mimeType,
                              AMediaFormat* trackFormat,
                              int32_t sourceChannelCount,
-                             AMediaCrypto* crypto,
-                             int64_t maxFramesToDecode,
-                             int64_t discardPriorToUs,
                              ProgressCallback progressCb)
     : mRingBuffer(ringBuffer)
     , mProgressCallback(std::move(progressCb))
     , mExtractor(extractor)
     , mTrackFormat(trackFormat)
-    , mCrypto(crypto)
-    , mSourceChannelCount(sourceChannelCount > 0 ? sourceChannelCount : 2)
-    , mMaxFramesToDecode(maxFramesToDecode)
-    , mDiscardPriorToUs(discardPriorToUs)
-    , mNeedsMicroFadeIn(discardPriorToUs > 0) {
+    , mSourceChannelCount(sourceChannelCount > 0 ? sourceChannelCount : 2) {
     if (mimeType) {
         std::strncpy(mMimeType, mimeType, sizeof(mMimeType) - 1);
         mMimeType[sizeof(mMimeType) - 1] = '\0';
@@ -88,11 +81,11 @@ EngineStatus NativeDecoder::configure() {
     }
 
     media_status_t status = AMediaCodec_configure(
-        mCodec, configFormat, nullptr, mCrypto, 0);
+        mCodec, configFormat, nullptr, nullptr, 0);
     AMediaFormat_delete(configFormat);
 
     if (status != AMEDIA_OK) {
-        LOGE("AMediaCodec_configure failed: %d (crypto=%p)", static_cast<int>(status), mCrypto);
+        LOGE("AMediaCodec_configure failed: %d", static_cast<int>(status));
         AMediaCodec_delete(mCodec);
         mCodec = nullptr;
         return EngineStatus::ErrorCodec;
@@ -125,8 +118,8 @@ EngineStatus NativeDecoder::configure() {
         AMediaFormat_delete(outputFormat);
     }
 
-    LOGI("AMediaCodec configured: mime=%s sr=%d cc=%d isFloat=%d crypto=%p",
-         mMimeType, sr, mSourceChannelCount, mOutputIsFloat ? 1 : 0, mCrypto);
+    LOGI("AMediaCodec configured: mime=%s sr=%d cc=%d isFloat=%d",
+         mMimeType, sr, mSourceChannelCount, mOutputIsFloat ? 1 : 0);
     return EngineStatus::Ok;
 }
 
@@ -143,7 +136,6 @@ EngineStatus NativeDecoder::start() {
     }
 
     mActiveRingEpoch = mRingBuffer.currentEpoch();
-    mRunState.store(DecoderRunState::Active, std::memory_order_release);
     mShouldStop.store(false, std::memory_order_release);
     mEndOfStream.store(false, std::memory_order_release);
     mInputEos.store(false, std::memory_order_release);
@@ -153,7 +145,6 @@ EngineStatus NativeDecoder::start() {
 }
 
 void NativeDecoder::stop() {
-    mRunState.store(DecoderRunState::Stopping, std::memory_order_release);
     mShouldStop.store(true, std::memory_order_release);
     mWakeCv.notify_all();
     if (mThread.joinable()) {
@@ -166,19 +157,9 @@ void NativeDecoder::stop() {
     }
 }
 
-void NativeDecoder::suspend() noexcept {
-    DecoderRunState expected = DecoderRunState::Active;
-    mRunState.compare_exchange_strong(
-        expected, DecoderRunState::Suspended, std::memory_order_acq_rel);
-    mWakeCv.notify_all();
-}
-
 void NativeDecoder::requestSeek(int64_t positionUs) {
     mSeekTargetUs.store(positionUs, std::memory_order_relaxed);
     mSeekRequested.store(true, std::memory_order_release);
-    if (!mShouldStop.load(std::memory_order_acquire)) {
-        mRunState.store(DecoderRunState::Active, std::memory_order_release);
-    }
     mWakeCv.notify_all();
 }
 
@@ -203,14 +184,12 @@ void NativeDecoder::threadFunc() {
             continue;
         }
 
-        if (mRunState.load(std::memory_order_acquire) == DecoderRunState::Suspended ||
-            mEndOfStream.load(std::memory_order_relaxed)) {
+        if (mEndOfStream.load(std::memory_order_relaxed)) {
             std::unique_lock<std::mutex> lock(mWakeMutex);
             mWakeCv.wait_for(lock, std::chrono::milliseconds(10), [this]() {
                 return mSeekRequested.load(std::memory_order_acquire) ||
                        mShouldStop.load(std::memory_order_acquire) ||
-                       (mRunState.load(std::memory_order_acquire) == DecoderRunState::Active &&
-                        !mEndOfStream.load(std::memory_order_relaxed));
+                       !mEndOfStream.load(std::memory_order_relaxed);
             });
             continue;
         }
@@ -240,17 +219,6 @@ void NativeDecoder::threadFunc() {
 }
 
 bool NativeDecoder::feedInputBuffer() {
-    if (mMaxFramesToDecode > 0 && mTotalFramesDecoded.load(std::memory_order_relaxed) >= mMaxFramesToDecode) {
-        ssize_t inputIdx = AMediaCodec_dequeueInputBuffer(mCodec, kCodecTimeoutUs);
-        if (inputIdx >= 0) {
-            AMediaCodec_queueInputBuffer(
-                mCodec, static_cast<size_t>(inputIdx),
-                0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
-            mInputEos.store(true, std::memory_order_release);
-        }
-        return true;
-    }
-
     ssize_t inputIdx = AMediaCodec_dequeueInputBuffer(mCodec, kCodecTimeoutUs);
     if (inputIdx < 0) return false;
 
@@ -275,101 +243,12 @@ bool NativeDecoder::feedInputBuffer() {
     if (sampleSize > 0) {
         int64_t pts = AMediaExtractor_getSampleTime(mExtractor);
         uint64_t safePts = static_cast<uint64_t>(std::max<int64_t>(0, pts));
-        AMediaCodecCryptoInfo* cryptoInfo = AMediaExtractor_getSampleCryptoInfo(mExtractor);
-        if (cryptoInfo) {
-            cryptoinfo_mode_t m = AMediaCodecCryptoInfo_getMode(cryptoInfo);
-            AMediaCodecCryptoInfo* targetCryptoInfo = cryptoInfo;
-            AMediaCodecCryptoInfo* allocatedFixedCryptoInfo = nullptr;
-
-            // CRITICAL AOSP NDK FIX:
-            // In Android Stagefright's internal MetaDataBase.h, kCryptoModeAesCbc = 2.
-            // But in NdkMediaCodec.h cryptoinfo_mode_t (and Stagefright CryptoPlugin::Mode):
-            //   0 = CLEAR, 1 = AES_CTR, 2 = AES_WV (legacy Widevine mode), 3 = AES_CBC.
-            // NdkMediaExtractor blindly casts kCryptoModeAesCbc (2) to cryptoinfo_mode_t (2 = AES_WV).
-            // When passed to AMediaCodec_queueSecureInputBuffer, NDK passes Mode 2 (kMode_AES_WV)
-            // to CCodecBufferChannel and Widevine OEMCrypto HAL. Widevine rejects kMode_AES_WV
-            // on cbcs streams with result = -22 (-EINVAL).
-            // When mode is AMEDIACODECRYPTOINFO_MODE_AES_WV (2), we reconstruct the crypto info
-            // with AMEDIACODECRYPTOINFO_MODE_AES_CBC (3) and apply the track pattern.
-            if (m == AMEDIACODECRYPTOINFO_MODE_AES_WV) {
-                size_t numSub = AMediaCodecCryptoInfo_getNumSubSamples(cryptoInfo);
-                if (numSub > 0) {
-                    uint8_t k[16]{};
-                    uint8_t iv[16]{};
-                    AMediaCodecCryptoInfo_getKey(cryptoInfo, k);
-                    AMediaCodecCryptoInfo_getIV(cryptoInfo, iv);
-                    std::vector<size_t> clearBytes(numSub);
-                    std::vector<size_t> encBytes(numSub);
-                    AMediaCodecCryptoInfo_getClearBytes(cryptoInfo, clearBytes.data());
-                    AMediaCodecCryptoInfo_getEncryptedBytes(cryptoInfo, encBytes.data());
-
-                    allocatedFixedCryptoInfo = AMediaCodecCryptoInfo_new(
-                        static_cast<int>(numSub),
-                        k,
-                        iv,
-                        AMEDIACODECRYPTOINFO_MODE_AES_CBC,
-                        clearBytes.data(),
-                        encBytes.data()
-                    );
-
-                    if (allocatedFixedCryptoInfo) {
-                        int32_t encBlocks = 0;
-                        int32_t skipBlocks = 0;
-                        if (mTrackFormat) {
-                            AMediaFormat_getInt32(mTrackFormat, "crypto-encrypted-byte-block", &encBlocks);
-                            AMediaFormat_getInt32(mTrackFormat, "crypto-skip-byte-block", &skipBlocks);
-                        }
-                        if (encBlocks > 0 || skipBlocks > 0) {
-                            cryptoinfo_pattern_t pattern{encBlocks, skipBlocks};
-                            AMediaCodecCryptoInfo_setPattern(allocatedFixedCryptoInfo, &pattern);
-                        }
-                        targetCryptoInfo = allocatedFixedCryptoInfo;
-                    }
-                }
-            }
-
-            static std::atomic<int> sSecureLogCount{0};
-            if (sSecureLogCount.fetch_add(1, std::memory_order_relaxed) < 3) {
-                uint8_t k[16]{};
-                uint8_t iv[16]{};
-                AMediaCodecCryptoInfo_getKey(targetCryptoInfo, k);
-                AMediaCodecCryptoInfo_getIV(targetCryptoInfo, iv);
-                cryptoinfo_mode_t logMode = AMediaCodecCryptoInfo_getMode(targetCryptoInfo);
-                size_t subCount = AMediaCodecCryptoInfo_getNumSubSamples(targetCryptoInfo);
-                LOGI("Queue secure sample: pts=%lld size=%zd origMode=%d effectiveMode=%d numSub=%zu kid=%02x%02x%02x%02x... iv=%02x%02x%02x%02x...",
-                     static_cast<long long>(pts), sampleSize, static_cast<int>(m), static_cast<int>(logMode), subCount,
-                     k[0], k[1], k[2], k[3], iv[0], iv[1], iv[2], iv[3]);
-            }
-
-            media_status_t qStatus = AMediaCodec_queueSecureInputBuffer(
-                mCodec, static_cast<size_t>(inputIdx),
-                0, targetCryptoInfo, safePts, 0);
-
-            if (qStatus != AMEDIA_OK) {
-                uint8_t k[16]{};
-                uint8_t iv[16]{};
-                AMediaCodecCryptoInfo_getKey(targetCryptoInfo, k);
-                AMediaCodecCryptoInfo_getIV(targetCryptoInfo, iv);
-                cryptoinfo_mode_t logMode = AMediaCodecCryptoInfo_getMode(targetCryptoInfo);
-                size_t subCount = AMediaCodecCryptoInfo_getNumSubSamples(targetCryptoInfo);
-                LOGE("AMediaCodec_queueSecureInputBuffer failed: %d (pts=%lld, size=%zd, mode=%d, numSub=%zu, kid=%02x%02x%02x%02x..., iv=%02x%02x%02x%02x...)",
-                     static_cast<int>(qStatus), static_cast<long long>(pts), sampleSize,
-                     static_cast<int>(logMode), subCount,
-                     k[0], k[1], k[2], k[3], iv[0], iv[1], iv[2], iv[3]);
-            }
-
-            if (allocatedFixedCryptoInfo) {
-                AMediaCodecCryptoInfo_delete(allocatedFixedCryptoInfo);
-            }
-            AMediaCodecCryptoInfo_delete(cryptoInfo);
-        } else {
-            media_status_t qStatus = AMediaCodec_queueInputBuffer(
-                mCodec, static_cast<size_t>(inputIdx),
-                0, static_cast<size_t>(sampleSize), safePts, 0);
-            if (qStatus != AMEDIA_OK) {
-                LOGE("AMediaCodec_queueInputBuffer failed: %d (pts=%lld, size=%zd)",
-                     static_cast<int>(qStatus), static_cast<long long>(pts), sampleSize);
-            }
+        media_status_t qStatus = AMediaCodec_queueInputBuffer(
+            mCodec, static_cast<size_t>(inputIdx),
+            0, static_cast<size_t>(sampleSize), safePts, 0);
+        if (qStatus != AMEDIA_OK) {
+            LOGE("AMediaCodec_queueInputBuffer failed: %d (pts=%lld, size=%zd)",
+                 static_cast<int>(qStatus), static_cast<long long>(pts), sampleSize);
         }
         AMediaExtractor_advance(mExtractor);
     } else {
@@ -430,46 +309,11 @@ bool NativeDecoder::drainOutputBuffer() {
             const size_t channelCount = static_cast<size_t>(mSourceChannelCount > 0 ? mSourceChannelCount : 2);
             size_t totalFrames = totalSamples / channelCount;
 
-            // Sample-accurate pre-roll discard for seamless dual-source handoff
-            const int64_t discardUs = mDiscardPriorToUs.load(std::memory_order_relaxed);
-            size_t discardLeadingFrames = 0;
-            if (discardUs > 0 && mSampleRate > 0) {
-                const int64_t ptsUs = info.presentationTimeUs;
-                const int64_t bufferDurUs = (static_cast<int64_t>(totalFrames) * 1000000LL) / mSampleRate;
-                if (ptsUs + bufferDurUs <= discardUs) {
-                    AMediaCodec_releaseOutputBuffer(mCodec, static_cast<size_t>(outputIdx), false);
-                    return true;
-                } else if (ptsUs < discardUs) {
-                    const int64_t framesToSkip = ((discardUs - ptsUs) * mSampleRate) / 1000000LL;
-                    if (framesToSkip > 0 && static_cast<size_t>(framesToSkip) < totalFrames) {
-                        discardLeadingFrames = static_cast<size_t>(framesToSkip);
-                        totalFrames -= discardLeadingFrames;
-                        LOGI("Trimming %zu pre-roll frames from boundary buffer (pts=%lld us, discard=%lld us)",
-                             discardLeadingFrames, static_cast<long long>(ptsUs), static_cast<long long>(discardUs));
-                    }
-                    mDiscardPriorToUs.store(-1, std::memory_order_relaxed);
-                } else {
-                    mDiscardPriorToUs.store(-1, std::memory_order_relaxed);
-                }
-            }
-
-            if (mMaxFramesToDecode > 0) {
-                int64_t currentDecoded = mTotalFramesDecoded.load(std::memory_order_relaxed);
-                int64_t remainingAllowed = mMaxFramesToDecode - currentDecoded;
-                if (remainingAllowed <= 0) {
-                    totalFrames = 0;
-                    mEndOfStream.store(true, std::memory_order_release);
-                } else if (static_cast<int64_t>(totalFrames) > remainingAllowed) {
-                    totalFrames = static_cast<size_t>(remainingAllowed);
-                }
-            }
-
             size_t framesRemaining = totalFrames;
-            size_t frameOffset = discardLeadingFrames;
+            size_t frameOffset = 0;
 
             while (framesRemaining > 0 && !mShouldStop.load(std::memory_order_relaxed)) {
                 if (mSeekRequested.load(std::memory_order_acquire) ||
-                    mRunState.load(std::memory_order_acquire) != DecoderRunState::Active ||
                     mRingBuffer.currentEpoch() != mActiveRingEpoch) {
                     break;
                 }
@@ -583,9 +427,6 @@ bool NativeDecoder::drainOutputBuffer() {
     if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
         mEndOfStream.store(true, std::memory_order_release);
         reachedEos = true;
-    } else if (mMaxFramesToDecode > 0 && mTotalFramesDecoded.load(std::memory_order_relaxed) >= mMaxFramesToDecode) {
-        mEndOfStream.store(true, std::memory_order_release);
-        reachedEos = true;
     }
 
     if ((wroteAnyFrames || reachedEos) && mProgressCallback) {
@@ -599,10 +440,14 @@ void NativeDecoder::executeSeek() {
     const int64_t targetUs = mSeekTargetUs.load(std::memory_order_relaxed);
     mSeekRequested.store(false, std::memory_order_release);
 
-    mDiscardPriorToUs.store(-1, std::memory_order_release);
     mNeedsMicroFadeIn.store(targetUs > 0, std::memory_order_release);
 
-    AMediaExtractor_seekTo(mExtractor, targetUs, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
+    const media_status_t seekSt = AMediaExtractor_seekTo(
+        mExtractor, targetUs, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
+    if (seekSt != AMEDIA_OK) {
+        LOGE("AMediaExtractor_seekTo(%lldus) failed: %d",
+             static_cast<long long>(targetUs), static_cast<int>(seekSt));
+    }
     AMediaCodec_flush(mCodec);
 
     // If a newer seek arrived while AMediaExtractor_seekTo was executing I/O, yield immediately

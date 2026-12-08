@@ -1,15 +1,18 @@
 #include "DataSource.h"
 #include "content_delivery/HeadFileManager.h"
+#include "crypto/TrackDecryptor.h"
 
 #include <android/log.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
-#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <limits>
+#include <thread>
 
 #define LOG_TAG "MusifyDataSource"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
@@ -17,85 +20,17 @@
 
 namespace {
 
-const uint8_t kWidevineUuid[16] = {
-    0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce,
-    0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed
-};
+constexpr int64_t kMinHeadValidBytes = 512;
+constexpr int kHeadOpenMaxWaitMs = 4000;
 
-void buildWidevinePsshBoxInto(std::vector<uint8_t>& outPssh,
-                              const uint8_t* kidBytes, size_t kidLen,
-                              const uint8_t* contentIdBytes, size_t contentIdLen,
-                              uint32_t protectionScheme) {
-    outPssh.clear();
-    if (!kidBytes || kidLen == 0) return;
-
-    std::vector<uint8_t> payload;
-
-    // Field 1: algorithm = 1 (AES_CTR)
-    payload.push_back(0x08);
-    payload.push_back(0x01);
-
-    // Field 2: key_id
-    payload.push_back(0x12);
-    payload.push_back(static_cast<uint8_t>(kidLen));
-    payload.insert(payload.end(), kidBytes, kidBytes + kidLen);
-
-    // Field 3: provider = "spotify"
-    const char* provider = "spotify";
-    payload.push_back(0x1a);
-    payload.push_back(static_cast<uint8_t>(std::strlen(provider)));
-    payload.insert(payload.end(), provider, provider + std::strlen(provider));
-
-    // Field 4: content_id
-    if (contentIdBytes && contentIdLen > 0) {
-        payload.push_back(0x22);
-        payload.push_back(static_cast<uint8_t>(contentIdLen));
-        payload.insert(payload.end(), contentIdBytes, contentIdBytes + contentIdLen);
+void secureZero(void* ptr, size_t size) noexcept {
+    volatile auto* p = static_cast<volatile uint8_t*>(ptr);
+    for (size_t i = 0; i < size; ++i) {
+        p[i] = 0;
     }
-
-    // Field 9: protection_scheme ('cbcs' = 0x63626373 or 'cenc' = 0x63656e63)
-    if (protectionScheme != 0) {
-        payload.push_back(0x48);
-        uint32_t val = protectionScheme;
-        while (val > 0x7F) {
-            payload.push_back(static_cast<uint8_t>((val & 0x7F) | 0x80));
-            val >>= 7;
-        }
-        payload.push_back(static_cast<uint8_t>(val & 0x7F));
-    }
-
-    const uint32_t totalSize = 32 + static_cast<uint32_t>(payload.size());
-    outPssh.reserve(totalSize);
-
-    outPssh.push_back((totalSize >> 24) & 0xFF);
-    outPssh.push_back((totalSize >> 16) & 0xFF);
-    outPssh.push_back((totalSize >> 8) & 0xFF);
-    outPssh.push_back(totalSize & 0xFF);
-
-    outPssh.push_back('p');
-    outPssh.push_back('s');
-    outPssh.push_back('s');
-    outPssh.push_back('h');
-
-    // Version 0, Flags 0
-    outPssh.push_back(0x00);
-    outPssh.push_back(0x00);
-    outPssh.push_back(0x00);
-    outPssh.push_back(0x00);
-
-    // Widevine UUID
-    outPssh.insert(outPssh.end(), kWidevineUuid, kWidevineUuid + 16);
-
-    const uint32_t dataLen = static_cast<uint32_t>(payload.size());
-    outPssh.push_back((dataLen >> 24) & 0xFF);
-    outPssh.push_back((dataLen >> 16) & 0xFF);
-    outPssh.push_back((dataLen >> 8) & 0xFF);
-    outPssh.push_back(dataLen & 0xFF);
-
-    outPssh.insert(outPssh.end(), payload.begin(), payload.end());
 }
 
-/// Shared audio track selector across Local, Progressive, and HTTP extractors.
+/// Shared audio track selector across Local, PlayPlay Ogg, and HTTP extractors.
 EngineStatus selectFirstAudioTrack(
     AMediaExtractor* extractor,
     size_t& outTrackIndex,
@@ -146,13 +81,15 @@ EngineStatus selectFirstAudioTrack(
     return EngineStatus::ErrorIO;
 }
 
-/// Scans the leading header bytes for Spotify's proprietary ~167-byte wrapper page so
-/// AMediaExtractor starts cleanly on the canonical Vorbis BOS OggS page.
-off64_t detectVorbisStreamOffset(int fd, const char* label) {
-    uint8_t headerBuf[512];
-    ssize_t bytesRead = ::pread(fd, headerBuf, sizeof(headerBuf), 0);
-    if (bytesRead >= 35 &&
-        headerBuf[0] == 'O' && headerBuf[1] == 'g' &&
+/// Scans leading header bytes for Spotify's ~167-byte wrapper page so AMediaExtractor
+/// starts cleanly on the canonical `\x01vorbis` BOS `OggS` page.
+off64_t detectVorbisStreamOffsetFromBytes(const uint8_t* headerBuf,
+                                          ssize_t bytesRead,
+                                          const char* label) {
+    if (!headerBuf || bytesRead < 35) {
+        return 0;
+    }
+    if (headerBuf[0] == 'O' && headerBuf[1] == 'g' &&
         headerBuf[2] == 'g' && headerBuf[3] == 'S') {
         const bool isDirectVorbis = (headerBuf[5] == 0x02 &&
                                      std::memcmp(&headerBuf[28], "\x01vorbis", 7) == 0);
@@ -162,7 +99,7 @@ off64_t detectVorbisStreamOffset(int fd, const char* label) {
                     headerBuf[i + 2] == 'g' && headerBuf[i + 3] == 'S' &&
                     headerBuf[i + 5] == 0x02 &&
                     std::memcmp(&headerBuf[i + 28], "\x01vorbis", 7) == 0) {
-                    LOGI("Detected Spotify Vorbis head stream offset at %zd bytes (%s)",
+                    LOGI("Detected Spotify Vorbis stream offset at %zd bytes (%s)",
                          i, label);
                     return static_cast<off64_t>(i);
                 }
@@ -172,6 +109,12 @@ off64_t detectVorbisStreamOffset(int fd, const char* label) {
     return 0;
 }
 
+off64_t detectVorbisStreamOffsetFromFd(int fd, const char* label) {
+    uint8_t headerBuf[512];
+    const ssize_t bytesRead = ::pread(fd, headerBuf, sizeof(headerBuf), 0);
+    return detectVorbisStreamOffsetFromBytes(headerBuf, bytesRead, label);
+}
+
 ssize_t toNdkDataSourceSize(off64_t size) {
     if (size < 0 || size > static_cast<off64_t>(std::numeric_limits<ssize_t>::max())) {
         return -1;
@@ -179,19 +122,19 @@ ssize_t toNdkDataSourceSize(off64_t size) {
     return static_cast<ssize_t>(size);
 }
 
-ssize_t progressiveReadAtCallback(void* userdata, off64_t offset, void* buffer, size_t size) {
+ssize_t oggPlayPlayReadAtCallback(void* userdata, off64_t offset, void* buffer, size_t size) {
     if (!userdata) return -1;
-    return static_cast<ProgressiveFileDataSource*>(userdata)->readAt(offset, buffer, size);
+    return static_cast<OggPlayPlayDataSource*>(userdata)->readAt(offset, buffer, size);
 }
 
-ssize_t progressiveGetSizeCallback(void* userdata) {
+ssize_t oggPlayPlayGetSizeCallback(void* userdata) {
     if (!userdata) return -1;
-    return toNdkDataSourceSize(static_cast<ProgressiveFileDataSource*>(userdata)->getSize());
+    return toNdkDataSourceSize(static_cast<OggPlayPlayDataSource*>(userdata)->getSize());
 }
 
-void progressiveCloseCallback(void* userdata) {
+void oggPlayPlayCloseCallback(void* userdata) {
     if (userdata) {
-        static_cast<ProgressiveFileDataSource*>(userdata)->cancel();
+        static_cast<OggPlayPlayDataSource*>(userdata)->onDataSourceClose();
     }
 }
 
@@ -254,7 +197,7 @@ EngineStatus LocalFileDataSource::open() {
         return EngineStatus::ErrorIO;
     }
 
-    const off64_t streamOffset = detectVorbisStreamOffset(fd, mFilePath);
+    const off64_t streamOffset = detectVorbisStreamOffsetFromFd(fd, mFilePath);
     const off64_t streamLength = (st.st_size > streamOffset)
                                      ? (static_cast<off64_t>(st.st_size) - streamOffset)
                                      : 0;
@@ -299,182 +242,218 @@ void LocalFileDataSource::close() {
 }
 
 // ===========================================================================
-// ProgressiveFileDataSource
+// OggPlayPlayDataSource
 // ===========================================================================
 
-ProgressiveFileDataSource::ProgressiveFileDataSource(const char* filePath, int64_t expectedTotalSize)
-    : mExpectedTotalSize(expectedTotalSize > 0 ? expectedTotalSize : 131072) {
-    if (filePath) {
-        std::strncpy(mFilePath, filePath, sizeof(mFilePath) - 1);
-        mFilePath[sizeof(mFilePath) - 1] = '\0';
-    }
-}
+OggPlayPlayDataSource::OggPlayPlayDataSource(std::string fileIdHex,
+                                             std::string headPath,
+                                             int64_t knownDurationUs,
+                                             OggBodyResolveCallback resolveBodyCb,
+                                             OggBodyErrorCallback errorCb)
+    : mFileIdHex(std::move(fileIdHex)),
+      mHeadPath(std::move(headPath)),
+      mKnownDurationUs(knownDurationUs),
+      mResolveBodyCb(std::move(resolveBodyCb)),
+      mErrorCb(std::move(errorCb)) {}
 
-ProgressiveFileDataSource::~ProgressiveFileDataSource() {
+OggPlayPlayDataSource::~OggPlayPlayDataSource() {
     close();
 }
 
-void ProgressiveFileDataSource::cancel() {
+void OggPlayPlayDataSource::cancel() {
     mCanceled.store(true, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(mCancelMutex);
-        mCancelCv.notify_all();
-    }
     spotify::content_delivery::HeadFileManager::wakeAllWaiters();
+
+    std::shared_ptr<spotify::network::HttpRangeStreamCache> cacheSnapshot;
+    {
+        std::lock_guard<std::mutex> lock(mBodyMutex);
+        cacheSnapshot = mCache;
+        mBodyCv.notify_all();
+    }
+    if (cacheSnapshot) {
+        cacheSnapshot->cancel();
+    }
 }
 
-EngineStatus ProgressiveFileDataSource::open() {
-    close();
-    mCanceled.store(false, std::memory_order_release);
+void OggPlayPlayDataSource::onSeek() {
+    std::shared_ptr<spotify::network::HttpRangeStreamCache> cacheSnapshot;
+    {
+        std::lock_guard<std::mutex> lock(mBodyMutex);
+        cacheSnapshot = mCache;
+    }
+    if (cacheSnapshot) {
+        cacheSnapshot->onSeek();
+    }
+}
 
-    for (int attempt = 0; attempt < 50; ++attempt) {
+void OggPlayPlayDataSource::preemptPrefetch() {
+    onSeek();
+}
+
+bool OggPlayPlayDataSource::waitForHeadHeaderReady() {
+    if (mHeadPath.empty()) {
+        return false;
+    }
+
+    const std::string partPath = mHeadPath + ".part";
+    const auto start = std::chrono::steady_clock::now();
+
+    while (!mCanceled.load(std::memory_order_acquire)) {
+        struct stat finalSt {};
+        if (::stat(mHeadPath.c_str(), &finalSt) == 0 && finalSt.st_size >= kMinHeadValidBytes) {
+            const int fd = ::open(mHeadPath.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                std::lock_guard<std::mutex> hlk(mHeadMutex);
+                if (mHeadFd >= 0) ::close(mHeadFd);
+                mHeadFd = fd;
+                mHeadIsFinal = true;
+                return true;
+            }
+        }
+
+        struct stat partSt {};
+        if (::stat(partPath.c_str(), &partSt) == 0 && partSt.st_size >= kMinHeadValidBytes) {
+            const int fd = ::open(partPath.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                std::lock_guard<std::mutex> hlk(mHeadMutex);
+                if (mHeadFd >= 0) ::close(mHeadFd);
+                mHeadFd = fd;
+                mHeadIsFinal = false;
+                return true;
+            }
+        }
+
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count();
+        if (elapsedMs >= kHeadOpenMaxWaitMs) {
+            break;
+        }
+
+        const bool stillAlive = spotify::content_delivery::HeadFileManager::waitForHeadBytes(
+            mHeadPath, kMinHeadValidBytes, 80, mCanceled);
+        if (!stillAlive) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    return false;
+}
+
+bool OggPlayPlayDataSource::resolveAndOpenBody(bool invokeErrorCallback) {
+    if (!mResolveBodyCb || mCanceled.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    const spotify::network::CancelPredicate cancelPred = [this]() {
+        return mCanceled.load(std::memory_order_acquire);
+    };
+
+    const OggPlayPlayBodyResult body = mResolveBodyCb(cancelPred);
+    if (mCanceled.load(std::memory_order_acquire) || body.canceled) {
+        return false;
+    }
+
+    auto recordFailure = [&](EngineStatus status, const std::string& msg) {
+        {
+            std::lock_guard<std::mutex> lock(mBodyMutex);
+            mBodyFailed = true;
+            mBodyErrorStatus = status;
+            mBodyErrorMessage = msg;
+        }
+        mBodyCv.notify_all();
+        if (invokeErrorCallback && mErrorCb && !mCanceled.load(std::memory_order_acquire)) {
+            mErrorCb(status, msg);
+        }
+    };
+
+    if (!body.ok || body.cdn_urls.empty()) {
+        std::string errMsg = body.error_message;
+        if (errMsg.empty()) {
+            if (body.rate_limited) {
+                errMsg = "Spotify stream setup rate limited (HTTP 429)";
+            } else if (body.restricted) {
+                errMsg = "Spotify track is restricted in this region or tier";
+            } else {
+                errMsg = "Failed to resolve PlayPlay stream or CDN URLs";
+            }
+        }
+        recordFailure(EngineStatus::ErrorIO, errMsg);
+        return false;
+    }
+
+    spotify::crypto::TrackDecryptor decryptor;
+    spotify::crypto::AesKey aesKey = decryptor.deriveAesKey(body.obfuscated_key);
+    auto cipher = std::make_shared<spotify::crypto::Aes128Ctr>(aesKey);
+    secureZero(aesKey.data(), aesKey.size());
+
+    auto cache = std::make_shared<spotify::network::HttpRangeStreamCache>(
+        body.cdn_urls,
+        std::vector<std::pair<std::string, std::string>>{},
+        body.url_refresh_cb);
+
+    if (mCanceled.load(std::memory_order_acquire) || !cache->open()) {
+        cache->close();
+        cipher->wipe();
+        if (!mCanceled.load(std::memory_order_acquire)) {
+            recordFailure(EngineStatus::ErrorIO, "Failed to open encrypted CDN range stream");
+        }
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mBodyMutex);
         if (mCanceled.load(std::memory_order_acquire)) {
-            return EngineStatus::ErrorIO;
+            cache->close();
+            cipher->wipe();
+            return false;
         }
-        mFd = ::open(mFilePath, O_RDONLY);
-        if (mFd < 0) {
-            // Also check if atomic rename already moved .part -> .ogg
-            const size_t len = std::strlen(mFilePath);
-            if (len > 5 && std::strcmp(mFilePath + len - 5, ".part") == 0) {
-                char finalPath[4096]{};
-                std::strncpy(finalPath, mFilePath, len - 5);
-                finalPath[len - 5] = '\0';
-                mFd = ::open(finalPath, O_RDONLY);
-            }
-        }
-        if (mFd >= 0) {
-            struct stat st{};
-            if (::fstat(mFd, &st) == 0 && st.st_size >= 512) {
-                break;
-            }
-            ::close(mFd);
-            mFd = -1;
-        }
-        spotify::content_delivery::HeadFileManager::waitForHeadBytes(
-            mFilePath, 512, 10, mCanceled);
+        mCache = std::move(cache);
+        mCipher = std::move(cipher);
+        mBodyTotalRawSize = mCache->getSize();
+        mBodyReady = true;
     }
+    mBodyCv.notify_all();
 
-    if (mFd < 0) {
-        LOGE("ProgressiveFileDataSource: Cannot open streaming file %s", mFilePath);
-        return EngineStatus::ErrorIO;
-    }
-
-    mStreamOffset = detectVorbisStreamOffset(mFd, mFilePath);
-
-    mExtractor = AMediaExtractor_new();
-    if (!mExtractor) {
-        LOGE("AMediaExtractor_new failed for progressive data source");
-        close();
-        return EngineStatus::ErrorCodec;
-    }
-
-    mNdkDataSource = AMediaDataSource_new();
-    if (!mNdkDataSource) {
-        LOGE("AMediaDataSource_new failed for progressive data source");
-        close();
-        return EngineStatus::ErrorCodec;
-    }
-
-    AMediaDataSource_setUserdata(mNdkDataSource, this);
-    AMediaDataSource_setReadAt(mNdkDataSource, progressiveReadAtCallback);
-    AMediaDataSource_setGetSize(mNdkDataSource, progressiveGetSizeCallback);
-    AMediaDataSource_setClose(mNdkDataSource, progressiveCloseCallback);
-
-    media_status_t status = AMediaExtractor_setDataSourceCustom(mExtractor, mNdkDataSource);
-    if (status != AMEDIA_OK) {
-        LOGE("AMediaExtractor_setDataSourceCustom failed for progressive file: %d",
-             static_cast<int>(status));
-        close();
-        return EngineStatus::ErrorIO;
-    }
-
-    return selectFirstAudioTrack(
-        mExtractor, mTrackIndex, mFormat, mMimeType,
-        mSampleRate, mChannelCount, mDurationUs, mFilePath);
+    LOGI("OggPlayPlay body ready for fileId=%s (totalRawBytes=%lld)",
+         mFileIdHex.c_str(),
+         static_cast<long long>(mBodyTotalRawSize));
+    return true;
 }
 
-ssize_t ProgressiveFileDataSource::readAt(off64_t offset, void* buffer, size_t size) {
-    if (mCanceled.load(std::memory_order_acquire) || mFd < 0 || !buffer) {
-        return -1;
+void OggPlayPlayDataSource::ensureBodyWorkerLocked() {
+    if (mBodyWorkerStarted || mBodyReady || mBodyFailed ||
+        mCanceled.load(std::memory_order_acquire) || !mResolveBodyCb) {
+        return;
     }
-    if (size == 0) {
-        return 0;
-    }
-
-    const off64_t actualOffset = offset + mStreamOffset;
-
-    for (int attempt = 0; attempt < 200; ++attempt) {
-        if (mCanceled.load(std::memory_order_acquire)) {
-            return -1;
-        }
-
-        struct stat st{};
-        if (::fstat(mFd, &st) == 0) {
-            if (actualOffset < st.st_size) {
-                const size_t available = static_cast<size_t>(st.st_size - actualOffset);
-                const size_t toRead = (size < available) ? size : available;
-                const ssize_t bytesRead = ::pread(mFd, buffer, toRead, actualOffset);
-                return bytesRead >= 0 ? bytesRead : -1;
-            }
-        }
-
-        // Check if download finished and atomic rename moved .part -> final .ogg
-        char finalPath[4096]{};
-        std::strncpy(finalPath, mFilePath, sizeof(finalPath) - 1);
-        const size_t len = std::strlen(finalPath);
-        if (len > 5 && std::strcmp(finalPath + len - 5, ".part") == 0) {
-            finalPath[len - 5] = '\0';
-            struct stat finalSt{};
-            if (::stat(finalPath, &finalSt) == 0 && finalSt.st_size >= 512) {
-                if (::fstat(mFd, &st) == 0 && actualOffset >= st.st_size) {
-                    return 0; // Natural EOF
-                }
-            }
-        }
-
-        const int64_t requiredBytes =
-            static_cast<int64_t>(actualOffset) + static_cast<int64_t>( std::min<size_t>(size, 4096));
-        if (!spotify::content_delivery::HeadFileManager::waitForHeadBytes(
-                mFilePath, requiredBytes, 15, mCanceled)) {
-            return -1;
-        }
-    }
-
-    return -1;
+    mBodyWorkerStarted = true;
+    mBgThread = std::thread(&OggPlayPlayDataSource::backgroundWorkerFunc, this);
 }
 
-off64_t ProgressiveFileDataSource::getSize() {
-    // Return -1 while .part is actively downloading so Android's OggExtractor does not
-    // seek to (size - 65536) during open() and stall TTFA until all 128 KiB finish downloading.
-    // Once the download finishes and atomically renames .part -> .ogg, return the exact size.
-    char finalPath[4096]{};
-    std::strncpy(finalPath, mFilePath, sizeof(finalPath) - 1);
-    const size_t len = std::strlen(finalPath);
-    if (len > 5 && std::strcmp(finalPath + len - 5, ".part") == 0) {
-        finalPath[len - 5] = '\0';
-        struct stat finalSt{};
-        if (::stat(finalPath, &finalSt) == 0 && finalSt.st_size > mStreamOffset) {
-            return static_cast<off64_t>(finalSt.st_size) - mStreamOffset;
-        }
-        return -1;
-    }
-    struct stat st{};
-    if (mFd >= 0 && ::fstat(mFd, &st) == 0 && st.st_size > mStreamOffset) {
-        return static_cast<off64_t>(st.st_size) - mStreamOffset;
-    }
-    return -1;
+void OggPlayPlayDataSource::startBackgroundSetup() {
+    std::lock_guard<std::mutex> lock(mBodyMutex);
+    ensureBodyWorkerLocked();
 }
 
-AMediaExtractor* ProgressiveFileDataSource::getExtractor() const { return mExtractor; }
-size_t ProgressiveFileDataSource::getSelectedTrack() const { return mTrackIndex; }
-int32_t ProgressiveFileDataSource::getSampleRate() const { return mSampleRate; }
-int32_t ProgressiveFileDataSource::getChannelCount() const { return mChannelCount; }
-int64_t ProgressiveFileDataSource::getDurationUs() const { return mDurationUs; }
-const char* ProgressiveFileDataSource::getMimeType() const { return mMimeType; }
-AMediaFormat* ProgressiveFileDataSource::getTrackFormat() const { return mFormat; }
+void OggPlayPlayDataSource::backgroundWorkerFunc() {
+    (void)resolveAndOpenBody(true);
+}
 
-void ProgressiveFileDataSource::close() {
-    cancel();
+bool OggPlayPlayDataSource::waitForBodyReady() {
+    std::unique_lock<std::mutex> lock(mBodyMutex);
+    mBodyCv.wait(lock, [this]() {
+        return mBodyReady || mBodyFailed || mCanceled.load(std::memory_order_acquire);
+    });
+    return mBodyReady && !mBodyFailed && !mCanceled.load(std::memory_order_acquire);
+}
+
+EngineStatus OggPlayPlayDataSource::configureExtractor(bool hideSizeForFastStart) {
+    mSuppressCloseCancel.store(true, std::memory_order_release);
+    if (mNdkDataSource) {
+        AMediaDataSource_setClose(mNdkDataSource, nullptr);
+        AMediaDataSource_setUserdata(mNdkDataSource, nullptr);
+    }
     if (mFormat) {
         AMediaFormat_delete(mFormat);
         mFormat = nullptr;
@@ -487,46 +466,479 @@ void ProgressiveFileDataSource::close() {
         AMediaDataSource_delete(mNdkDataSource);
         mNdkDataSource = nullptr;
     }
-    if (mFd >= 0) {
-        ::close(mFd);
-        mFd = -1;
+    mSuppressCloseCancel.store(false, std::memory_order_release);
+
+    mExtractor = AMediaExtractor_new();
+    if (!mExtractor) {
+        LOGE("AMediaExtractor_new failed for OggPlayPlayDataSource");
+        return EngineStatus::ErrorCodec;
     }
+
+    mNdkDataSource = AMediaDataSource_new();
+    if (!mNdkDataSource) {
+        LOGE("AMediaDataSource_new failed for OggPlayPlayDataSource");
+        AMediaExtractor_delete(mExtractor);
+        mExtractor = nullptr;
+        return EngineStatus::ErrorCodec;
+    }
+
+    AMediaDataSource_setUserdata(mNdkDataSource, this);
+    AMediaDataSource_setReadAt(mNdkDataSource, oggPlayPlayReadAtCallback);
+    AMediaDataSource_setGetSize(mNdkDataSource, oggPlayPlayGetSizeCallback);
+    AMediaDataSource_setClose(mNdkDataSource, oggPlayPlayCloseCallback);
+
+    mHideSizeInConfigure.store(hideSizeForFastStart, std::memory_order_release);
+    mInConfigureExtractor.store(true, std::memory_order_release);
+    // Record whether size was exposed at extractor init so seekMs knows if reopen is needed.
+    const off64_t reportedSize = getSize();
+    mExtractorSawKnownSize.store(reportedSize > 0, std::memory_order_release);
+
+    LOGI("OggPlayPlayDataSource::configureExtractor begin fileId=%s headFd=%d streamOffset=%lld size=%lld hideSize=%d",
+         mFileIdHex.c_str(), mHeadFd,
+         static_cast<long long>(mStreamOffset), static_cast<long long>(reportedSize),
+         hideSizeForFastStart ? 1 : 0);
+    const media_status_t status = AMediaExtractor_setDataSourceCustom(mExtractor, mNdkDataSource);
+    mInConfigureExtractor.store(false, std::memory_order_release);
+    mHideSizeInConfigure.store(false, std::memory_order_release);
+    if (status != AMEDIA_OK) {
+        LOGE("AMediaExtractor_setDataSourceCustom failed for OggPlayPlay %s: %d",
+             mFileIdHex.c_str(), static_cast<int>(status));
+        return EngineStatus::ErrorIO;
+    }
+
+    int64_t extractorDurUs = 0;
+    const EngineStatus trackStatus = selectFirstAudioTrack(
+        mExtractor, mTrackIndex, mFormat, mMimeType,
+        mSampleRate, mChannelCount, extractorDurUs, mFileIdHex.c_str());
+    if (trackStatus != EngineStatus::Ok) {
+        return trackStatus;
+    }
+
+    mDurationUs = (mKnownDurationUs > 0) ? mKnownDurationUs : extractorDurUs;
+    LOGI("Configured OggPlayPlayDataSource fileId=%s: mime=%s sr=%d cc=%d durUs=%lld knownSize=%d",
+         mFileIdHex.c_str(),
+         mMimeType,
+         mSampleRate,
+         mChannelCount,
+         static_cast<long long>(mDurationUs),
+         mExtractorSawKnownSize.load(std::memory_order_relaxed) ? 1 : 0);
+    return EngineStatus::Ok;
+}
+
+EngineStatus OggPlayPlayDataSource::open() {
+    close();
+    mCanceled.store(false, std::memory_order_release);
+    mInConfigureExtractor.store(false, std::memory_order_release);
+    mHideSizeInConfigure.store(false, std::memory_order_release);
+    mSuppressCloseCancel.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mBodyMutex);
+        mBodyWorkerStarted = false;
+        mBodyReady = false;
+        mBodyFailed = false;
+        mBodyTotalRawSize = -1;
+        mBodyErrorStatus = EngineStatus::ErrorIO;
+        mBodyErrorMessage.clear();
+    }
+
+    if (waitForHeadHeaderReady()) {
+        std::lock_guard<std::mutex> hlk(mHeadMutex);
+        mStreamOffset = detectVorbisStreamOffsetFromFd(mHeadFd, mFileIdHex.c_str());
+    } else {
+        // No cleartext head available (resume seek or head unavailable): resolve encrypted body now.
+        if (!resolveAndOpenBody(false)) {
+            close();
+            return EngineStatus::ErrorIO;
+        }
+        std::shared_ptr<spotify::network::HttpRangeStreamCache> cacheSnapshot;
+        std::shared_ptr<spotify::crypto::Aes128Ctr> cipherSnapshot;
+        {
+            std::lock_guard<std::mutex> lock(mBodyMutex);
+            cacheSnapshot = mCache;
+            cipherSnapshot = mCipher;
+        }
+        if (!cacheSnapshot || !cipherSnapshot) {
+            close();
+            return EngineStatus::ErrorIO;
+        }
+        uint8_t headerBuf[512];
+        const ssize_t n = cacheSnapshot->readAt(0, headerBuf, sizeof(headerBuf));
+        if (n <= 0) {
+            close();
+            return EngineStatus::ErrorIO;
+        }
+        cipherSnapshot->decryptAt(0, headerBuf, static_cast<size_t>(n), headerBuf);
+        mStreamOffset = detectVorbisStreamOffsetFromBytes(headerBuf, n, mFileIdHex.c_str());
+    }
+
+    // Keep getSize() unknown during initial open so Android OggExtractor skips scanning
+    // every page to EOF before playback starts; seek reopen exposes exact stream length.
+    EngineStatus st = configureExtractor(/*hideSizeForFastStart=*/true);
+    bool bodyFailedInOpen = false;
+    EngineStatus bodyErr = EngineStatus::ErrorIO;
+    {
+        std::lock_guard<std::mutex> lock(mBodyMutex);
+        bodyFailedInOpen = mBodyFailed;
+        bodyErr = mBodyErrorStatus;
+    }
+    if (st != EngineStatus::Ok || bodyFailedInOpen) {
+        close();
+        return (st != EngineStatus::Ok) ? st : bodyErr;
+    }
+    return EngineStatus::Ok;
+}
+
+bool OggPlayPlayDataSource::needsExtractorReopenForSeek() const {
+    return !mExtractorSawKnownSize.load(std::memory_order_acquire);
+}
+
+EngineStatus OggPlayPlayDataSource::prepareAndReopenExtractorForSeek() {
+    if (mCanceled.load(std::memory_order_acquire)) {
+        return EngineStatus::ErrorInvalidState;
+    }
+
+    startBackgroundSetup();
+    if (!waitForBodyReady()) {
+        std::lock_guard<std::mutex> lock(mBodyMutex);
+        return mCanceled.load(std::memory_order_acquire)
+                   ? EngineStatus::ErrorInvalidState
+                   : mBodyErrorStatus;
+    }
+
+    std::shared_ptr<spotify::network::HttpRangeStreamCache> cacheSnapshot;
+    {
+        std::lock_guard<std::mutex> lock(mBodyMutex);
+        cacheSnapshot = mCache;
+    }
+    if (cacheSnapshot) {
+        cacheSnapshot->setSeekScanMode(true);
+    }
+    const EngineStatus st = configureExtractor(/*hideSizeForFastStart=*/false);
+    if (cacheSnapshot) {
+        cacheSnapshot->setSeekScanMode(false);
+    }
+    return st;
+}
+
+ssize_t OggPlayPlayDataSource::readAt(off64_t offset, void* buffer, size_t size) {
+    if (offset < 0 || !buffer || mCanceled.load(std::memory_order_acquire)) {
+        return -1;
+    }
+    if (size == 0) {
+        return 0;
+    }
+
+    off64_t rawCursor = offset + mStreamOffset;
+    auto* out = static_cast<uint8_t*>(buffer);
+    size_t copied = 0;
+
+    while (copied < size) {
+        if (mCanceled.load(std::memory_order_acquire)) {
+            return -1;
+        }
+
+        int64_t knownTotalRaw = -1;
+        bool bodyReadySnapshot = false;
+        bool bodyFailedSnapshot = false;
+        {
+            std::lock_guard<std::mutex> lock(mBodyMutex);
+            bodyReadySnapshot = mBodyReady;
+            bodyFailedSnapshot = mBodyFailed;
+            knownTotalRaw = mBodyTotalRawSize;
+        }
+        if (bodyReadySnapshot && knownTotalRaw > 0 && rawCursor >= knownTotalRaw) {
+            break;
+        }
+
+        bool tryHead = false;
+        {
+            std::lock_guard<std::mutex> hlk(mHeadMutex);
+            tryHead = (mHeadFd >= 0);
+        }
+
+        if (tryHead) {
+            bool headServed = false;
+            bool headWaitMore = false;
+            {
+                std::lock_guard<std::mutex> hlk(mHeadMutex);
+                if (mHeadFd >= 0) {
+                    if (!mHeadIsFinal) {
+                        struct stat finalSt {};
+                        if (::stat(mHeadPath.c_str(), &finalSt) == 0 &&
+                            finalSt.st_size >= kMinHeadValidBytes) {
+                            const int finalFd = ::open(mHeadPath.c_str(), O_RDONLY);
+                            if (finalFd >= 0) {
+                                ::close(mHeadFd);
+                                mHeadFd = finalFd;
+                                mHeadIsFinal = true;
+                            }
+                        }
+                    }
+
+                    struct stat curSt {};
+                    if (::fstat(mHeadFd, &curSt) == 0 && rawCursor < curSt.st_size) {
+                        const size_t avail = static_cast<size_t>(curSt.st_size - rawCursor);
+                        const size_t want = std::min(size - copied, avail);
+                        const ssize_t n = ::pread(mHeadFd, out + copied, want, rawCursor);
+                        if (n > 0) {
+                            copied += static_cast<size_t>(n);
+                            rawCursor += n;
+                            headServed = true;
+                        }
+                    } else if (!mHeadIsFinal && !bodyReadySnapshot && !bodyFailedSnapshot) {
+                        headWaitMore = true;
+                    }
+                }
+            }
+
+            if (headServed) {
+                // If we already read bytes from cleartext head and the full encrypted body isn't
+                // ready yet, return the short read immediately instead of crossing into a blocking
+                // background wait (critical during initial AMediaExtractor_setDataSourceCustom!).
+                bool bodyReadyNow = false;
+                {
+                    std::lock_guard<std::mutex> lock(mBodyMutex);
+                    bodyReadyNow = mBodyReady;
+                }
+                if (!bodyReadyNow) {
+                    return static_cast<ssize_t>(copied);
+                }
+                continue;
+            }
+
+            if (headWaitMore) {
+                const bool waitOk = spotify::content_delivery::HeadFileManager::waitForHeadBytes(
+                    mHeadPath, rawCursor + 1, 80, mCanceled);
+                if (waitOk) {
+                    std::lock_guard<std::mutex> hlk(mHeadMutex);
+                    if (mHeadFd >= 0) {
+                        struct stat finalSt {};
+                        if (!mHeadIsFinal &&
+                            ::stat(mHeadPath.c_str(), &finalSt) == 0 &&
+                            finalSt.st_size >= kMinHeadValidBytes) {
+                            const int finalFd = ::open(mHeadPath.c_str(), O_RDONLY);
+                            if (finalFd >= 0) {
+                                ::close(mHeadFd);
+                                mHeadFd = finalFd;
+                                mHeadIsFinal = true;
+                            }
+                        }
+                        struct stat afterSt {};
+                        if (::fstat(mHeadFd, &afterSt) == 0 && rawCursor < afterSt.st_size) {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Return any bytes already obtained from head before waiting on background resolution.
+        if (copied > 0) {
+            bool bodyReadyNow = false;
+            {
+                std::lock_guard<std::mutex> lock(mBodyMutex);
+                bodyReadyNow = mBodyReady;
+            }
+            if (!bodyReadyNow) {
+                return static_cast<ssize_t>(copied);
+            }
+        }
+
+        // During fast-start configureExtractor, do not stall AMediaExtractor sniffers past a
+        // completed >=32 KiB Chunk 0 head waiting for background StorageResolve/PlayPlay.
+        if (mInConfigureExtractor.load(std::memory_order_acquire) &&
+            mHideSizeInConfigure.load(std::memory_order_acquire) &&
+            tryHead) {
+            bool headFinalAndExhausted = false;
+            {
+                std::lock_guard<std::mutex> hlk(mHeadMutex);
+                struct stat curSt {};
+                if (mHeadFd >= 0 && mHeadIsFinal &&
+                    ::fstat(mHeadFd, &curSt) == 0 &&
+                    curSt.st_size >= 32768 &&
+                    rawCursor >= curSt.st_size) {
+                    headFinalAndExhausted = true;
+                }
+            }
+            bool bodyReadyNow = false;
+            {
+                std::lock_guard<std::mutex> lock(mBodyMutex);
+                bodyReadyNow = mBodyReady;
+            }
+            if (headFinalAndExhausted && !bodyReadyNow) {
+                return static_cast<ssize_t>(copied);
+            }
+        }
+
+        // Read encrypted CDN bytes and decrypt strictly on the fly into `out + copied`.
+        std::shared_ptr<spotify::network::HttpRangeStreamCache> cacheSnapshot;
+        std::shared_ptr<spotify::crypto::Aes128Ctr> cipherSnapshot;
+        {
+            std::unique_lock<std::mutex> lock(mBodyMutex);
+            // Guarantee background worker is started if a reader genuinely demands bytes beyond
+            // Chunk 0 head before open()/playback started (prevents deadlock in setDataSourceCustom).
+            if (!mBodyReady && !mBodyFailed) {
+                LOGI("OggPlayPlayDataSource::readAt awaiting body at offset=%lld rawCursor=%lld copied=%zu (started=%d)",
+                     static_cast<long long>(offset), static_cast<long long>(rawCursor),
+                     copied, mBodyWorkerStarted ? 1 : 0);
+                ensureBodyWorkerLocked();
+            }
+            mBodyCv.wait(lock, [this]() {
+                return mBodyReady || mBodyFailed || mCanceled.load(std::memory_order_acquire);
+            });
+            if (mCanceled.load(std::memory_order_acquire) || mBodyFailed || !mBodyReady) {
+                return -1;
+            }
+            cacheSnapshot = mCache;
+            cipherSnapshot = mCipher;
+            knownTotalRaw = mBodyTotalRawSize;
+        }
+
+        if (!cacheSnapshot || !cipherSnapshot) {
+            return -1;
+        }
+        if (knownTotalRaw > 0 && rawCursor >= knownTotalRaw) {
+            break;
+        }
+
+        size_t toRead = size - copied;
+        if (knownTotalRaw > 0) {
+            const off64_t remainRaw = knownTotalRaw - rawCursor;
+            if (static_cast<off64_t>(toRead) > remainRaw) {
+                toRead = static_cast<size_t>(remainRaw);
+            }
+        }
+
+        const ssize_t n = cacheSnapshot->readAt(
+            static_cast<int64_t>(rawCursor), out + copied, toRead);
+        if (n < 0) {
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+
+        cipherSnapshot->decryptAt(
+            static_cast<uint64_t>(rawCursor),
+            out + copied,
+            static_cast<size_t>(n),
+            out + copied);
+        copied += static_cast<size_t>(n);
+        rawCursor += n;
+    }
+
+    if (copied == 0) {
+        std::lock_guard<std::mutex> lock(mBodyMutex);
+        if (mBodyFailed) {
+            return -1;
+        }
+    }
+
+    return static_cast<ssize_t>(copied);
+}
+
+off64_t OggPlayPlayDataSource::getSize() {
+    if (mInConfigureExtractor.load(std::memory_order_acquire) &&
+        mHideSizeInConfigure.load(std::memory_order_acquire)) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(mBodyMutex);
+    if (!mBodyReady || mBodyTotalRawSize <= mStreamOffset) {
+        return -1;
+    }
+    return static_cast<off64_t>(mBodyTotalRawSize) - mStreamOffset;
+}
+
+void OggPlayPlayDataSource::onDataSourceClose() {
+    if (mSuppressCloseCancel.load(std::memory_order_acquire)) {
+        return;
+    }
+    cancel();
+}
+
+AMediaExtractor* OggPlayPlayDataSource::getExtractor() const { return mExtractor; }
+size_t OggPlayPlayDataSource::getSelectedTrack() const { return mTrackIndex; }
+int32_t OggPlayPlayDataSource::getSampleRate() const { return mSampleRate; }
+int32_t OggPlayPlayDataSource::getChannelCount() const { return mChannelCount; }
+int64_t OggPlayPlayDataSource::getDurationUs() const { return mDurationUs; }
+const char* OggPlayPlayDataSource::getMimeType() const { return mMimeType; }
+AMediaFormat* OggPlayPlayDataSource::getTrackFormat() const { return mFormat; }
+
+void OggPlayPlayDataSource::close() {
+    cancel();
+
+    if (mBgThread.joinable()) {
+        mBgThread.join();
+    }
+
+    if (mFormat) {
+        AMediaFormat_delete(mFormat);
+        mFormat = nullptr;
+    }
+    if (mExtractor) {
+        AMediaExtractor_delete(mExtractor);
+        mExtractor = nullptr;
+    }
+    if (mNdkDataSource) {
+        AMediaDataSource_delete(mNdkDataSource);
+        mNdkDataSource = nullptr;
+    }
+
+    std::shared_ptr<spotify::network::HttpRangeStreamCache> cacheToClose;
+    std::shared_ptr<spotify::crypto::Aes128Ctr> cipherToWipe;
+    {
+        std::lock_guard<std::mutex> lock(mBodyMutex);
+        cacheToClose = std::move(mCache);
+        cipherToWipe = std::move(mCipher);
+        mBodyWorkerStarted = false;
+        mBodyReady = false;
+        mBodyFailed = false;
+        mBodyTotalRawSize = -1;
+    }
+    if (cipherToWipe) {
+        cipherToWipe->wipe();
+    }
+    if (cacheToClose) {
+        cacheToClose->close();
+    }
+
+    {
+        std::lock_guard<std::mutex> hlk(mHeadMutex);
+        if (mHeadFd >= 0) {
+            ::close(mHeadFd);
+            mHeadFd = -1;
+        }
+        mHeadIsFinal = false;
+    }
+
+    mStreamOffset = 0;
+    mExtractorSawKnownSize.store(false, std::memory_order_release);
     mSampleRate = 0;
     mChannelCount = 0;
     mDurationUs = 0;
     mMimeType[0] = '\0';
-    mStreamOffset = 0;
 }
 
 // ===========================================================================
-// HttpMediaDataSource (Pure C++ libcurl + mbedTLS AMediaDataSource)
+// HttpMediaDataSource (Unencrypted pass-through HTTP/HTTPS AMediaDataSource)
 // ===========================================================================
 
-HttpMediaDataSource::HttpMediaDataSource(const char* url, const char* authHeader) {
+HttpMediaDataSource::HttpMediaDataSource(const char* url) {
     if (url && url[0] != '\0') {
         std::strncpy(mUrl, url, sizeof(mUrl) - 1);
         mUrl[sizeof(mUrl) - 1] = '\0';
         mUrls.emplace_back(mUrl);
     }
-    if (authHeader) {
-        std::strncpy(mAuthHeader, authHeader, sizeof(mAuthHeader) - 1);
-        mAuthHeader[sizeof(mAuthHeader) - 1] = '\0';
-    }
 }
 
 HttpMediaDataSource::HttpMediaDataSource(
     std::vector<std::string> urls,
-    const char* authHeader,
     spotify::network::UrlRefreshCallback urlRefreshCb)
     : mUrls(std::move(urls)),
       mUrlRefreshCb(std::move(urlRefreshCb)) {
     if (!mUrls.empty()) {
         std::strncpy(mUrl, mUrls.front().c_str(), sizeof(mUrl) - 1);
         mUrl[sizeof(mUrl) - 1] = '\0';
-    }
-    if (authHeader) {
-        std::strncpy(mAuthHeader, authHeader, sizeof(mAuthHeader) - 1);
-        mAuthHeader[sizeof(mAuthHeader) - 1] = '\0';
     }
 }
 
@@ -620,9 +1032,8 @@ EngineStatus HttpMediaDataSource::open() {
         return trackStatus;
     }
 
-    LOGI("Selected remote audio track %zu: mime=%s sr=%d cc=%d dur=%lldus",
+    LOGI("Selected clear HTTP audio track %zu: mime=%s sr=%d cc=%d dur=%lldus",
          mTrackIndex, mMimeType, mSampleRate, mChannelCount, static_cast<long long>(mDurationUs));
-    extractWidevinePssh();
     return EngineStatus::Ok;
 }
 
@@ -657,88 +1068,6 @@ void HttpMediaDataSource::onDataSourceClose() {
     cancel();
 }
 
-void HttpMediaDataSource::buildWidevinePsshBox(const uint8_t* kidBytes, size_t kidLen,
-                                               const uint8_t* contentIdBytes, size_t contentIdLen,
-                                               uint32_t protectionScheme) {
-    buildWidevinePsshBoxInto(mPsshData, kidBytes, kidLen, contentIdBytes, contentIdLen, protectionScheme);
-    mHasPssh = !mPsshData.empty();
-}
-
-bool HttpMediaDataSource::deriveWidevinePsshFromUrl(
-    const char* url,
-    std::vector<uint8_t>& outPssh,
-    uint32_t protectionScheme) {
-    outPssh.clear();
-    if (!url || url[0] == '\0') return false;
-
-    const char* audioPattern = "/audio/";
-    const char* match = std::strstr(url, audioPattern);
-    if (!match) {
-        audioPattern = "/head/";
-        match = std::strstr(url, audioPattern);
-    }
-    if (!match) return false;
-
-    const char* hexStart = match + std::strlen(audioPattern);
-    for (int i = 0; i < 40; ++i) {
-        const char c = hexStart[i];
-        if (c == '\0' || !((c >= '0' && c <= '9') ||
-                           (c >= 'a' && c <= 'f') ||
-                           (c >= 'A' && c <= 'F'))) {
-            return false;
-        }
-    }
-
-    uint8_t fileId[20];
-    for (int i = 0; i < 20; ++i) {
-        const char byteHex[3] = {hexStart[i * 2], hexStart[i * 2 + 1], '\0'};
-        fileId[i] = static_cast<uint8_t>(std::strtoul(byteHex, nullptr, 16));
-    }
-
-    buildWidevinePsshBoxInto(outPssh, fileId, 16, fileId, 20, protectionScheme);
-    return !outPssh.empty();
-}
-
-void HttpMediaDataSource::extractWidevinePssh() {
-    mHasPssh = false;
-    mPsshData.clear();
-
-    PsshInfo* psshInfo = AMediaExtractor_getPsshInfo(mExtractor);
-    if (psshInfo) {
-        for (size_t i = 0; i < psshInfo->numentries; ++i) {
-            const PsshEntry& entry = psshInfo->entries[i];
-            if (std::memcmp(entry.uuid, kWidevineUuid, 16) == 0) {
-                if (entry.data && entry.datalen > 0) {
-                    const auto* bytes = static_cast<const uint8_t*>(entry.data);
-                    mPsshData.assign(bytes, bytes + entry.datalen);
-                    mHasPssh = true;
-                    LOGI("Found Widevine PSSH box via AMediaExtractor (%zu bytes)", entry.datalen);
-                    return;
-                }
-            }
-        }
-    }
-
-    uint32_t protectionScheme = 0x63626373; // Default 'cbcs'
-    int32_t cryptoMode = 0;
-    if (mFormat && AMediaFormat_getInt32(mFormat, "crypto-mode", &cryptoMode)) {
-        if (cryptoMode == 1) {
-            protectionScheme = 0x63656e63; // 'cenc'
-        } else if (cryptoMode == 2) {
-            protectionScheme = 0x63626373; // 'cbcs'
-        }
-    }
-
-    if (deriveWidevinePsshFromUrl(mUrl, mPsshData, protectionScheme)) {
-        mHasPssh = true;
-        LOGI("Derived Spotify Widevine PSSH box from URL file ID (%zu bytes, scheme=%s)",
-             mPsshData.size(), protectionScheme == 0x63626373 ? "cbcs" : "cenc");
-        return;
-    }
-
-    LOGI("No PSSH info found in media container or URL");
-}
-
 AMediaExtractor* HttpMediaDataSource::getExtractor() const { return mExtractor; }
 size_t HttpMediaDataSource::getSelectedTrack() const { return mTrackIndex; }
 int32_t HttpMediaDataSource::getSampleRate() const { return mSampleRate; }
@@ -750,8 +1079,6 @@ AMediaFormat* HttpMediaDataSource::getTrackFormat() const { return mFormat; }
 void HttpMediaDataSource::close() {
     cancel();
 
-    // Destroy extractor and NDK DataSource BEFORE releasing mCache so NuMediaExtractor's
-    // destructor callbacks observe a valid object and zero Java Binder dependencies.
     if (mFormat) {
         AMediaFormat_delete(mFormat);
         mFormat = nullptr;
@@ -778,6 +1105,4 @@ void HttpMediaDataSource::close() {
     mChannelCount = 0;
     mDurationUs = 0;
     mMimeType[0] = '\0';
-    mHasPssh = false;
-    mPsshData.clear();
 }

@@ -74,7 +74,7 @@ StorageResolveResult StorageResolveClient::resolveAudioFile(
     std::snprintf(
         path_buf,
         sizeof(path_buf),
-        "/storage-resolve/v2/files/audio/%s/%d/%s?version=10000000&product=9&platform=39",
+        "/storage-resolve/v2/files/audio/%s/%d/%s?product=0",
         mode,
         static_cast<int>(format_code),
         file_id_hex.c_str());
