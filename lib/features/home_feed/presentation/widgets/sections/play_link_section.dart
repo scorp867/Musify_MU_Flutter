@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:musify_mu/core/navigation/spotify_uri_navigator.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_download_badge.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_track_card_fader.dart';
 import 'package:musify_mu/core/widgets/app_network_image.dart';
 import 'package:musify_mu/features/home_feed/domain/models/spotify_entity.dart';
 import 'package:musify_mu/features/home_feed/presentation/extensions/spotify_entity_presentation.dart';
@@ -39,13 +41,14 @@ class PlayLinkSection extends StatelessWidget {
     final displayTitle = item.cardTitle.isNotEmpty ? item.cardTitle : 'Jump back in';
     final subtitle = item.getTrait<SimpleCardTrait>()?.subtitle ?? '';
     final imageUrl = item.cardImageUrl;
+    final isSingleAudio = item.isSingleAudioEntity;
 
-    return Padding(
+    final card = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
       child: GestureDetector(
         onTap: () => _playWithMetadata(context, item),
         child: Container(
-          height: 68,
+          constraints: const BoxConstraints(minHeight: 68),
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
             color: const Color(0xFF222222),
@@ -90,15 +93,33 @@ class PlayLinkSection extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                     ),
                     const SizedBox(height: 2),
-                    Text(
-                      displayTitle,
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Colors.white,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                    Row(
+                      children: [
+                        if (isSingleAudio)
+                          OfflineDownloadBadge.track(
+                            trackUri: item.uri,
+                            padding: const EdgeInsets.only(right: 5),
+                            size: 12,
+                          )
+                        else
+                          OfflineDownloadBadge.context(
+                            contextUri: item.uri,
+                            padding: const EdgeInsets.only(right: 5),
+                            size: 12,
+                          ),
+                        Expanded(
+                          child: Text(
+                            displayTitle,
+                            style: const TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
                     ),
                     if (subtitle.isNotEmpty) ...[
                       const SizedBox(height: 1),
@@ -136,6 +157,17 @@ class PlayLinkSection extends StatelessWidget {
           ),
         ),
       ),
+    );
+
+    if (isSingleAudio) {
+      return OfflineTrackCardFader.track(
+        trackUri: item.uri,
+        child: card,
+      );
+    }
+    return OfflineTrackCardFader.context(
+      contextUri: item.uri,
+      child: card,
     );
   }
 }

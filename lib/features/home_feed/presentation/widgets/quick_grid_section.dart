@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:musify_mu/core/navigation/spotify_uri_navigator.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_download_badge.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_track_card_fader.dart';
 import 'package:musify_mu/core/widgets/app_network_image.dart';
 import 'package:musify_mu/features/home_feed/domain/models/spotify_entity.dart';
 import 'package:musify_mu/features/home_feed/presentation/extensions/spotify_entity_presentation.dart';
@@ -61,8 +63,9 @@ class _QuickGridTile extends StatelessWidget {
     final width = (MediaQuery.of(context).size.width - 40) / 2;
     final title = item.shortcutTitle;
     final imageUrl = item.shortcutImageUrl;
+    final isSingleAudio = item.isSingleAudioEntity;
 
-    return GestureDetector(
+    final tile = GestureDetector(
       onTap: () => SpotifyUriNavigator.openUri(context, item.uri),
       child: Container(
         width: width,
@@ -102,10 +105,33 @@ class _QuickGridTile extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
+            if (isSingleAudio)
+              OfflineDownloadBadge.track(
+                trackUri: item.uri,
+                padding: const EdgeInsets.only(left: 4),
+                size: 12,
+              )
+            else
+              OfflineDownloadBadge.context(
+                contextUri: item.uri,
+                padding: const EdgeInsets.only(left: 4),
+                size: 12,
+              ),
             const SizedBox(width: 8),
           ],
         ),
       ),
+    );
+
+    if (isSingleAudio) {
+      return OfflineTrackCardFader.track(
+        trackUri: item.uri,
+        child: tile,
+      );
+    }
+    return OfflineTrackCardFader.context(
+      contextUri: item.uri,
+      child: tile,
     );
   }
 

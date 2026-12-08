@@ -3,6 +3,8 @@ import 'dart:ui';
 import 'package:equatable/equatable.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_download_badge.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_track_card_fader.dart';
 import 'package:musify_mu/features/vault/application/screen_privacy/screen_privacy_cubit.dart';
 import 'package:musify_mu/features/vault/application/session/vault_session_bloc.dart';
 import 'package:musify_mu/features/vault/data/services/playback_privacy_proxy.dart';
@@ -1043,6 +1045,176 @@ class _PrivatePlaylistDetailScaffoldState
     VaultThemeData vaultTheme,
   ) {
     final isActiveTrack = track.id == state.activeTrackId;
+    final isSpotifyTrack = track.sourceType == TrackSourceTypeEnum.spotify;
+
+    final Widget trackRowMaterial = Material(
+      color: Colors.transparent,
+      child: InkWell(
+        key: ValueKey<String>('vault_track_${track.id}'),
+        onTap: () => _playTrack(track),
+        child: Container(
+          height: 62.0,
+          padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
+          decoration: BoxDecoration(
+            color: isActiveTrack
+                ? vaultTheme.surfaceSubtle.withValues(alpha: 0.65)
+                : Colors.transparent,
+            border: Border(
+              bottom: BorderSide(
+                color: vaultTheme.borderSubtle,
+                width: VaultTheme.borderWidth,
+              ),
+            ),
+          ),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 28.0,
+                child: isActiveTrack && state.playbackStatus.isPlaying
+                    ? Icon(
+                        Icons.volume_up_rounded,
+                        size: 18.0,
+                        color: vaultTheme.accent,
+                      )
+                    : Text(
+                        '${index + 1}',
+                        style: TextStyle(
+                          fontFamily: VaultTheme.fontFamily,
+                          fontSize: 13.0,
+                          fontWeight: FontWeight.w500,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          color: isActiveTrack
+                              ? vaultTheme.accent
+                              : vaultTheme.textLowSalience,
+                        ),
+                      ),
+              ),
+              const SizedBox(width: 8.0),
+              Container(
+                width: 40.0,
+                height: 40.0,
+                decoration: BoxDecoration(
+                  color: vaultTheme.surfaceSubtle,
+                  borderRadius: VaultTheme.borderRadius8,
+                  border: Border.all(
+                    color: vaultTheme.borderSubtle,
+                    width: VaultTheme.borderWidth,
+                  ),
+                ),
+                child: ClipRRect(
+                  borderRadius: VaultTheme.borderRadius8,
+                  child: VaultArtworkImage.forTrack(
+                    track,
+                    size: 40.0,
+                    placeholderIconSize: 18.0,
+                    vaultTheme: vaultTheme,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12.0),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      track.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: VaultTheme.fontFamily,
+                        fontSize: 14.0,
+                        fontWeight:
+                            isActiveTrack ? FontWeight.w700 : FontWeight.w500,
+                        color: isActiveTrack
+                            ? vaultTheme.accent
+                            : vaultTheme.textHighSalience,
+                      ),
+                    ),
+                    const SizedBox(height: 2.0),
+                    Row(
+                      children: [
+                        if (isSpotifyTrack)
+                          OfflineDownloadBadge.track(
+                            trackUri: track.trackUri,
+                            padding: const EdgeInsets.only(right: 5.0),
+                            size: 12.0,
+                          ),
+                        Expanded(
+                          child: Text(
+                            track.artistName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontFamily: VaultTheme.fontFamily,
+                              fontSize: 12.0,
+                              fontWeight: FontWeight.w400,
+                              color: vaultTheme.textMediumSalience,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8.0),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 6.0,
+                  vertical: 2.0,
+                ),
+                decoration: BoxDecoration(
+                  color: vaultTheme.surfaceSubtle,
+                  borderRadius: VaultTheme.borderRadius8,
+                  border: Border.all(
+                    color: vaultTheme.borderSubtle,
+                    width: VaultTheme.borderWidth,
+                  ),
+                ),
+                child: Text(
+                  switch (track.sourceType) {
+                    TrackSourceTypeEnum.localSandbox => 'Local',
+                    TrackSourceTypeEnum.localReference => 'Device',
+                    TrackSourceTypeEnum.spotify => 'Spotify',
+                  },
+                  style: TextStyle(
+                    fontFamily: VaultTheme.fontFamily,
+                    fontSize: 10.0,
+                    fontWeight: FontWeight.w500,
+                    color: vaultTheme.textLowSalience,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8.0),
+              Text(
+                _formatTrackDuration(track.durationMs),
+                style: TextStyle(
+                  fontFamily: VaultTheme.fontFamily,
+                  fontSize: 12.0,
+                  fontWeight: FontWeight.w400,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: vaultTheme.textMediumSalience,
+                ),
+              ),
+
+              // Reorder Drag Handle (hidden when search is active)
+              if (state.searchQuery.trim().isEmpty) ...[
+                const SizedBox(width: 8.0),
+                ReorderableDragStartListener(
+                  index: index,
+                  child: Icon(
+                    Icons.drag_handle_rounded,
+                    size: 20.0,
+                    color: vaultTheme.textMediumSalience,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
 
     return Dismissible(
       key: ValueKey<String>('dismiss_${track.id}'),
@@ -1073,162 +1245,12 @@ class _PrivatePlaylistDetailScaffoldState
           ],
         ),
       ),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          key: ValueKey<String>('vault_track_${track.id}'),
-          onTap: () => _playTrack(track),
-          child: Container(
-            height: 62.0,
-            padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
-            decoration: BoxDecoration(
-              color: isActiveTrack
-                  ? vaultTheme.surfaceSubtle.withValues(alpha: 0.65)
-                  : Colors.transparent,
-              border: Border(
-                bottom: BorderSide(
-                  color: vaultTheme.borderSubtle,
-                  width: VaultTheme.borderWidth,
-                ),
-              ),
-            ),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 28.0,
-                  child: isActiveTrack && state.playbackStatus.isPlaying
-                      ? Icon(
-                          Icons.volume_up_rounded,
-                          size: 18.0,
-                          color: vaultTheme.accent,
-                        )
-                      : Text(
-                          '${index + 1}',
-                          style: TextStyle(
-                            fontFamily: VaultTheme.fontFamily,
-                            fontSize: 13.0,
-                            fontWeight: FontWeight.w500,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                            color: isActiveTrack
-                                ? vaultTheme.accent
-                                : vaultTheme.textLowSalience,
-                          ),
-                        ),
-                ),
-                const SizedBox(width: 8.0),
-                Container(
-                  width: 40.0,
-                  height: 40.0,
-                  decoration: BoxDecoration(
-                    color: vaultTheme.surfaceSubtle,
-                    borderRadius: VaultTheme.borderRadius8,
-                    border: Border.all(
-                      color: vaultTheme.borderSubtle,
-                      width: VaultTheme.borderWidth,
-                    ),
-                  ),
-                  child: ClipRRect(
-                    borderRadius: VaultTheme.borderRadius8,
-                    child: VaultArtworkImage.forTrack(
-                      track,
-                      size: 40.0,
-                      placeholderIconSize: 18.0,
-                      vaultTheme: vaultTheme,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 12.0),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        track.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontFamily: VaultTheme.fontFamily,
-                          fontSize: 14.0,
-                          fontWeight:
-                              isActiveTrack ? FontWeight.w700 : FontWeight.w500,
-                          color: isActiveTrack
-                              ? vaultTheme.accent
-                              : vaultTheme.textHighSalience,
-                        ),
-                      ),
-                      const SizedBox(height: 2.0),
-                      Text(
-                        track.artistName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontFamily: VaultTheme.fontFamily,
-                          fontSize: 12.0,
-                          fontWeight: FontWeight.w400,
-                          color: vaultTheme.textMediumSalience,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8.0),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6.0,
-                    vertical: 2.0,
-                  ),
-                  decoration: BoxDecoration(
-                    color: vaultTheme.surfaceSubtle,
-                    borderRadius: VaultTheme.borderRadius8,
-                    border: Border.all(
-                      color: vaultTheme.borderSubtle,
-                      width: VaultTheme.borderWidth,
-                    ),
-                  ),
-                  child: Text(
-                    switch (track.sourceType) {
-                      TrackSourceTypeEnum.localSandbox => 'Local',
-                      TrackSourceTypeEnum.localReference => 'Device',
-                      TrackSourceTypeEnum.spotify => 'Spotify',
-                    },
-                    style: TextStyle(
-                      fontFamily: VaultTheme.fontFamily,
-                      fontSize: 10.0,
-                      fontWeight: FontWeight.w500,
-                      color: vaultTheme.textLowSalience,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8.0),
-                Text(
-                  _formatTrackDuration(track.durationMs),
-                  style: TextStyle(
-                    fontFamily: VaultTheme.fontFamily,
-                    fontSize: 12.0,
-                    fontWeight: FontWeight.w400,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    color: vaultTheme.textMediumSalience,
-                  ),
-                ),
-
-                // Reorder Drag Handle (hidden when search is active)
-                if (state.searchQuery.trim().isEmpty) ...[
-                  const SizedBox(width: 8.0),
-                  ReorderableDragStartListener(
-                    index: index,
-                    child: Icon(
-                      Icons.drag_handle_rounded,
-                      size: 20.0,
-                      color: vaultTheme.textMediumSalience,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-      ),
+      child: isSpotifyTrack
+          ? OfflineTrackCardFader.track(
+              trackUri: track.trackUri,
+              child: trackRowMaterial,
+            )
+          : trackRowMaterial,
     );
   }
 

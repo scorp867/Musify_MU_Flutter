@@ -9,6 +9,10 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../app/di/injection.dart';
 import '../../../core/color/color_extraction_service.dart';
 import '../../../core/color/eased_gradient.dart';
+import '../../../core/offline/application/offline_availability_cubit.dart';
+import '../../../core/offline/domain/services/offline_download_manager.dart';
+import '../../../core/offline/presentation/widgets/offline_download_badge.dart';
+import '../../../core/offline/presentation/widgets/offline_remove_download_dialog.dart';
 import '../../../core/ui/icons/spotify_encore_icons.dart';
 import '../../../core/ui/widgets/shell_bottom_spacer.dart';
 import '../../../core/navigation/spotify_navigator.dart';
@@ -135,6 +139,9 @@ class PlaylistScreenWidgetState extends State<PlaylistScreen>
         repository: repo,
         optionsClient: optionsClient,
         controlClient: controlClient,
+        downloadManager: getIt.isRegistered<OfflineDownloadManager>()
+            ? getIt<OfflineDownloadManager>()
+            : null,
       );
 
       _loop = PlaylistMobiusLoop(
@@ -450,19 +457,7 @@ class PlaylistScreenWidgetState extends State<PlaylistScreen>
                         ),
 
                         // 2. Action Row: Download, Share/Heart, Shuffle, and 56x56 Play FAB layout slot
-                        PlaylistActionRow(
-                          key: _actionRowKey,
-                          isOwner: isOwner,
-                          isFollowed: state.playlist.isFollowed,
-                          isDownloaded: state.playlist.isDownloaded,
-                          isShuffleEnabled: state.isShuffleEnabled,
-                          isPlaying: state.isPlaying,
-                          onFollowTapped: _loop.onFollowTapped,
-                          onDownloadTapped: _loop.onDownloadTapped,
-                          onShareTapped: () => _showPlaylistMoreMenu(state),
-                          onShuffleTapped: _loop.onShuffleTapped,
-                          onPlayTapped: () => _loop.onPlayTapped(),
-                        ),
+                        _buildActionRow(state, isOwner),
 
                         // 3. Permission-Governed Curation Actions Chips (`uwt.java`, `curation_actions_*`)
                         PlaylistCurationChipsRow(
@@ -651,6 +646,91 @@ class PlaylistScreenWidgetState extends State<PlaylistScreen>
     return slivers;
   }
 
+  Widget _buildActionRow(PlaylistLoadedState state, bool isOwner) {
+    final cubit = readOptionalOfflineProvider<OfflineAvailabilityCubit>(context);
+    if (cubit == null) {
+      return PlaylistActionRow(
+        key: _actionRowKey,
+        isOwner: isOwner,
+        isFollowed: state.playlist.isFollowed,
+        isDownloaded: state.playlist.isDownloaded,
+        offlineContextState: state.playlist.offlineContextState,
+        isShuffleEnabled: state.isShuffleEnabled,
+        isPlaying: state.isPlaying,
+        onFollowTapped: _loop.onFollowTapped,
+        onDownloadTapped: () => unawaited(_handleDownloadTapped(state)),
+        onShareTapped: () => _showPlaylistMoreMenu(state),
+        onShuffleTapped: _loop.onShuffleTapped,
+        onPlayTapped: () => _loop.onPlayTapped(),
+      );
+    }
+
+    return BlocSelector<OfflineAvailabilityCubit, OfflineAvailabilityState,
+        OfflineContextState>(
+      bloc: cubit,
+      selector: (s) => resolveOfflineContextState(s, state.playlist.uri),
+      builder: (context, cubitContextState) {
+        final effectiveContextState =
+            cubitContextState is! OfflineContextNotDownloaded
+                ? cubitContextState
+                : state.playlist.offlineContextState;
+        final effectiveDownloaded =
+            effectiveContextState is OfflineContextDownloaded ||
+                (cubitContextState is OfflineContextNotDownloaded &&
+                    state.playlist.isDownloaded);
+        return PlaylistActionRow(
+          key: _actionRowKey,
+          isOwner: isOwner,
+          isFollowed: state.playlist.isFollowed,
+          isDownloaded: effectiveDownloaded,
+          offlineContextState: effectiveContextState,
+          isShuffleEnabled: state.isShuffleEnabled,
+          isPlaying: state.isPlaying,
+          onFollowTapped: _loop.onFollowTapped,
+          onDownloadTapped: () => unawaited(_handleDownloadTapped(state)),
+          onShareTapped: () => _showPlaylistMoreMenu(state),
+          onShuffleTapped: _loop.onShuffleTapped,
+          onPlayTapped: () => _loop.onPlayTapped(),
+        );
+      },
+    );
+  }
+
+  Future<void> _handleDownloadTapped(PlaylistLoadedState state) async {
+    final cubit = readOptionalOfflineProvider<OfflineAvailabilityCubit>(context);
+    final cubitContextState = cubit != null
+        ? resolveOfflineContextState(cubit.state, state.playlist.uri)
+        : const OfflineContextNotDownloaded();
+    final playlistCtxState = state.playlist.offlineContextState;
+    final isPlaylistModelActive = state.playlist.isDownloaded ||
+        playlistCtxState is OfflineContextRequested ||
+        playlistCtxState is OfflineContextWaiting ||
+        playlistCtxState is OfflineContextDownloading ||
+        playlistCtxState is OfflineContextDownloaded;
+    final effectiveState = cubitContextState is! OfflineContextNotDownloaded
+        ? cubitContextState
+        : playlistCtxState;
+    final isCurrentlyActive = isPlaylistModelActive ||
+        effectiveState is OfflineContextRequested ||
+        effectiveState is OfflineContextWaiting ||
+        effectiveState is OfflineContextDownloading ||
+        effectiveState is OfflineContextDownloaded;
+
+    if (isCurrentlyActive) {
+      final confirmed = await OfflineRemoveDownloadDialog.show(context);
+      if (!confirmed || !mounted) return;
+      if (isPlaylistModelActive) {
+        _loop.onDownloadTapped();
+      } else if (_resolveOfflineDownloadManager() case final manager?) {
+        unawaited(manager.removeContextDownload(state.playlist.uri));
+      } else {
+        _loop.onDownloadTapped();
+      }
+      return;
+    }
+    _loop.onDownloadTapped();
+  }
+
   VaultSessionBloc? _resolveVaultSessionBloc() {
     if (widget.vaultSessionBlocOverride case final bloc?) {
       return bloc;
@@ -679,12 +759,36 @@ class PlaylistScreenWidgetState extends State<PlaylistScreen>
     }
   }
 
+  OfflineAvailabilityCubit? _resolveOfflineAvailabilityCubit() {
+    if (readOptionalOfflineProvider<OfflineAvailabilityCubit>(context)
+        case final cubit?) {
+      return cubit;
+    }
+    if (getIt.isRegistered<OfflineAvailabilityCubit>()) {
+      return getIt<OfflineAvailabilityCubit>();
+    }
+    return null;
+  }
+
+  OfflineDownloadManager? _resolveOfflineDownloadManager() {
+    if (readOptionalOfflineProvider<OfflineDownloadManager>(context)
+        case final manager?) {
+      return manager;
+    }
+    if (getIt.isRegistered<OfflineDownloadManager>()) {
+      return getIt<OfflineDownloadManager>();
+    }
+    return null;
+  }
+
   void _showPlaylistMoreMenu(PlaylistLoadedState state) {
     MoreOptionsBottomSheet.show(
       context,
       entity: SpotifyPlaylistOptionsEntity(state.playlist),
       sessionBlocOverride: _resolveVaultSessionBloc(),
       storageRepositoryOverride: _resolveVaultStorageRepository(),
+      offlineAvailabilityCubitOverride: _resolveOfflineAvailabilityCubit(),
+      offlineDownloadManagerOverride: _resolveOfflineDownloadManager(),
     );
   }
 
@@ -695,6 +799,8 @@ class PlaylistScreenWidgetState extends State<PlaylistScreen>
       onRemoveFromPlaylist: () => _loop.onRemoveTrack(item.uri),
       sessionBlocOverride: _resolveVaultSessionBloc(),
       storageRepositoryOverride: _resolveVaultStorageRepository(),
+      offlineAvailabilityCubitOverride: _resolveOfflineAvailabilityCubit(),
+      offlineDownloadManagerOverride: _resolveOfflineDownloadManager(),
     );
   }
 }

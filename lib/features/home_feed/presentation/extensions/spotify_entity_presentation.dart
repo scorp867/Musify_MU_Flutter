@@ -18,6 +18,12 @@ extension PreviewPlaybackTraitPresentation on PreviewPlaybackTrait {
 /// Context-specific presentation getters for `SpotifyEntity` widgets.
 /// Extracted from the domain model so `SpotifyEntity` remains strictly pure.
 extension SpotifyEntityPresentation on SpotifyEntity {
+  bool get isSingleAudioEntity =>
+      type == ContentType.track ||
+      type == ContentType.episode ||
+      uri.startsWith('spotify:track:') ||
+      uri.startsWith('spotify:episode:');
+
   String get shortcutTitle {
     if (getTrait<ShortcutsCardTrait>() case final sct?
         when sct.title.isNotEmpty) {

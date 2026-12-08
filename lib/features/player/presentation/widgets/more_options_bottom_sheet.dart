@@ -1,7 +1,14 @@
+import 'dart:async' show unawaited;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:musify_mu/app/di/injection.dart';
+import 'package:musify_mu/core/offline/application/offline_availability_cubit.dart';
+import 'package:musify_mu/core/offline/domain/services/offline_download_manager.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_download_badge.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_remove_download_dialog.dart';
 import 'package:musify_mu/core/ui/icons/spotify_encore_icons.dart';
+import 'package:musify_mu/features/playlist/data/repositories/playlist_repository_impl.dart';
 import 'package:musify_mu/features/local_music/data/database/app_database.dart';
 import 'package:musify_mu/features/local_music/domain/models/local_file.dart';
 import 'package:musify_mu/features/local_music/domain/models/local_file_uri.dart';
@@ -43,6 +50,8 @@ class MoreOptionsBottomSheet extends StatelessWidget {
   final VaultSessionBloc? sessionBlocOverride;
   final IVaultStorageRepository? storageRepositoryOverride;
   final PlaylistRepository? playlistRepositoryOverride;
+  final OfflineAvailabilityCubit? offlineAvailabilityCubitOverride;
+  final OfflineDownloadManager? offlineDownloadManagerOverride;
 
   const MoreOptionsBottomSheet({
     super.key,
@@ -51,6 +60,8 @@ class MoreOptionsBottomSheet extends StatelessWidget {
     this.sessionBlocOverride,
     this.storageRepositoryOverride,
     this.playlistRepositoryOverride,
+    this.offlineAvailabilityCubitOverride,
+    this.offlineDownloadManagerOverride,
   });
 
   /// Displays [MoreOptionsBottomSheet] inside a modal route.
@@ -61,7 +72,14 @@ class MoreOptionsBottomSheet extends StatelessWidget {
     VaultSessionBloc? sessionBlocOverride,
     IVaultStorageRepository? storageRepositoryOverride,
     PlaylistRepository? playlistRepositoryOverride,
+    OfflineAvailabilityCubit? offlineAvailabilityCubitOverride,
+    OfflineDownloadManager? offlineDownloadManagerOverride,
   }) {
+    final capturedOfflineCubit = offlineAvailabilityCubitOverride ??
+        readOptionalOfflineProvider<OfflineAvailabilityCubit>(context);
+    final capturedDownloadManager = offlineDownloadManagerOverride ??
+        readOptionalOfflineProvider<OfflineDownloadManager>(context);
+
     return showModalBottomSheet<void>(
       context: context,
       useRootNavigator: true,
@@ -74,6 +92,8 @@ class MoreOptionsBottomSheet extends StatelessWidget {
         sessionBlocOverride: sessionBlocOverride,
         storageRepositoryOverride: storageRepositoryOverride,
         playlistRepositoryOverride: playlistRepositoryOverride,
+        offlineAvailabilityCubitOverride: capturedOfflineCubit,
+        offlineDownloadManagerOverride: capturedDownloadManager,
       ),
     );
   }
@@ -120,6 +140,36 @@ class MoreOptionsBottomSheet extends StatelessWidget {
     }
   }
 
+  OfflineAvailabilityCubit? _resolveOfflineAvailabilityCubit(
+    BuildContext context,
+  ) {
+    if (offlineAvailabilityCubitOverride case final cubit?) {
+      return cubit;
+    }
+    try {
+      return context.read<OfflineAvailabilityCubit>();
+    } catch (_) {
+      if (getIt.isRegistered<OfflineAvailabilityCubit>()) {
+        return getIt<OfflineAvailabilityCubit>();
+      }
+      return null;
+    }
+  }
+
+  OfflineDownloadManager? _resolveOfflineDownloadManager(BuildContext context) {
+    if (offlineDownloadManagerOverride case final manager?) {
+      return manager;
+    }
+    try {
+      return context.read<OfflineDownloadManager>();
+    } catch (_) {
+      if (getIt.isRegistered<OfflineDownloadManager>()) {
+        return getIt<OfflineDownloadManager>();
+      }
+      return null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return PullToDismissScaffold(
@@ -131,6 +181,8 @@ class MoreOptionsBottomSheet extends StatelessWidget {
           sessionBloc: _resolveVaultSessionBloc(context),
           storageRepository: _resolveVaultStorageRepository(context),
           playlistRepository: _resolvePlaylistRepository(context),
+          offlineAvailabilityCubit: _resolveOfflineAvailabilityCubit(context),
+          offlineDownloadManager: _resolveOfflineDownloadManager(context),
         );
       },
     );
@@ -144,6 +196,8 @@ class _MoreOptionsSheetContent extends StatefulWidget {
   final VaultSessionBloc? sessionBloc;
   final IVaultStorageRepository? storageRepository;
   final PlaylistRepository? playlistRepository;
+  final OfflineAvailabilityCubit? offlineAvailabilityCubit;
+  final OfflineDownloadManager? offlineDownloadManager;
 
   const _MoreOptionsSheetContent({
     required this.entity,
@@ -152,6 +206,8 @@ class _MoreOptionsSheetContent extends StatefulWidget {
     this.sessionBloc,
     this.storageRepository,
     this.playlistRepository,
+    this.offlineAvailabilityCubit,
+    this.offlineDownloadManager,
   });
 
   @override
@@ -913,11 +969,7 @@ class _MoreOptionsSheetContentState extends State<_MoreOptionsSheetContent> {
   List<Widget> _buildPublicOptions(BuildContext context) {
     return switch (widget.entity) {
       SpotifyPlaylistOptionsEntity(:final playlist) => [
-          ListTile(
-            leading: SpotifyIcon.download(size: 24, color: Colors.white),
-            title: const Text('Download', style: TextStyle(color: Colors.white, fontSize: 15)),
-            onTap: () => Navigator.of(context).pop(),
-          ),
+          _buildPlaylistDownloadTile(context, playlist),
           ListTile(
             leading: SpotifyIcon.share(size: 24, color: Colors.white),
             title: const Text('Share', style: TextStyle(color: Colors.white, fontSize: 15)),
@@ -941,7 +993,7 @@ class _MoreOptionsSheetContentState extends State<_MoreOptionsSheetContent> {
             ),
           ],
         ],
-      SpotifyTrackOptionsEntity() => [
+      SpotifyTrackOptionsEntity(:final item) => [
           ListTile(
             leading: SpotifyIcon.addToPlaylist(size: 24, color: Colors.white),
             title: const Text('Add to playlist', style: TextStyle(color: Colors.white, fontSize: 15)),
@@ -952,6 +1004,9 @@ class _MoreOptionsSheetContentState extends State<_MoreOptionsSheetContent> {
             title: const Text('Add to queue', style: TextStyle(color: Colors.white, fontSize: 15)),
             onTap: () => Navigator.of(context).pop(),
           ),
+          if (widget.offlineDownloadManager != null ||
+              widget.offlineAvailabilityCubit != null)
+            _buildTrackDownloadTile(context, item),
           if (widget.onRemoveFromPlaylist case final onRemove?)
             ListTile(
               leading: SpotifyIcon.minusCircle(size: 24, color: Colors.white),
@@ -1006,7 +1061,11 @@ class _MoreOptionsSheetContentState extends State<_MoreOptionsSheetContent> {
             onTap: () => Navigator.of(context).pop(),
           ),
         ],
-      LibraryItemOptionsEntity() => [
+      LibraryItemOptionsEntity(:final item) => [
+          if ((widget.offlineDownloadManager != null ||
+                  widget.offlineAvailabilityCubit != null) &&
+              item.type != 'artist')
+            _buildLibraryItemDownloadTile(context, item),
           ListTile(
             leading: SpotifyIcon.share(size: 24, color: Colors.white),
             title: const Text('Share', style: TextStyle(color: Colors.white, fontSize: 15)),
@@ -1014,6 +1073,275 @@ class _MoreOptionsSheetContentState extends State<_MoreOptionsSheetContent> {
           ),
         ],
     };
+  }
+
+  static bool _isContextDownloadActive(
+    OfflineContextState state, {
+    bool legacyIsDownloaded = false,
+  }) {
+    if (legacyIsDownloaded) return true;
+    return switch (state) {
+      OfflineContextRequested() ||
+      OfflineContextWaiting() ||
+      OfflineContextDownloading() ||
+      OfflineContextDownloaded() =>
+        true,
+      OfflineContextNotDownloaded() || OfflineContextError() => false,
+    };
+  }
+
+  static bool _isItemDownloadActive(
+    OfflineItemState state, {
+    bool legacyIsDownloaded = false,
+  }) {
+    if (legacyIsDownloaded) return true;
+    return switch (state) {
+      OfflineItemDownloaded() ||
+      OfflineItemDownloading() ||
+      OfflineItemWaiting() ||
+      OfflineItemWaitingForRedownload() =>
+        true,
+      OfflineItemNotDownloaded() ||
+      OfflineItemExpired() ||
+      OfflineItemLimitExceeded() ||
+      OfflineItemError() =>
+        false,
+    };
+  }
+
+  Widget _buildPlaylistDownloadTile(
+    BuildContext context,
+    PlaylistEntity playlist,
+  ) {
+    final cubit = widget.offlineAvailabilityCubit;
+    if (cubit == null) {
+      return _buildContextDownloadListTile(
+        context,
+        contextUri: playlist.uri,
+        contextState: playlist.offlineContextState,
+        legacyIsDownloaded: playlist.isDownloaded,
+        trackUris: playlist.items.map((i) => i.uri).toList(growable: false),
+        tileKey: const ValueKey<String>('menu_playlist_download_toggle'),
+      );
+    }
+
+    return BlocSelector<OfflineAvailabilityCubit, OfflineAvailabilityState,
+        OfflineContextState>(
+      bloc: cubit,
+      selector: (s) => resolveOfflineContextState(s, playlist.uri),
+      builder: (context, cubitState) {
+        final effectiveState = cubitState is! OfflineContextNotDownloaded
+            ? cubitState
+            : playlist.offlineContextState;
+        return _buildContextDownloadListTile(
+          context,
+          contextUri: playlist.uri,
+          contextState: effectiveState,
+          legacyIsDownloaded:
+              cubitState is OfflineContextNotDownloaded && playlist.isDownloaded,
+          trackUris: playlist.items.map((i) => i.uri).toList(growable: false),
+          tileKey: const ValueKey<String>('menu_playlist_download_toggle'),
+        );
+      },
+    );
+  }
+
+  Widget _buildLibraryItemDownloadTile(
+    BuildContext context,
+    LibraryItem item,
+  ) {
+    final cubit = widget.offlineAvailabilityCubit;
+    if (cubit == null) {
+      return _buildContextDownloadListTile(
+        context,
+        contextUri: item.uri,
+        contextState: const OfflineContextNotDownloaded(),
+        legacyIsDownloaded: false,
+        trackUris: const <String>[],
+        tileKey: const ValueKey<String>('menu_library_download_toggle'),
+      );
+    }
+
+    return BlocSelector<OfflineAvailabilityCubit, OfflineAvailabilityState,
+        OfflineContextState>(
+      bloc: cubit,
+      selector: (s) => resolveOfflineContextState(s, item.uri),
+      builder: (context, cubitState) {
+        return _buildContextDownloadListTile(
+          context,
+          contextUri: item.uri,
+          contextState: cubitState,
+          legacyIsDownloaded: false,
+          trackUris: const <String>[],
+          tileKey: const ValueKey<String>('menu_library_download_toggle'),
+        );
+      },
+    );
+  }
+
+  Widget _buildContextDownloadListTile(
+    BuildContext context, {
+    required String contextUri,
+    required OfflineContextState contextState,
+    required bool legacyIsDownloaded,
+    required List<String> trackUris,
+    required Key tileKey,
+  }) {
+    final isActive = _isContextDownloadActive(
+      contextState,
+      legacyIsDownloaded: legacyIsDownloaded,
+    );
+
+    return ListTile(
+      key: tileKey,
+      leading: isActive
+          ? OfflineDownloadBadge.context(
+              contextUri: contextUri,
+              fallbackContextState: contextState,
+              legacyIsDownloaded: legacyIsDownloaded,
+              size: 24,
+            )
+          : SpotifyIcon.download(size: 24, color: Colors.white),
+      title: Text(
+        isActive ? 'Remove download' : 'Download',
+        style: const TextStyle(color: Colors.white, fontSize: 15),
+      ),
+      onTap: () => unawaited(
+        _handleContextDownloadTap(
+          context,
+          contextUri: contextUri,
+          isActive: isActive,
+          trackUris: trackUris,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _handleContextDownloadTap(
+    BuildContext context, {
+    required String contextUri,
+    required bool isActive,
+    required List<String> trackUris,
+  }) async {
+    final manager = widget.offlineDownloadManager;
+    if (manager == null) {
+      Navigator.of(context).pop();
+      return;
+    }
+
+    if (isActive) {
+      final confirmed = await OfflineRemoveDownloadDialog.show(context);
+      if (!confirmed || !context.mounted) return;
+      Navigator.of(context).pop();
+      unawaited(manager.removeContextDownload(contextUri));
+      return;
+    }
+
+    Navigator.of(context).pop();
+    if (trackUris.isNotEmpty) {
+      if (widget.playlistRepository case final PlaylistRepositoryImpl repoImpl) {
+        unawaited(() async {
+          try {
+            final cachedUris = await repoImpl.ensurePlaylistCachedForOffline(
+              contextUri,
+            );
+            final effective = trackUris.isNotEmpty ? trackUris : cachedUris;
+            await manager.downloadContext(contextUri, trackUris: effective);
+          } catch (_) {}
+        }());
+      } else {
+        unawaited(manager.downloadContext(contextUri, trackUris: trackUris));
+      }
+      return;
+    }
+
+    if (widget.playlistRepository case final repo?) {
+      unawaited(() async {
+        try {
+          final playlist = await repo.getPlaylist(contextUri);
+          final uris = playlist.items.map((i) => i.uri).toList(growable: false);
+          if (repo is PlaylistRepositoryImpl) {
+            final cachedUris = await repo.ensurePlaylistCachedForOffline(
+              contextUri,
+            );
+            await manager.downloadContext(
+              contextUri,
+              trackUris: uris.isNotEmpty ? uris : cachedUris,
+            );
+          } else {
+            await manager.downloadContext(contextUri, trackUris: uris);
+          }
+        } catch (_) {}
+      }());
+    }
+  }
+
+  Widget _buildTrackDownloadTile(BuildContext context, PlaylistItem item) {
+    final cubit = widget.offlineAvailabilityCubit;
+    if (cubit == null) {
+      return _buildTrackDownloadListTile(
+        context,
+        item: item,
+        itemState: item.offlineItemState,
+        legacyIsDownloaded: item.isDownloaded,
+      );
+    }
+
+    return BlocSelector<OfflineAvailabilityCubit, OfflineAvailabilityState,
+        OfflineItemState>(
+      bloc: cubit,
+      selector: (s) => s.itemStateFor(item.uri),
+      builder: (context, cubitState) {
+        final effectiveState = cubitState is! OfflineItemNotDownloaded
+            ? cubitState
+            : item.offlineItemState;
+        return _buildTrackDownloadListTile(
+          context,
+          item: item,
+          itemState: effectiveState,
+          legacyIsDownloaded:
+              cubitState is OfflineItemNotDownloaded && item.isDownloaded,
+        );
+      },
+    );
+  }
+
+  Widget _buildTrackDownloadListTile(
+    BuildContext context, {
+    required PlaylistItem item,
+    required OfflineItemState itemState,
+    required bool legacyIsDownloaded,
+  }) {
+    final isActive = _isItemDownloadActive(
+      itemState,
+      legacyIsDownloaded: legacyIsDownloaded,
+    );
+
+    return ListTile(
+      key: const ValueKey<String>('menu_track_download_toggle'),
+      leading: isActive
+          ? OfflineDownloadBadge.track(
+              trackUri: item.uri,
+              fallbackItemState: itemState,
+              legacyIsDownloaded: legacyIsDownloaded,
+              size: 24,
+            )
+          : SpotifyIcon.download(size: 24, color: Colors.white),
+      title: Text(
+        isActive ? 'Remove download' : 'Download',
+        style: const TextStyle(color: Colors.white, fontSize: 15),
+      ),
+      onTap: () {
+        Navigator.of(context).pop();
+        final manager = widget.offlineDownloadManager;
+        if (manager == null) return;
+        if (isActive) {
+          unawaited(manager.removeTrackDownload(item.uri));
+        } else {
+          unawaited(manager.downloadTrack(item.uri));
+        }
+      },
+    );
   }
 
   Widget _buildVaultSection(BuildContext context) {

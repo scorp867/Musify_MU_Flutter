@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:musify_mu/core/kodiak/dataloader/data_pool.dart';
 import 'package:musify_mu/core/navigation/spotify_uri_navigator.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_download_badge.dart';
+import 'package:musify_mu/core/offline/presentation/widgets/offline_track_card_fader.dart';
 import 'package:musify_mu/core/widgets/app_network_image.dart';
 import 'package:musify_mu/features/home_feed/data/elements/preview_card_data_element.dart';
 import 'package:musify_mu/features/home_feed/domain/models/spotify_entity.dart';
@@ -171,171 +173,184 @@ class VideoPreviewCard extends StatelessWidget {
     final showArtwork = entity.showArtworkUrl ?? entity.cardImageUrl;
     final durationStr = entity.durationString;
 
-    return GestureDetector(
-      onTap: () => SpotifyUriNavigator.openUri(context, entity.uri),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // 16:9 Video Thumbnail
-          ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: Stack(
-              children: [
-                AspectRatio(
-                  aspectRatio: 16 / 9,
-                  child: videoThumbnail != null && videoThumbnail.isNotEmpty
-                      ? AppNetworkImage(
-                          imageUrl: videoThumbnail,
-                          fit: BoxFit.cover,
-                          memCacheWidth: 560,
-                          memCacheHeight: 315,
-                          errorWidget: (_, _, _) => Container(
+    return OfflineTrackCardFader.track(
+      trackUri: entity.uri,
+      child: GestureDetector(
+        onTap: () => SpotifyUriNavigator.openUri(context, entity.uri),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // 16:9 Video Thumbnail
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: Stack(
+                children: [
+                  AspectRatio(
+                    aspectRatio: 16 / 9,
+                    child: videoThumbnail != null && videoThumbnail.isNotEmpty
+                        ? AppNetworkImage(
+                            imageUrl: videoThumbnail,
+                            fit: BoxFit.cover,
+                            memCacheWidth: 560,
+                            memCacheHeight: 315,
+                            errorWidget: (_, _, _) => Container(
+                              color: const Color(0xFF242424),
+                              child: const Icon(Icons.videocam,
+                                  color: Colors.white24, size: 48),
+                            ),
+                          )
+                        : Container(
                             color: const Color(0xFF242424),
                             child: const Icon(Icons.videocam,
                                 color: Colors.white24, size: 48),
                           ),
-                        )
-                      : Container(
-                          color: const Color(0xFF242424),
-                          child: const Icon(Icons.videocam,
-                              color: Colors.white24, size: 48),
-                        ),
-                ),
-
-                // Duration badge in top-left corner
-                if (durationStr.isNotEmpty)
-                  Positioned(
-                    left: 8,
-                    top: 8,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.75),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Text(
-                        durationStr,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
                   ),
 
-                // Right overlay icons: (+) add, mute, play
-                Positioned(
-                  right: 12,
-                  top: 12,
-                  child: _overlayIcon(Icons.add_circle_outline_rounded),
-                ),
-                Positioned(
-                  right: 12,
-                  top: 54,
-                  child: _overlayIcon(Icons.volume_off_rounded),
-                ),
-                Positioned(
-                  right: 12,
-                  bottom: 12,
-                  child: GestureDetector(
-                    onTap: () => _playWithMetadata(context),
-                    child: Container(
-                      width: 40,
-                      height: 40,
-                      decoration: const BoxDecoration(
-                        color: Colors.white,
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(
-                        Icons.play_arrow_rounded,
-                        color: Colors.black,
-                        size: 26,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 10),
-
-          // Episode info row below the thumbnail
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 2),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // Square show artwork (44x44, 4px corners)
-                if (showArtwork != null && showArtwork.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 10),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(4),
-                      child: AppNetworkImage(
-                        imageUrl: showArtwork,
-                        width: 44,
-                        height: 44,
-                        fit: BoxFit.cover,
-                        memCacheWidth: 88,
-                        memCacheHeight: 88,
-                        errorWidget: (_, _, _) => Container(
-                          width: 44,
-                          height: 44,
-                          color: const Color(0xFF242424),
-                          child: const Icon(Icons.podcasts,
-                              color: Colors.white38, size: 20),
+                  // Duration badge in top-left corner
+                  if (durationStr.isNotEmpty)
+                    Positioned(
+                      left: 8,
+                      top: 8,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.75),
+                          borderRadius: BorderRadius.circular(4),
                         ),
-                      ),
-                    ),
-                  ),
-
-                // Episode Title + Show name
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (title.isNotEmpty)
-                        Text(
-                          title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
+                        child: Text(
+                          durationStr,
                           style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 14,
+                            fontSize: 11,
                             fontWeight: FontWeight.w600,
-                            height: 1.25,
                           ),
                         ),
-                      if (showName.isNotEmpty) ...[
-                        const SizedBox(height: 3),
-                        Text(
-                          showName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: Colors.grey.shade400,
-                            fontSize: 12,
+                      ),
+                    ),
+
+                  // Right overlay icons: (+) add, mute, play
+                  Positioned(
+                    right: 12,
+                    top: 12,
+                    child: _overlayIcon(Icons.add_circle_outline_rounded),
+                  ),
+                  Positioned(
+                    right: 12,
+                    top: 54,
+                    child: _overlayIcon(Icons.volume_off_rounded),
+                  ),
+                  Positioned(
+                    right: 12,
+                    bottom: 12,
+                    child: GestureDetector(
+                      onTap: () => _playWithMetadata(context),
+                      child: Container(
+                        width: 40,
+                        height: 40,
+                        decoration: const BoxDecoration(
+                          color: Colors.white,
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.play_arrow_rounded,
+                          color: Colors.black,
+                          size: 26,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 10),
+
+            // Episode info row below the thumbnail
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // Square show artwork (44x44, 4px corners)
+                  if (showArtwork != null && showArtwork.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 10),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(4),
+                        child: AppNetworkImage(
+                          imageUrl: showArtwork,
+                          width: 44,
+                          height: 44,
+                          fit: BoxFit.cover,
+                          memCacheWidth: 88,
+                          memCacheHeight: 88,
+                          errorWidget: (_, _, _) => Container(
+                            width: 44,
+                            height: 44,
+                            color: const Color(0xFF242424),
+                            child: const Icon(Icons.podcasts,
+                                color: Colors.white38, size: 20),
                           ),
+                        ),
+                      ),
+                    ),
+
+                  // Episode Title + Show name
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (title.isNotEmpty)
+                          Text(
+                            title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              height: 1.25,
+                            ),
+                          ),
+                        const SizedBox(height: 3),
+                        Row(
+                          children: [
+                            OfflineDownloadBadge.track(
+                              trackUri: entity.uri,
+                              padding: const EdgeInsets.only(right: 4),
+                              size: 12,
+                            ),
+                            if (showName.isNotEmpty)
+                              Expanded(
+                                child: Text(
+                                  showName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: Colors.grey.shade400,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                       ],
-                    ],
+                    ),
                   ),
-                ),
 
-                const SizedBox(width: 8),
+                  const SizedBox(width: 8),
 
-                // More options
-                Icon(
-                  Icons.more_vert,
-                  color: Colors.grey.shade400,
-                  size: 20,
-                ),
-              ],
+                  // More options
+                  Icon(
+                    Icons.more_vert,
+                    color: Colors.grey.shade400,
+                    size: 20,
+                  ),
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
