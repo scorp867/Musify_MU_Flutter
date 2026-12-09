@@ -286,6 +286,7 @@ public:
     void set_remote_playback_delegate(IRemotePlaybackDelegate* delegate);
     void apply_remote_mirrored_state(const MirroredRemotePlaybackState& state);
     void clear_remote_mirrored_state();
+    void clear_remote_mirrored_state_async();
     void pause_for_remote_takeover();
 
     /// Dynamic spclient base URL forwarded to owned ContextResolveClient
@@ -483,6 +484,7 @@ private:
     EsperantoResponseError play_as_next_in_queue_actor(
         const uint8_t* payload, size_t len, std::string& out_reason);
     EsperantoResponseError stop_actor(std::string& out_reason);
+    void clear_remote_mirrored_state_actor();
     bool prepare_play_actor(const uint8_t* payload, size_t len);
     EsperantoResponseError play_prepared_actor(
         const uint8_t* payload, size_t len, std::string& out_reason);

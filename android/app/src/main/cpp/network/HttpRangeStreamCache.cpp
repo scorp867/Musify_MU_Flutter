@@ -1159,6 +1159,7 @@ StreamReadResult HttpRangeStreamCache::StreamCore::readFromBlock(
             }
 
             std::vector<std::pair<size_t, std::shared_ptr<InFlightBlock>>> to_launch;
+            CurlTransferPriority launch_tp = CurlTransferPriority::ActiveStream;
             {
                 std::lock_guard<std::mutex> lock(mu);
                 if (isCanceledOrClosed()) {
@@ -1188,6 +1189,7 @@ StreamReadResult HttpRangeStreamCache::StreamCore::readFromBlock(
                     flight->foreground_waiters += 1;
                 } else {
                     const CurlTransferPriority tp = resolveTransferPriority(priority, true);
+                    launch_tp = tp;
                     const bool is_bg_flight = (tp == CurlTransferPriority::BackgroundPrefetch);
                     flight = std::make_shared<InFlightBlock>();
                     flight->expected_size = expected_block_len;
@@ -1216,10 +1218,11 @@ StreamReadResult HttpRangeStreamCache::StreamCore::readFromBlock(
                         in_flight[next_b] = next_fl;
                         to_launch.emplace_back(next_b, std::move(next_fl));
                     }
-                    if (!to_launch.empty()) {
-                        launchSpan(to_launch, caller_seek_epoch, tp);
-                    }
                 }
+            }
+            // Must invoke launchSpan outside `mu`: SpanExecution::start() acquires `core->mu`.
+            if (!to_launch.empty()) {
+                launchSpan(to_launch, caller_seek_epoch, launch_tp);
             }
         }
 

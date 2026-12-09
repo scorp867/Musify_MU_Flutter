@@ -402,6 +402,11 @@ class MusifyFfiBindings {
               'musify_connect_stop',
             )
             .asFunction(),
+        _connectStopAsync = lib
+            .lookup<NativeFunction<Int32 Function(Pointer<Void>, Int64, Int64)>>(
+              'musify_connect_stop_async',
+            )
+            .asFunction(),
         _connectCallAsync = lib
             .lookup<
                 NativeFunction<
@@ -769,6 +774,7 @@ class MusifyFfiBindings {
   final void Function(Pointer<Void>) _connectDestroy;
   final int Function(Pointer<Void>, Pointer<Uint8>, int) _connectStart;
   final void Function(Pointer<Void>) _connectStop;
+  final int Function(Pointer<Void>, int, int) _connectStopAsync;
   final int Function(
     Pointer<Void>,
     int,
@@ -1047,6 +1053,8 @@ class MusifyFfiBindings {
   ) =>
       _connectStart(h, deviceInfoBytes, len);
   void connectStop(Pointer<Void> h) => _connectStop(h);
+  int connectStopAsync(Pointer<Void> h, int requestId, int replyPort) =>
+      _connectStopAsync(h, requestId, replyPort);
   int connectCallAsync(
     Pointer<Void> h,
     int serviceId,

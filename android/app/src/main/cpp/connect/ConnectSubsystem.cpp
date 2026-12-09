@@ -553,7 +553,9 @@ void ConnectSubsystem::stop() {
 
             player_.set_remote_playback_delegate(nullptr);
             player_.remove_player_state_listener(this);
-            player_.clear_remote_mirrored_state();
+            // Queue mirrored-state cleanup asynchronously onto ContextPlayer's FIFO actor
+            // so teardown never blocks the caller if a local audio transition is settling.
+            player_.clear_remote_mirrored_state_async();
 
             if (!was_vault_isolated && was_local_active && !local_id.empty() && has_conn_id) {
                 SetDeviceInactiveRequest inactive_req;
@@ -585,6 +587,8 @@ void ConnectSubsystem::stop() {
                 devices_.remove_cluster_listener(listener_id);
             }
 
+            // Cancel queued PutState/backoff work before joining worker threads.
+            client_.set_outbound_updates_blocked(true);
             dealer_.stop();
             local_device_reporter_.stop();
             state_restore_.stop();

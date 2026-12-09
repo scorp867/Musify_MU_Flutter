@@ -971,6 +971,11 @@ struct NativeConnectBundle {
     std::mutex state_request_mutex;
     spotify::connectstate::esperanto::StateRequest state_request;
 
+    std::mutex stop_worker_mutex;
+    std::thread stop_worker_thread;
+    bool stop_in_progress{false};
+    std::vector<std::pair<int64_t, int64_t>> stop_waiters;
+
     std::atomic<bool> destroyed{false};
     std::atomic<int64_t> state_port{0};
     std::atomic<int64_t> volume_port{0};
@@ -1025,6 +1030,21 @@ void post_string_to_dart_port(int64_t port, const std::string& str) {
             "Dart_PostCObject_DL(string) returned false for port=%lld len=%zu",
             static_cast<long long>(port),
             str.size());
+    }
+}
+
+void post_int64_to_dart_port(int64_t port, int64_t value) {
+    if (port == 0 || Dart_PostCObject_DL == nullptr) {
+        return;
+    }
+    Dart_CObject cobj;
+    cobj.type = Dart_CObject_kInt64;
+    cobj.value.as_int64 = value;
+    if (!Dart_PostCObject_DL(port, &cobj)) {
+        CONNECT_LOGD(
+            "Dart_PostCObject_DL(int64) returned false for port=%lld val=%lld",
+            static_cast<long long>(port),
+            static_cast<long long>(value));
     }
 }
 
@@ -1251,8 +1271,20 @@ MUSIFY_EXPORT void musify_connect_destroy(void* handle) {
         bundle->dodo_listener_id = 0;
     }
 
+    std::thread stop_to_join;
+    {
+        std::lock_guard<std::mutex> lock(bundle->stop_worker_mutex);
+        if (bundle->stop_worker_thread.joinable()) {
+            stop_to_join = std::move(bundle->stop_worker_thread);
+        }
+    }
+    if (stop_to_join.joinable()) {
+        stop_to_join.join();
+    }
+
     bundle->rpc_executor.stop();
     bundle->subsystem.stop();
+
     delete bundle;
 }
 
@@ -1285,6 +1317,58 @@ MUSIFY_EXPORT void musify_connect_stop(void* handle) {
     auto* bundle = static_cast<NativeConnectBundle*>(handle);
     bundle->rpc_executor.stop();
     bundle->subsystem.stop();
+}
+
+MUSIFY_EXPORT int32_t musify_connect_stop_async(
+    void* handle,
+    int64_t request_id,
+    int64_t reply_port) {
+    if (!handle || reply_port == 0) {
+        return -1;
+    }
+    if (Dart_PostCObject_DL == nullptr) {
+        return -2;
+    }
+    auto* bundle = static_cast<NativeConnectBundle*>(handle);
+    if (bundle->destroyed.load(std::memory_order_seq_cst)) {
+        return -3;
+    }
+
+    std::thread finished_prev_stop;
+    {
+        std::lock_guard<std::mutex> lock(bundle->stop_worker_mutex);
+        if (bundle->destroyed.load(std::memory_order_seq_cst)) {
+            return -3;
+        }
+        bundle->stop_waiters.emplace_back(request_id, reply_port);
+        if (bundle->stop_in_progress) {
+            return 0;
+        }
+        if (bundle->stop_worker_thread.joinable()) {
+            finished_prev_stop = std::move(bundle->stop_worker_thread);
+        }
+        bundle->stop_in_progress = true;
+        bundle->stop_worker_thread = std::thread([bundle]() {
+            bundle->rpc_executor.stop();
+            bundle->subsystem.stop();
+
+            std::vector<std::pair<int64_t, int64_t>> waiters;
+            {
+                std::lock_guard<std::mutex> lock(bundle->stop_worker_mutex);
+                waiters.swap(bundle->stop_waiters);
+                bundle->stop_in_progress = false;
+            }
+            if (!bundle->destroyed.load(std::memory_order_seq_cst)) {
+                for (const auto& [req_id, port] : waiters) {
+                    post_int64_to_dart_port(port, req_id);
+                }
+            }
+        });
+    }
+    if (finished_prev_stop.joinable()) {
+        finished_prev_stop.join();
+    }
+    return 0;
 }
 
 MUSIFY_EXPORT int32_t musify_connect_call_async(

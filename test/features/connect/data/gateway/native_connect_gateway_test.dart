@@ -57,6 +57,7 @@ final class _GatewayFakeFfiBindings extends Fake implements MusifyFfiBindings {
 
   int nextEnqueueCode = 0;
   void Function(_RecordedAsyncEnqueue call)? onAsyncEnqueued;
+  void Function(int requestId)? onStopAsyncEnqueued;
 
   _GatewayFakeFfiBindings(this.expectedHandle);
 
@@ -93,6 +94,15 @@ final class _GatewayFakeFfiBindings extends Fake implements MusifyFfiBindings {
   void connectStop(Pointer<Void> h) {
     expect(h, equals(expectedHandle));
     stopCalls += 1;
+  }
+
+  @override
+  int connectStopAsync(Pointer<Void> h, int requestId, int replyPort) {
+    expect(h, equals(expectedHandle));
+    expect(replyPort, isNonZero);
+    stopCalls += 1;
+    onStopAsyncEnqueued?.call(requestId);
+    return 0;
   }
 
   @override
@@ -424,7 +434,12 @@ void main() {
       await volSub.cancel();
       await diagSub.cancel();
 
-      gateway.stop();
+      ffi.onStopAsyncEnqueued = (requestId) {
+        scheduleMicrotask(() {
+          gateway.stopReplySendPort.send(requestId);
+        });
+      };
+      await gateway.stop();
       expect(ffi.stopCalls, equals(1));
 
       gateway.dispose();

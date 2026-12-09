@@ -56,25 +56,19 @@ class PlaylistTrackTile extends StatelessWidget {
       PlaylistItemType.track => _buildTrackTile(context),
     };
 
-    final Widget fadedTile = item.itemType == PlaylistItemType.show
-        ? OfflineTrackCardFader.context(
-            contextUri: item.uri,
-            legacyIsDownloaded: item.isDownloaded,
-            isPlayable: item.isPlayable,
-            child: tileContent,
-          )
-        : OfflineTrackCardFader.track(
-            trackUri: item.uri,
-            fallbackPlayability: item.offlinePlayability,
-            fallbackItemState: item.offlineItemState,
-            legacyIsDownloaded: item.isDownloaded,
-            isPlayable: item.isPlayable,
-            child: tileContent,
-          );
-
-    return SpotifySwipeToQueue(
+    final Widget swipeableContent = SpotifySwipeToQueue(
       onSwipeToQueue: onSwipeToQueue,
-      child: fadedTile,
+      child: tileContent,
+    );
+
+    return OfflineTrackCardFader.track(
+      trackUri: item.uri,
+      fallbackPlayability: item.offlinePlayability,
+      fallbackItemState: item.offlineItemState,
+      legacyIsDownloaded: item.isDownloaded,
+      isPlayable: item.isPlayable,
+      isAlwaysOfflineAvailable: item.itemType == PlaylistItemType.show,
+      child: swipeableContent,
     );
   }
 

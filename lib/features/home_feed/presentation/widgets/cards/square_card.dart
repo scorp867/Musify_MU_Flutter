@@ -108,10 +108,7 @@ class SquareCard extends StatelessWidget {
         child: card,
       );
     }
-    return OfflineTrackCardFader.context(
-      contextUri: item.uri,
-      child: card,
-    );
+    return card;
   }
 
   Widget _placeholder() {

@@ -320,10 +320,7 @@ class _PreviewCardState extends State<PreviewCard> {
         child: card,
       );
     }
-    return OfflineTrackCardFader.context(
-      contextUri: widget.item.uri,
-      child: card,
-    );
+    return card;
   }
 
   String _buildMiddleText() {

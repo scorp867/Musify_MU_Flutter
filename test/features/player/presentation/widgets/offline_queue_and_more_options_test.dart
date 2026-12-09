@@ -162,6 +162,10 @@ void main() {
           ),
         );
 
+        var uncachedTapped = 0;
+        var downloadedTapped = 0;
+        var localTapped = 0;
+
         await tester.pumpWidget(
           MultiBlocProvider(
             providers: [
@@ -178,7 +182,7 @@ void main() {
                       artist: 'Artist 1',
                       index: 0,
                       trackUri: uncachedUri,
-                      onTap: () {},
+                      onTap: () => uncachedTapped++,
                       onRemove: () {},
                       onAddToQueue: () {},
                     ),
@@ -188,7 +192,7 @@ void main() {
                       artist: 'Artist 2',
                       index: 1,
                       trackUri: downloadedUri,
-                      onTap: () {},
+                      onTap: () => downloadedTapped++,
                       onRemove: () {},
                       onAddToQueue: () {},
                     ),
@@ -199,7 +203,7 @@ void main() {
                       index: 2,
                       trackUri: 'file:///vault/local.mp3',
                       isLocalOrVault: true,
-                      onTap: () {},
+                      onTap: () => localTapped++,
                       onRemove: () {},
                       onAddToQueue: () {},
                     ),
@@ -226,6 +230,13 @@ void main() {
           find.byKey(const ValueKey<String>('offline_badge_downloaded')),
           findsOneWidget,
         );
+
+        await tester.tap(find.text('Uncached Queue Track'), warnIfMissed: false);
+        expect(uncachedTapped, equals(0));
+        await tester.tap(find.text('Downloaded Queue Track'));
+        expect(downloadedTapped, equals(1));
+        await tester.tap(find.text('Local Vault Track'));
+        expect(localTapped, equals(1));
       },
     );
 

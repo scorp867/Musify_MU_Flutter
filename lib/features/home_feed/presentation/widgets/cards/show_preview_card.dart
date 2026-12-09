@@ -4,7 +4,6 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:musify_mu/core/color/color_extraction_service.dart';
 import 'package:musify_mu/core/navigation/spotify_uri_navigator.dart';
 import 'package:musify_mu/core/offline/presentation/widgets/offline_download_badge.dart';
-import 'package:musify_mu/core/offline/presentation/widgets/offline_track_card_fader.dart';
 import 'package:musify_mu/core/widgets/app_network_image.dart';
 import 'package:musify_mu/features/home_feed/domain/models/spotify_entity.dart';
 import 'package:musify_mu/features/home_feed/presentation/extensions/spotify_entity_presentation.dart';
@@ -178,44 +177,33 @@ class _ShowPreviewCardState extends State<ShowPreviewCard> {
 
     final bgColor = _cardBackgroundColor();
 
-    return OfflineTrackCardFader.context(
-      contextUri: widget.item.uri,
-      child: GestureDetector(
-        onTap: () => SpotifyUriNavigator.openUri(context, widget.item.uri),
-        child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: bgColor,
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: SizedBox(
-                      width: 88,
-                      height: 88,
-                      child: artworkUrl != null && artworkUrl.isNotEmpty
-                          ? AppNetworkImage(
-                              imageUrl: artworkUrl,
-                              fit: BoxFit.cover,
-                              memCacheWidth: 176,
-                              memCacheHeight: 176,
-                              errorWidget: (_, _, _) => Container(
-                                color: const Color(0xFF333333),
-                                child: const Icon(
-                                  Icons.podcasts,
-                                  color: Colors.white24,
-                                  size: 36,
-                                ),
-                              ),
-                            )
-                          : Container(
+    return GestureDetector(
+      onTap: () => SpotifyUriNavigator.openUri(context, widget.item.uri),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: bgColor,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: SizedBox(
+                    width: 88,
+                    height: 88,
+                    child: artworkUrl != null && artworkUrl.isNotEmpty
+                        ? AppNetworkImage(
+                            imageUrl: artworkUrl,
+                            fit: BoxFit.cover,
+                            memCacheWidth: 176,
+                            memCacheHeight: 176,
+                            errorWidget: (_, _, _) => Container(
                               color: const Color(0xFF333333),
                               child: const Icon(
                                 Icons.podcasts,
@@ -223,8 +211,17 @@ class _ShowPreviewCardState extends State<ShowPreviewCard> {
                                 size: 36,
                               ),
                             ),
-                    ),
+                          )
+                        : Container(
+                            color: const Color(0xFF333333),
+                            child: const Icon(
+                              Icons.podcasts,
+                              color: Colors.white24,
+                              size: 36,
+                            ),
+                          ),
                   ),
+                ),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
@@ -360,7 +357,6 @@ class _ShowPreviewCardState extends State<ShowPreviewCard> {
             ],
           ),
         ),
-      ),
     );
   }
 }

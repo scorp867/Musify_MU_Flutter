@@ -301,6 +301,11 @@ final class NativeConnectGateway implements ConnectNativeGateway {
   final StreamController<String> _diagnosticController =
       StreamController<String>.broadcast();
 
+  final ReceivePort _stopReplyPort = ReceivePort('musify_connect_stop_reply');
+  StreamSubscription<Object?>? _stopReplySub;
+  final Map<int, Completer<void>> _pendingStops = <int, Completer<void>>{};
+  int _nextStopRequestId = 1;
+
   bool _localVolumePortBound = false;
   bool _diagnosticPortBound = false;
   bool _disposed = false;
@@ -455,6 +460,9 @@ final class NativeConnectGateway implements ConnectNativeGateway {
   @visibleForTesting
   SendPort get rpcReplySendPort => _rpcDispatcher.replySendPort;
 
+  @visibleForTesting
+  SendPort get stopReplySendPort => _stopReplyPort.sendPort;
+
   void _ensureAlive(String operation) {
     if (_disposed || !_isHandleAlive()) {
       throw StateError(
@@ -503,10 +511,41 @@ final class NativeConnectGateway implements ConnectNativeGateway {
     }
   }
 
+  void _onStopReply(Object? data) {
+    if (_disposed) return;
+    if (data is int) {
+      final completer = _pendingStops.remove(data);
+      if (completer != null && !completer.isCompleted) {
+        completer.complete();
+      }
+    }
+  }
+
   @override
-  void stop() {
+  Future<void> stop() {
     _ensureAlive('stop');
-    _ffi.connectStop(_connectHandle);
+    _stopReplySub ??= _stopReplyPort.listen(_onStopReply);
+    final requestId = _nextStopRequestId;
+    _nextStopRequestId += 1;
+    final completer = Completer<void>();
+    _pendingStops[requestId] = completer;
+
+    final enqueueCode = _ffi.connectStopAsync(
+      _connectHandle,
+      requestId,
+      _stopReplyPort.sendPort.nativePort,
+    );
+    if (enqueueCode != 0) {
+      _pendingStops.remove(requestId);
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StateError(
+            'musify_connect_stop_async failed (code=$enqueueCode)',
+          ),
+        );
+      }
+    }
+    return completer.future;
   }
 
   @override
@@ -630,6 +669,21 @@ final class NativeConnectGateway implements ConnectNativeGateway {
     }
 
     _rpcDispatcher.dispose();
+
+    final pendingStops = List<Completer<void>>.of(_pendingStops.values);
+    _pendingStops.clear();
+    for (final completer in pendingStops) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StateError('NativeConnectGateway disposed during stop()'),
+        );
+      }
+    }
+    if (_stopReplySub case final sub?) {
+      _stopReplySub = null;
+      unawaited(sub.cancel());
+    }
+    _stopReplyPort.close();
 
     if (_diagnosticSub case final sub?) {
       _diagnosticSub = null;

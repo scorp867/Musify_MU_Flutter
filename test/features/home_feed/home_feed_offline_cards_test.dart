@@ -98,7 +98,7 @@ final class _FakeDataPool extends Fake implements DataPool {
 void main() {
   group('HomeFeed Offline Track & Episode Cards', () {
     testWidgets(
-      'EpisodeListSection, SquareCard, and QuickGridSection fade uncached items offline, show badge on downloaded items, and restore on online',
+      'EpisodeListSection, SquareCard, and QuickGridSection fade uncached tracks offline, keep playlist cards opaque, show badge on downloaded items, and restore on online',
       (tester) async {
         final monitor = _FakeNetworkMonitorService(NetworkStatus.offline);
         final networkBloc = NetworkStatusBloc(monitorService: monitor);
@@ -115,6 +115,7 @@ void main() {
         const downloadedEpisodeUri = 'spotify:episode:ep_dl_1';
         const uncachedTrackUri = 'spotify:track:hf_uncached_1';
         const cachedTrackUri = 'spotify:track:hf_cached_1';
+        const uncachedPlaylistUri = 'spotify:playlist:hf_uncached_pl_1';
 
         offlineRepo.emitSnapshot(
           OfflineAvailabilitySnapshot(
@@ -169,6 +170,16 @@ void main() {
             ),
           },
         );
+        final uncachedPlaylist = SpotifyEntity(
+          uri: uncachedPlaylistUri,
+          type: ContentType.playlist,
+          traits: <String, Trait>{
+            'SimpleCardTrait': const SimpleCardTrait(
+              title: 'Uncached Home Playlist',
+              subtitle: 'Curated Mix',
+            ),
+          },
+        );
 
         await tester.pumpWidget(
           RepositoryProvider<DataPool>.value(
@@ -193,6 +204,7 @@ void main() {
                         title: 'Shortcuts',
                         items: <SpotifyEntity>[cachedTrack],
                       ),
+                      SquareCard(item: uncachedPlaylist),
                     ],
                   ),
                 ),
@@ -215,6 +227,26 @@ void main() {
         expect(opacityAncestor('Downloaded Episode').opacity, equals(1.0));
         expect(opacityAncestor('Uncached Square Track').opacity, equals(0.35));
         expect(opacityAncestor('Cached Quick Track').opacity, equals(1.0));
+
+        // Playlist / carousel cards remain unfaded and tappable offline
+        expect(
+          find.ancestor(
+            of: find.text('Uncached Home Playlist'),
+            matching: find.byWidgetPredicate(
+              (w) => w is Opacity && w.opacity < 1.0,
+            ),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.ancestor(
+            of: find.text('Uncached Home Playlist'),
+            matching: find.byWidgetPredicate(
+              (w) => w is AbsorbPointer && w.absorbing,
+            ),
+          ),
+          findsNothing,
+        );
 
         // Only explicitly downloaded episode displays the downloaded badge
         expect(

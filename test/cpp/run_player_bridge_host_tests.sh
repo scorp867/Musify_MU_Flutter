@@ -33,6 +33,7 @@ TCPP="${WORK}/cpp"
 OBJS="${WORK}/objs"
 mkdir -p "$TCPP" "$OBJS"
 cp -a "$CPP_SRC/." "$TCPP/"
+cp -a "$CPP_SRC/." "${WORK}/cpp_range/"
 
 # Overlay contract headers (or real peer headers if provided via --ae-dir / --nc-dir).
 if [[ -n "$AE_DIR" ]]; then
@@ -83,6 +84,13 @@ OFFLINE_SRCS=(
   "${SCRIPT_DIR}/player_bridge_host_tests.cpp"
 )
 
+RANGE_CPP="${WORK}/cpp_range"
+RANGE_SRCS=(
+  "${RANGE_CPP}/network/HttpRangeStreamCache.cpp"
+  "${RANGE_CPP}/cache/DiskCache.cpp"
+  "${SCRIPT_DIR}/range_cache_host_tests.cpp"
+)
+
 JOBS="$(nproc 2>/dev/null || echo 4)"
 if [[ "$JOBS" -gt 6 ]]; then JOBS=6; fi
 
@@ -92,7 +100,8 @@ build_and_run() {
   local run_prefix="$3"
   local odir="${OBJS}/${tag}"
   local odir_off="${OBJS}/${tag}_offline"
-  mkdir -p "$odir" "$odir_off"
+  local odir_range="${OBJS}/${tag}_range"
+  mkdir -p "$odir" "$odir_off" "$odir_range"
   export PB_CXXFLAGS="-std=c++20 ${flags} -Wall -Wextra -Werror -fno-exceptions -pthread -I${SCRIPT_DIR}/contract_sys -I${SCRIPT_DIR} -I${TCPP}"
   echo "=== Building ${tag} (-j${JOBS}) ==="
   for s in "${SRCS[@]}"; do
@@ -110,6 +119,15 @@ build_and_run() {
   g++ -std=c++20 ${flags} -pthread "${odir_off}"/*.o -o "${WORK}/offline_tests_${tag}"
   echo "=== Running ${tag}_offline ==="
   eval "${run_prefix} \"${WORK}/offline_tests_${tag}\""
+
+  export PB_RANGE_CXXFLAGS="-std=c++20 ${flags} -Wall -Wextra -Werror -fno-exceptions -pthread -I${SCRIPT_DIR}/contract_sys -I${RANGE_CPP}"
+  echo "=== Building ${tag}_range (-j${JOBS}) ==="
+  for s in "${RANGE_SRCS[@]}"; do
+    printf '%s\0%s/%s.o\0' "$s" "$odir_range" "$(basename "$s")"
+  done | xargs -0 -n2 -P"$JOBS" bash -c 'g++ $PB_RANGE_CXXFLAGS -c "$1" -o "$2"' _
+  g++ -std=c++20 ${flags} -pthread "${odir_range}"/*.o -o "${WORK}/range_tests_${tag}"
+  echo "=== Running ${tag}_range ==="
+  eval "${run_prefix} \"${WORK}/range_tests_${tag}\""
 }
 
 if [[ "$RUN_RELEASE" -eq 1 ]]; then

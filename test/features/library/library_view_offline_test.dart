@@ -113,7 +113,7 @@ final class _FakeOfflineRepository extends Fake
 void main() {
   group('LibraryView Offline Badges, Dimming, and Banner', () {
     testWidgets(
-      'displays collection download badges, dims uncached collections when offline, and renders LibraryDownloadProgressBanner while syncing',
+      'displays collection download badges, keeps uncached collections opaque and interactive offline, and renders LibraryDownloadProgressBanner while syncing',
       (tester) async {
         final monitor = _FakeNetworkMonitorService(NetworkStatus.offline);
         final networkBloc = NetworkStatusBloc(monitorService: monitor);
@@ -213,19 +213,34 @@ void main() {
           findsOneWidget,
         );
 
-        // Uncached collection dimmed to 0.35 while downloaded collection is 1.0
-        final downloadedTileFinder = find.ancestor(
-          of: find.text('Downloaded Playlist'),
-          matching: find.byType(Opacity),
+        // Collections remain opaque (no OfflineTrackCardFader dimming) so users can still open them offline
+        expect(
+          find.ancestor(
+            of: find.text('Downloaded Playlist'),
+            matching: find.byWidgetPredicate(
+              (w) => w is Opacity && w.opacity < 1.0,
+            ),
+          ),
+          findsNothing,
         );
-        final uncachedTileFinder = find.ancestor(
+        expect(
+          find.ancestor(
+            of: find.text('Uncached Playlist'),
+            matching: find.byWidgetPredicate(
+              (w) => w is Opacity && w.opacity < 1.0,
+            ),
+          ),
+          findsNothing,
+        );
+        final uncachedAbsorb = find.ancestor(
           of: find.text('Uncached Playlist'),
-          matching: find.byType(Opacity),
+          matching: find.byWidgetPredicate(
+            (w) => w is AbsorbPointer && w.absorbing,
+          ),
         );
-        expect(tester.widget<Opacity>(downloadedTileFinder.first).opacity, 1.0);
-        expect(tester.widget<Opacity>(uncachedTileFinder.first).opacity, 0.35);
+        expect(uncachedAbsorb, findsNothing);
 
-        // When total progress finishes & network returns online -> banner hides, opacity restores
+        // When total progress finishes & network returns online -> banner hides
         offlineRepo.emitSnapshot(OfflineAvailabilitySnapshot.empty);
         monitor.emitStatus(NetworkStatus.online);
         await tester.pump();
@@ -235,7 +250,6 @@ void main() {
           find.byKey(const ValueKey<String>('library_download_progress_banner')),
           findsNothing,
         );
-        expect(tester.widget<Opacity>(uncachedTileFinder.first).opacity, 1.0);
       },
     );
   });

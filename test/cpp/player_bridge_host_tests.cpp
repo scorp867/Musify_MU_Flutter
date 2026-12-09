@@ -1909,6 +1909,39 @@ void test_offline_reconnect_and_resume_regressions() {
     std::cout << "[PASS] test_offline_reconnect_and_resume_regressions\n";
 }
 
+void test_context_player_mirrored_state_async_clear_and_stop_ordering() {
+    TestEnv env;
+    auto core = std::make_shared<CoreAudioTrackPlayer>(&env.engine, env.streamer, env.tip);
+    auto atp = std::make_shared<AudioTrackPlayer>(core, env.tip);
+    auto router = std::make_shared<RoutingTrackPlayer>(
+        std::vector<std::shared_ptr<TrackPlayer>>{atp},
+        nullptr);
+
+    auto cpi = std::make_unique<ContextPlayerImpl>(router, &env.tip);
+    std::atomic<int> state_emits{0};
+    cpi->set_state_changed_callback([&](const uint8_t*, size_t) { state_emits++; });
+
+    MirroredRemotePlaybackState remote;
+    remote.active_device_id = "remote_speaker_1";
+    remote.context_uri = "spotify:playlist:remote1";
+    remote.playback_id = "pb_remote_1";
+    remote.is_playing = true;
+    remote.is_paused = false;
+    cpi->apply_remote_mirrored_state(remote);
+    TEST_CHECK(cpi->playback_origin() == PlaybackOrigin::kRemoteMirrored);
+
+    const int before_clear = state_emits.load();
+    cpi->clear_remote_mirrored_state_async();
+    // Queueing stop() on the FIFO actor right after clear_remote_mirrored_state_async()
+    // must transition back to kLocal and complete cleanly without blocking.
+    TEST_CHECK(cpi->stop() == true);
+    TEST_CHECK(cpi->playback_origin() == PlaybackOrigin::kLocal);
+    TEST_CHECK(state_emits.load() > before_clear);
+
+    cpi.reset();
+    std::cout << "[PASS] test_context_player_mirrored_state_async_clear_and_stop_ordering\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1921,6 +1954,7 @@ int main() {
     test_cpp_verifier_regression_fixes();
     test_audio_quality_policy_and_offline_track_info_persistence();
     test_offline_reconnect_and_resume_regressions();
+    test_context_player_mirrored_state_async_clear_and_stop_ordering();
     std::cout << "[ALL_HOST_TESTS_PASSED]\n";
     return 0;
 }

@@ -567,7 +567,7 @@ final class ConnectSessionCoordinator with WidgetsBindingObserver {
       // Step 7: Push initial OS network availability and initial OS volume.
       final initialConnectivity = await _connectivity.checkConnectivity();
       if (_isStale(epoch)) {
-        _safeStopNativeGateway();
+        await _safeStopNativeGateway();
         return;
       }
       final initialOnline = isOnlineConnectivity(initialConnectivity);
@@ -576,7 +576,7 @@ final class ConnectSessionCoordinator with WidgetsBindingObserver {
 
       final initialVolumeSnapshot = await _readInitialVolumeForBoot(env);
       if (_isStale(epoch)) {
-        _safeStopNativeGateway();
+        await _safeStopNativeGateway();
         return;
       }
       final initialVolSteps = initialVolumeSnapshot.steps > 0
@@ -763,7 +763,7 @@ final class ConnectSessionCoordinator with WidgetsBindingObserver {
       );
     }
 
-    _safeStopNativeGateway();
+    await _safeStopNativeGateway();
 
     try {
       await _playbackSessionBridge.clearNativeAuthSession();
@@ -1056,9 +1056,9 @@ final class ConnectSessionCoordinator with WidgetsBindingObserver {
     return DeviceInfoPayloadBuilder.defaultLicense;
   }
 
-  void _safeStopNativeGateway() {
+  Future<void> _safeStopNativeGateway() async {
     try {
-      _nativeGateway.stop();
+      await _nativeGateway.stop();
     } on Object catch (error, stackTrace) {
       dev.log(
         'ConnectSessionCoordinator: nativeGateway.stop threw: $error',

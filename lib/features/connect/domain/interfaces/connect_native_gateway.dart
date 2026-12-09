@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:equatable/equatable.dart';
@@ -172,8 +173,12 @@ abstract class ConnectNativeGateway {
   /// - `-3`: missing mandatory `DeviceInfo` fields (`device_id`, `name`, or `client_id`)
   int start(Uint8List deviceInfoBytes);
 
-  /// Idempotently stops the native `ConnectSubsystem` (`musify_connect_stop`).
-  void stop();
+  /// Idempotently stops the native `ConnectSubsystem`.
+  ///
+  /// Implementations should execute native teardown asynchronously off the UI
+  /// isolate (`musify_connect_stop_async`) while allowing callers to await
+  /// completion before restarting Connect or clearing user state.
+  FutureOr<void> stop();
 
   /// Updates dynamic APResolve `spclient` and `dealer` endpoints
   /// (`musify_connect_set_endpoints`).

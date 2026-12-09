@@ -220,7 +220,7 @@ void main() {
 
   group('OfflineTrackCardFader', () {
     testWidgets(
-      'fades only uncached tracks when NetworkStatus.offline, keeps cachedComplete & downloaded at 1.0, keeps taps active, and restores on online',
+      'fades only uncached tracks when NetworkStatus.offline, disables taps on faded cards, keeps cachedComplete & downloaded at 1.0 and interactive, and restores on online',
       (tester) async {
         final monitor = _FakeNetworkMonitorService(NetworkStatus.online);
         final networkBloc = NetworkStatusBloc(monitorService: monitor);
@@ -315,15 +315,17 @@ void main() {
         expect(opacityOf('fader_downloaded').opacity, equals(1.0));
         expect(opacityOf('fader_local').opacity, equals(1.0));
 
-        // Taps on faded card remain active (WaitForOnline flow)
-        await tester.tap(find.text('Uncached Track'));
-        expect(uncachedTapped, equals(1));
+        // Taps on faded card are absorbed while offline
+        await tester.tap(find.text('Uncached Track'), warnIfMissed: false);
+        expect(uncachedTapped, equals(0));
 
-        // Network restored / online: restores 1.0 immediately
+        // Network restored / online: restores 1.0 immediately and becomes tappable again
         monitor.emitStatus(NetworkStatus.online);
         await tester.pump();
         await tester.pump();
         expect(opacityOf('fader_uncached').opacity, equals(1.0));
+        await tester.tap(find.text('Uncached Track'));
+        expect(uncachedTapped, equals(1));
       },
     );
 

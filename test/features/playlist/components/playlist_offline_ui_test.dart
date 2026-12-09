@@ -215,6 +215,10 @@ void main() {
         );
 
         var uncachedTapped = 0;
+        var uncachedMoreTapped = 0;
+        var uncachedSwiped = 0;
+        var cachedTapped = 0;
+        var downloadedTapped = 0;
 
         await tester.pumpWidget(
           MultiBlocProvider(
@@ -232,14 +236,15 @@ void main() {
                       isActiveTrack: false,
                       isPlaying: false,
                       onTap: () => uncachedTapped++,
-                      onMoreTapped: () {},
+                      onMoreTapped: () => uncachedMoreTapped++,
+                      onSwipeToQueue: () => uncachedSwiped++,
                     ),
                     PlaylistTrackTile(
                       key: const ValueKey<String>('tile_cached'),
                       item: cachedItem,
                       isActiveTrack: false,
                       isPlaying: false,
-                      onTap: () {},
+                      onTap: () => cachedTapped++,
                       onMoreTapped: () {},
                     ),
                     PlaylistTrackTile(
@@ -247,7 +252,7 @@ void main() {
                       item: downloadedItem,
                       isActiveTrack: false,
                       isPlaying: false,
-                      onTap: () {},
+                      onTap: () => downloadedTapped++,
                       onMoreTapped: () {},
                     ),
                   ],
@@ -280,15 +285,31 @@ void main() {
           findsOneWidget,
         );
 
-        // Tap handler remains active on faded card
-        await tester.tap(find.text('Uncached Song'));
-        expect(uncachedTapped, equals(1));
+        // Taps, more-button, and swipe-to-queue on faded offline track are absorbed,
+        // while cachedComplete and downloaded tracks remain tappable offline.
+        await tester.tap(find.text('Uncached Song'), warnIfMissed: false);
+        expect(uncachedTapped, equals(0));
+        expect(uncachedMoreTapped, equals(0));
+        await tester.drag(
+          find.byKey(const ValueKey<String>('tile_uncached')),
+          const Offset(240, 0),
+          warnIfMissed: false,
+        );
+        await tester.pumpAndSettle();
+        expect(uncachedSwiped, equals(0));
 
-        // Network returns online -> opacity restores immediately
+        await tester.tap(find.text('Cached Song'));
+        expect(cachedTapped, equals(1));
+        await tester.tap(find.text('Downloaded Song'));
+        expect(downloadedTapped, equals(1));
+
+        // Network returns online -> opacity restores immediately and becomes tappable
         monitor.emitStatus(NetworkStatus.online);
         await tester.pump();
         await tester.pump();
         expect(tileOpacity('tile_uncached').opacity, equals(1.0));
+        await tester.tap(find.text('Uncached Song'));
+        expect(uncachedTapped, equals(1));
       },
     );
 

@@ -165,9 +165,6 @@ class PlayLinkSection extends StatelessWidget {
         child: card,
       );
     }
-    return OfflineTrackCardFader.context(
-      contextUri: item.uri,
-      child: card,
-    );
+    return card;
   }
 }

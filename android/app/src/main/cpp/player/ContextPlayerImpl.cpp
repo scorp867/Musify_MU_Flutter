@@ -4291,35 +4291,49 @@ void ContextPlayerImpl::apply_remote_mirrored_state(const MirroredRemotePlayback
     });
 }
 
+void ContextPlayerImpl::clear_remote_mirrored_state_actor() {
+    StateChangedCallback sc_cb;
+    QueueChangedCallback qc_cb;
+    std::vector<uint8_t> sc_bytes;
+    std::vector<uint8_t> qc_bytes;
+    bool was_mirrored = false;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (origin_ != PlaybackOrigin::kRemoteMirrored) {
+            return;
+        }
+        was_mirrored = true;
+        origin_ = PlaybackOrigin::kLocal;
+        mirrored_state_ = MirroredRemotePlaybackState{};
+        emit_state_locked(false);
+        emit_queue_locked();
+        sc_cb = state_changed_callback_;
+        qc_cb = queue_changed_callback_;
+        sc_bytes = cached_state_bytes_;
+        qc_bytes = cached_queue_bytes_;
+    }
+
+    if (was_mirrored) {
+        PLAYER_REMOTE_LOGI("Cleared remote mirrored playback state -> origin=kLocal");
+        if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
+        if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
+    }
+}
+
 void ContextPlayerImpl::clear_remote_mirrored_state() {
     run_on_actor_sync([this]() {
-        StateChangedCallback sc_cb;
-        QueueChangedCallback qc_cb;
-        std::vector<uint8_t> sc_bytes;
-        std::vector<uint8_t> qc_bytes;
-        bool was_mirrored = false;
+        clear_remote_mirrored_state_actor();
+    });
+}
 
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (origin_ != PlaybackOrigin::kRemoteMirrored) {
-                return;
-            }
-            was_mirrored = true;
-            origin_ = PlaybackOrigin::kLocal;
-            mirrored_state_ = MirroredRemotePlaybackState{};
-            emit_state_locked(false);
-            emit_queue_locked();
-            sc_cb = state_changed_callback_;
-            qc_cb = queue_changed_callback_;
-            sc_bytes = cached_state_bytes_;
-            qc_bytes = cached_queue_bytes_;
-        }
-
-        if (was_mirrored) {
-            PLAYER_REMOTE_LOGI("Cleared remote mirrored playback state -> origin=kLocal");
-            if (sc_cb && !sc_bytes.empty()) sc_cb(sc_bytes.data(), sc_bytes.size());
-            if (qc_cb && !qc_bytes.empty()) qc_cb(qc_bytes.data(), qc_bytes.size());
-        }
+void ContextPlayerImpl::clear_remote_mirrored_state_async() {
+    if (std::this_thread::get_id() == actor_thread_id_.load(std::memory_order_acquire)) {
+        clear_remote_mirrored_state_actor();
+        return;
+    }
+    post_actor_task([this]() {
+        clear_remote_mirrored_state_actor();
     });
 }
 

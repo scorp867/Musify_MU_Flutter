@@ -129,10 +129,7 @@ class _QuickGridTile extends StatelessWidget {
         child: tile,
       );
     }
-    return OfflineTrackCardFader.context(
-      contextUri: item.uri,
-      child: tile,
-    );
+    return tile;
   }
 
   Widget _placeholder() {
