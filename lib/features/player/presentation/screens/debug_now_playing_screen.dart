@@ -8,7 +8,6 @@ import 'package:musify_mu/features/player/presentation/widgets/sections/about_ar
 import 'package:musify_mu/features/player/presentation/widgets/sections/credits_card.dart';
 import 'package:musify_mu/features/player/presentation/widgets/sections/events_card.dart';
 import 'package:musify_mu/features/player/presentation/widgets/sections/lyrics_card.dart';
-import 'package:musify_mu/features/player/presentation/widgets/sections/lyrics_color_parser.dart';
 import 'package:musify_mu/features/player/presentation/widgets/sections/merch_card.dart';
 
 /// Debug screen for testing the NowPlaying scroll cards + lyrics pipeline
@@ -199,27 +198,16 @@ class _DebugNowPlayingScreenState extends State<DebugNowPlayingScreen> {
         if (lyrics != null) ...[
           _statusRow(
             'Lyrics lines',
-            lyrics.hasLyrics()
-                ? '${lyrics.lyrics.lines.length} lines'
-                : 'no lyrics payload',
+            '${lyrics.lines.length} lines (${lyrics.isSynced ? 'synced' : 'unsynced'})',
           ),
           _statusRow(
             'Colors',
-            lyrics.hasColors() ? 'has colors' : 'no colors',
+            lyrics.metadata.colorScheme != null ? 'has colors' : 'no colors',
           ),
-          if (lyrics.hasColors()) ...[
-            _colorSwatch(
-              'Background',
-              parseProtoColor(lyrics.colors.background),
-            ),
-            _colorSwatch(
-              'Text',
-              parseProtoColor(lyrics.colors.text),
-            ),
-            _colorSwatch(
-              'Highlight',
-              parseProtoColor(lyrics.colors.highlightText),
-            ),
+          if (lyrics.metadata.colorScheme case final scheme?) ...[
+            _colorSwatch('Background', scheme.background),
+            _colorSwatch('Text', scheme.text),
+            _colorSwatch('Highlight', scheme.highlightText),
           ],
         ],
 
@@ -254,10 +242,11 @@ class _DebugNowPlayingScreenState extends State<DebugNowPlayingScreen> {
   }
 
   Widget _buildLyricsCard(NowPlayingScrollLoaded state) {
-    final colorLyrics = state.lyrics;
-    final bg = colorLyrics != null && colorLyrics.hasColors()
-        ? parseProtoColor(colorLyrics.colors.background)
-        : const Color(0xFF121212);
+    final trackLyrics = state.lyrics;
+    final bg = switch (trackLyrics?.metadata.colorScheme) {
+      final scheme? => scheme.background,
+      null => const Color(0xFF121212),
+    };
     final trackUri = switch (state.trackId) {
       final id? => id,
       null => '',
@@ -268,7 +257,7 @@ class _DebugNowPlayingScreenState extends State<DebugNowPlayingScreen> {
       child: PlayerLyricsSection(
         onTapHeader: () {},
         backgroundColor: bg,
-        colorLyrics: colorLyrics,
+        lyrics: trackLyrics,
         dataPool: _pool,
         trackUri: trackUri,
       ),

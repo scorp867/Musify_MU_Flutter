@@ -1,6 +1,7 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:musify_mu/core/kodiak/dataloader/data_pool.dart';
-import 'package:musify_mu/core/protocol/generated/spotify/lyrics/color_lyrics.pb.dart';
+import 'package:musify_mu/features/player/domain/models/lyrics/lyrics.dart';
 import 'package:musify_mu/features/player/domain/models/scroll_card_descriptor.dart';
 import 'package:musify_mu/features/player/presentation/widgets/player_sections.dart';
 
@@ -45,8 +46,9 @@ class ScrollCardRegistry {
   /// watched or leaked into offline/private UI.
   void registerDefaultCards({
     required String defaultArtistName,
-    ColorLyricsResponse? colorLyrics,
-    int activeLineIndex = 0,
+    TrackLyrics? lyrics,
+    int activeLineIndex = -1,
+    ValueListenable<Duration>? positionListenable,
     bool enableSpotifyDataPool = true,
     VoidCallback? onTapLyrics,
     VoidCallback? onShowAllCredits,
@@ -59,9 +61,11 @@ class ScrollCardRegistry {
         key: ValueKey('lyrics_${desc.entityUri}'),
         trackUri: desc.entityUri,
         dataPool: effectivePool,
-        colorLyrics: colorLyrics,
+        lyrics: lyrics,
         activeLineIndex: activeLineIndex,
+        positionListenable: positionListenable,
         onTapHeader: onTapLyrics,
+        onShowFullscreen: onTapLyrics,
       );
     });
 

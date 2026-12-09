@@ -24,7 +24,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:musify_mu/core/color/eased_gradient.dart';
 import 'package:musify_mu/core/kodiak/dataloader/data_pool.dart';
-import 'package:musify_mu/core/protocol/generated/spotify/lyrics/color_lyrics.pb.dart';
+import 'package:musify_mu/features/player/domain/models/lyrics/lyrics.dart';
 import 'package:musify_mu/core/ubi/data/lifecycle/page_instance_id_holder.dart';
 import 'package:musify_mu/core/ubi/domain/logging/ubi_logger.dart';
 import 'package:musify_mu/core/ubi/domain/models/page_instance_id.dart';
@@ -57,6 +57,7 @@ import '../widgets/player_sheets.dart';
 import '../widgets/player_theme.dart';
 import '../widgets/pull_to_dismiss_scaffold.dart';
 import '../widgets/queue_controls_layout.dart';
+import 'fullscreen_lyrics_screen.dart';
 import 'queue_sheet_screen.dart';
 
 /// Full-screen edge-to-edge Now Playing screen replicating Spotify NowPlaying
@@ -309,7 +310,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   DataPool? _dataPool;
   String _currentTrackId = '';
   String _currentArtistUri = '';
-  int _lastRegisteredActiveLineIndex = 0;
+  ValueNotifier<FullscreenLyricsViewData>? _fullscreenLyricsNotifier;
 
   static const double _stickyVideoHeaderScrollThreshold = 200.0;
 
@@ -638,7 +639,6 @@ class _PlayerScreenState extends State<PlayerScreen>
     final scrollCtrl = _resolveOrAllocateScrollController();
     _scrollBloc = scrollCtrl;
     scrollCtrl.addListener(_onScrollStateChanged);
-    _positionNotifier.addListener(_onPositionChanged);
 
     _syncCardRegistry();
 
@@ -742,6 +742,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
 
     _syncCardRegistry();
+    _syncFullscreenLyricsNotifier();
   }
 
   @override
@@ -763,7 +764,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     _pendingSeekExpiryTimer?.cancel();
     _pendingSeekExpiryTimer = null;
-    _positionNotifier.removeListener(_onPositionChanged);
+    _fullscreenLyricsNotifier = null;
     _positionTicker?.dispose();
     _positionTicker = null;
     _showStickyVideoHeaderNotifier.dispose();
@@ -772,7 +773,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     super.dispose();
   }
 
-  ColorLyricsResponse? _currentColorLyrics() {
+  TrackLyrics? _currentLyrics() {
     final scrollState = _scrollBloc?.state;
     if (scrollState is NowPlayingScrollLoaded) {
       return scrollState.lyrics;
@@ -780,19 +781,49 @@ class _PlayerScreenState extends State<PlayerScreen>
     return null;
   }
 
+  FullscreenLyricsViewData _buildFullscreenLyricsData() {
+    final queueState = _boundQueueBloc?.state;
+    final vm = _computeViewModel(queueState);
+    final lyrics = vm.isSpotifySong ? _currentLyrics() : null;
+    final trackUri = vm.isSpotifySong
+        ? (vm.trackUri.isNotEmpty
+              ? vm.trackUri
+              : (_currentTrackId.isNotEmpty
+                    ? 'spotify:track:$_currentTrackId'
+                    : ''))
+        : '';
+    return FullscreenLyricsViewData(
+      trackUri: trackUri,
+      title: vm.title,
+      artist: vm.artist,
+      imageUrl: vm.imageUrl,
+      duration: vm.duration,
+      transportPhase: _boundQueueBloc != null
+          ? vm.transportPhase
+          : _transportPhase,
+      canSkipNext: vm.canSkipNext,
+      canSkipPrevious: vm.canSkipPrev,
+      lyrics: lyrics,
+    );
+  }
+
+  void _syncFullscreenLyricsNotifier() {
+    if (_fullscreenLyricsNotifier case final notifier?) {
+      final next = _buildFullscreenLyricsData();
+      if (notifier.value != next) {
+        notifier.value = next;
+      }
+    }
+  }
+
   void _syncCardRegistry() {
     final vm = _computeViewModel(_boundQueueBloc?.state);
-    final colorLyrics = vm.isSpotifySong ? _currentColorLyrics() : null;
-    final activeLineIdx = _resolveActiveLyricsLine(
-      colorLyrics,
-      _positionNotifier.value,
-    );
-    _lastRegisteredActiveLineIndex = activeLineIdx;
+    final lyrics = vm.isSpotifySong ? _currentLyrics() : null;
 
     _cardRegistry.registerDefaultCards(
       defaultArtistName: vm.artist,
-      colorLyrics: colorLyrics,
-      activeLineIndex: activeLineIdx,
+      lyrics: lyrics,
+      positionListenable: _positionNotifier,
       enableSpotifyDataPool: vm.isSpotifySong,
       onTapLyrics: _onExpandLyrics,
       onShowAllCredits: _onShowAllCreditsFromCard,
@@ -818,25 +849,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   void _onScrollStateChanged() {
     _syncCardRegistry();
-  }
-
-  void _onPositionChanged() {
-    final colorLyrics = _currentColorLyrics();
-    if (colorLyrics == null ||
-        !colorLyrics.hasLyrics() ||
-        colorLyrics.lyrics.lines.isEmpty) {
-      return;
-    }
-    final nextLineIndex = _resolveActiveLyricsLine(
-      colorLyrics,
-      _positionNotifier.value,
-    );
-    if (nextLineIndex != _lastRegisteredActiveLineIndex) {
-      _syncCardRegistry();
-      if (mounted) {
-        setState(() {});
-      }
-    }
+    _syncFullscreenLyricsNotifier();
   }
 
   void _onQueueStateChanged() {
@@ -869,29 +882,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         _showStickyVideoHeaderNotifier.value = false;
       }
       _syncCardRegistry();
+      _syncFullscreenLyricsNotifier();
     }
-  }
-
-  int _resolveActiveLyricsLine(
-    ColorLyricsResponse? colorLyrics,
-    Duration currentPos,
-  ) {
-    if (colorLyrics == null ||
-        !colorLyrics.hasLyrics() ||
-        colorLyrics.lyrics.lines.isEmpty) {
-      return 0;
-    }
-    final posMs = currentPos.inMilliseconds;
-    final lines = colorLyrics.lyrics.lines;
-    int activeIndex = 0;
-    for (int i = 0; i < lines.length; i++) {
-      if (lines[i].startTimeMs.toInt() <= posMs) {
-        activeIndex = i;
-      } else {
-        break;
-      }
-    }
-    return activeIndex;
   }
 
   void _syncTickerForTransportPhase(NowPlayingTransportPhase phase) {
@@ -962,7 +954,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             : '';
         final activeArtistUri = _resolveEffectiveArtistUri(vm);
 
-        ColorLyricsResponse? colorLyrics;
+        TrackLyrics? trackLyrics;
         List<ScrollCardDescriptor> cards = const [];
 
         if (isSpotifySong) {
@@ -980,7 +972,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                   return desc;
                 })
                 .toList(growable: false);
-            colorLyrics = scrollState.lyrics;
+            trackLyrics = scrollState.lyrics;
           } else if (scrollState is NowPlayingScrollFailure) {
             cards = scrollState.fallbackCards;
           }
@@ -1008,10 +1000,10 @@ class _PlayerScreenState extends State<PlayerScreen>
         final ScrollCardDescriptor peekingDesc;
         final List<ScrollCardDescriptor> expandedDescs;
 
-        final hasValidLyrics = isSpotifySong &&
-            colorLyrics != null &&
-            colorLyrics.hasLyrics() &&
-            colorLyrics.lyrics.lines.isNotEmpty;
+        final hasValidLyrics =
+            isSpotifySong &&
+            trackLyrics != null &&
+            trackLyrics.lines.isNotEmpty;
 
         final lyricsDesc =
             effectiveCards.whereType<LyricsCardDescriptor>().firstOrNull;
@@ -1876,6 +1868,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         };
         _syncTickerForTransportPhase(_transportPhase);
       });
+      _syncFullscreenLyricsNotifier();
     }
   }
 
@@ -1927,7 +1920,45 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   void _onExpandLyrics() {
-    _peekScrollKey.currentState?.scrollToExpanded();
+    final vm = _computeViewModel(_boundQueueBloc?.state);
+    final lyrics = vm.isSpotifySong ? _currentLyrics() : null;
+    if (lyrics == null) {
+      _peekScrollKey.currentState?.scrollToExpanded();
+      return;
+    }
+    if (_fullscreenLyricsNotifier != null) {
+      return;
+    }
+
+    final notifier = ValueNotifier<FullscreenLyricsViewData>(
+      _buildFullscreenLyricsData(),
+    );
+    _fullscreenLyricsNotifier = notifier;
+
+    unawaited(
+      FullscreenLyricsScreen.show(
+        context,
+        viewDataListenable: notifier,
+        positionListenable: _positionNotifier,
+        dragPositionListenable: _dragNotifier,
+        onDragPositionChanged: (newDragPos) {
+          _dragNotifier.value = newDragPos;
+          if (newDragPos != null) {
+            _positionNotifier.value = newDragPos;
+          }
+        },
+        onSeek: _handleSeek,
+        onPlayPause: _handlePlayPause,
+        onNext: _handleNext,
+        onPrevious: _handlePrevious,
+        dataPool: _dataPool,
+      ).whenComplete(() {
+        if (identical(_fullscreenLyricsNotifier, notifier)) {
+          _fullscreenLyricsNotifier = null;
+        }
+        notifier.dispose();
+      }),
+    );
   }
 
   void _toggleFavorite() {

@@ -1,8 +1,8 @@
 import 'package:equatable/equatable.dart';
-import 'package:musify_mu/core/protocol/generated/spotify/lyrics/color_lyrics.pb.dart';
+import 'package:musify_mu/features/player/domain/models/lyrics/lyrics.dart';
 import 'package:musify_mu/features/player/domain/models/scroll_card_descriptor.dart';
 
-/// States for Now Playing scroll cards and lyrics pipeline.
+/// State hierarchy for [NowPlayingScrollController].
 sealed class NowPlayingScrollState extends Equatable {
   const NowPlayingScrollState();
 
@@ -15,44 +15,53 @@ final class NowPlayingScrollInitial extends NowPlayingScrollState {
   const NowPlayingScrollInitial();
 }
 
-/// State emitted while loading cards or lyrics for a track.
+/// Loading state while ScrollSita and lyrics are resolved for [trackId].
 final class NowPlayingScrollLoading extends NowPlayingScrollState {
   final String? trackId;
   final List<ScrollCardDescriptor> currentCards;
-  final ColorLyricsResponse? currentLyrics;
+  final TrackLyricsStatus currentLyricsStatus;
 
   const NowPlayingScrollLoading({
     this.trackId,
     this.currentCards = const [],
-    this.currentLyrics,
+    this.currentLyricsStatus = const TrackLyricsUnavailable(),
   });
 
+  /// Convenience getter for loaded domain lyrics carried during transition.
+  TrackLyrics? get currentLyrics => switch (currentLyricsStatus) {
+    TrackLyricsAvailable(:final lyrics) => lyrics,
+    TrackLyricsUnavailable() || TrackLyricsFailure() => null,
+  };
+
   @override
-  List<Object?> get props => [trackId, currentCards, currentLyrics];
+  List<Object?> get props => [trackId, currentCards, currentLyricsStatus];
 }
 
-/// State emitted when card descriptors and lyrics have been fetched.
+/// Loaded state carrying ScrollSita cards and explicit [lyricsStatus].
 final class NowPlayingScrollLoaded extends NowPlayingScrollState {
   final String? trackId;
   final List<ScrollCardDescriptor> cards;
-  final ColorLyricsResponse? lyrics;
+  final TrackLyricsStatus lyricsStatus;
 
   const NowPlayingScrollLoaded({
     this.trackId,
-    required this.cards,
-    this.lyrics,
+    this.cards = const [],
+    this.lyricsStatus = const TrackLyricsUnavailable(),
   });
 
-  bool get hasLyrics => switch (lyrics) {
-        final l? => l.hasLyrics(),
-        null => false,
-      };
+  /// Resolved domain lyrics when [lyricsStatus] is [TrackLyricsAvailable].
+  TrackLyrics? get lyrics => switch (lyricsStatus) {
+    TrackLyricsAvailable(:final lyrics) => lyrics,
+    TrackLyricsUnavailable() || TrackLyricsFailure() => null,
+  };
+
+  bool get hasLyrics => lyrics != null;
 
   @override
-  List<Object?> get props => [trackId, cards, lyrics];
+  List<Object?> get props => [trackId, cards, lyricsStatus];
 }
 
-/// State emitted on failure to load scroll cards or lyrics.
+/// Failure state when all NowPlaying metadata requests failed.
 final class NowPlayingScrollFailure extends NowPlayingScrollState {
   final String? trackId;
   final String message;

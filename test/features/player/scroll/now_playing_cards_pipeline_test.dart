@@ -13,13 +13,13 @@ import 'package:musify_mu/core/kodiak/extendedmetadataimpl/extended_metadata_dat
 import 'package:musify_mu/core/kodiak/extendedmetadataimpl/plugins/artist_v4_plugin.dart';
 import 'package:musify_mu/core/kodiak/statement/data_statement.dart';
 import 'package:musify_mu/core/kodiak/table/cell_key.dart';
-import 'package:musify_mu/core/protocol/generated/spotify/lyrics/color_lyrics.pb.dart';
 import 'package:musify_mu/core/protocol/generated/spotify/metadata.pb.dart'
     as meta_pb;
 import 'package:musify_mu/features/home_feed/domain/models/traits.dart';
 import 'package:musify_mu/features/player/application/scroll/now_playing_scroll_bloc.dart';
 import 'package:musify_mu/features/player/data/repositories/scrollsita_repository.dart';
 import 'package:musify_mu/features/player/domain/models/context_track.dart';
+import 'package:musify_mu/features/player/domain/models/lyrics/lyrics.dart';
 import 'package:musify_mu/features/player/domain/models/scroll_card_descriptor.dart';
 import 'package:musify_mu/features/player/domain/repositories/lyrics_repository.dart';
 import 'package:musify_mu/features/player/domain/repositories/scrollsita_repository.dart';
@@ -48,12 +48,12 @@ final class _RecordingScrollSitaRepository implements ScrollSitaRepository {
 
 final class _RecordingLyricsRepository implements LyricsRepository {
   final List<String> calls = <String>[];
-  ColorLyricsResponse? response;
+  TrackLyrics? response;
 
   _RecordingLyricsRepository({this.response});
 
   @override
-  Future<ColorLyricsResponse?> getLyrics(String trackId) async {
+  Future<TrackLyrics?> getLyrics(String trackId) async {
     calls.add(trackId);
     return response;
   }
@@ -191,10 +191,19 @@ void main() {
           ],
         );
         final lyricsRepo = _RecordingLyricsRepository(
-          response: ColorLyricsResponse(
-            lyrics: LyricsResponse(
-              lines: [LyricsLine(words: 'First Spotify lyric line')],
+          response: UnsyncedLyrics(
+            metadata: LyricsMetadata(
+              language: 'en',
+              isRtlLanguage: false,
+              provider: null,
+              syncLyricsUri: null,
+              capStatus: LyricsCapStatus.uncapped,
+              hasVocalRemoval: false,
+              colorScheme: null,
+              alternatives: const [],
+              translationLanguages: const [],
             ),
+            lines: const [UnsyncedLyricLine(words: 'First Spotify lyric line')],
           ),
         );
 

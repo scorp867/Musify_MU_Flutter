@@ -462,7 +462,7 @@ class LyricsResponse extends $pb.GeneratedMessage {
     ..aOS(10, _omitFieldNames ? '' : 'language')
     ..aOB(11, _omitFieldNames ? '' : 'isRtlLanguage')
     ..aI(14, _omitFieldNames ? '' : 'capStatus')
-    ..pPS(18, _omitFieldNames ? '' : 'translationLanguages')
+    ..pPS(19, _omitFieldNames ? '' : 'translationLanguages')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -565,7 +565,7 @@ class LyricsResponse extends $pb.GeneratedMessage {
   @$pb.TagNumber(14)
   void clearCapStatus() => $_clearField(14);
 
-  @$pb.TagNumber(18)
+  @$pb.TagNumber(19)
   $pb.PbList<$core.String> get translationLanguages => $_getList(10);
 }
 

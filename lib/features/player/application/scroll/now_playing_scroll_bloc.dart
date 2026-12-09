@@ -3,7 +3,7 @@ import 'dart:developer' as dev;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_bloc/flutter_bloc.dart' show StateStreamableSource;
-import 'package:musify_mu/core/protocol/generated/spotify/lyrics/color_lyrics.pb.dart';
+import 'package:musify_mu/features/player/domain/models/lyrics/lyrics.dart';
 import 'package:musify_mu/features/player/domain/models/scroll_card_descriptor.dart';
 import 'package:musify_mu/features/player/domain/policies/spotify_track_eligibility_policy.dart';
 import 'package:musify_mu/features/player/domain/repositories/lyrics_repository.dart';
@@ -130,6 +130,11 @@ class NowPlayingScrollController extends ChangeNotifier
     final lyricsFuture = switch (_lyricsRepository) {
       final repo? => repo
           .getLyrics(canonicalId)
+          .then<TrackLyricsStatus>(
+            (TrackLyrics? lyrics) => lyrics != null
+                ? TrackLyricsAvailable(lyrics)
+                : const TrackLyricsUnavailable(),
+          )
           .catchError((Object e, StackTrace st) {
             lyricsError = e;
             dev.log(
@@ -138,13 +143,13 @@ class NowPlayingScrollController extends ChangeNotifier
               stackTrace: st,
               name: 'NowPlayingScroll',
             );
-            return null;
+            return TrackLyricsFailure(e.toString());
           }),
-      null => Future<ColorLyricsResponse?>.value(null),
+      null => Future<TrackLyricsStatus>.value(const TrackLyricsUnavailable()),
     };
 
     final cards = await scrollCardsFuture;
-    final lyrics = await lyricsFuture;
+    final lyricsStatus = await lyricsFuture;
 
     // Ignore superseded or cleared track responses deterministically.
     if (generation != _requestGeneration || isClosed) {
@@ -166,7 +171,7 @@ class NowPlayingScrollController extends ChangeNotifier
       NowPlayingScrollLoaded(
         trackId: canonicalId,
         cards: cards,
-        lyrics: lyrics,
+        lyricsStatus: lyricsStatus,
       ),
     );
   }

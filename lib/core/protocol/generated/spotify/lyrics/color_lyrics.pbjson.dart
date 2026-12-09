@@ -155,7 +155,7 @@ const LyricsResponse$json = {
     {'1': 'cap_status', '3': 14, '4': 1, '5': 5, '10': 'capStatus'},
     {
       '1': 'translation_languages',
-      '3': 18,
+      '3': 19,
       '4': 3,
       '5': 9,
       '10': 'translationLanguages'
@@ -173,4 +173,4 @@ final $typed_data.Uint8List lyricsResponseDescriptor = $convert.base64Decode(
     'ZlcxgJIAMoCzIeLnNwb3RpZnkubHlyaWNzLnYyLkFsdGVybmF0aXZlUgxhbHRlcm5hdGl2ZXMS'
     'GgoIbGFuZ3VhZ2UYCiABKAlSCGxhbmd1YWdlEiYKD2lzX3J0bF9sYW5ndWFnZRgLIAEoCFINaX'
     'NSdGxMYW5ndWFnZRIdCgpjYXBfc3RhdHVzGA4gASgFUgljYXBTdGF0dXMSMwoVdHJhbnNsYXRp'
-    'b25fbGFuZ3VhZ2VzGBIgAygJUhR0cmFuc2xhdGlvbkxhbmd1YWdlcw==');
+    'b25fbGFuZ3VhZ2VzGBMgAygJUhR0cmFuc2xhdGlvbkxhbmd1YWdlcw==');
