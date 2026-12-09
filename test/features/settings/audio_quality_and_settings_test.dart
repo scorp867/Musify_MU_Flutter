@@ -10,10 +10,21 @@ import 'package:musify_mu/app/di/mode_persistence.dart';
 import 'package:musify_mu/core/audio/native_playback_session_bridge.dart';
 import 'package:musify_mu/core/offline/domain/repositories/offline_availability_repository.dart';
 import 'package:musify_mu/core/offline/domain/services/offline_download_manager.dart';
+import 'package:musify_mu/features/legal/presentation/screens/privacy_policy_screen.dart';
+import 'package:musify_mu/features/legal/presentation/screens/terms_conditions_screen.dart';
 import 'package:musify_mu/features/settings/application/settings_cubit.dart';
 import 'package:musify_mu/features/settings/data/repositories/shared_prefs_audio_quality_repository.dart';
+import 'package:musify_mu/features/settings/data/repositories/shared_prefs_playback_settings_repository.dart';
 import 'package:musify_mu/features/settings/domain/entities/audio_quality_settings.dart';
+import 'package:musify_mu/features/settings/domain/entities/playback_settings.dart';
+import 'package:musify_mu/features/settings/presentation/screens/about_settings_screen.dart';
+import 'package:musify_mu/features/settings/presentation/screens/account_settings_screen.dart';
+import 'package:musify_mu/features/settings/presentation/screens/data_saving_settings_screen.dart';
+import 'package:musify_mu/features/settings/presentation/screens/equalizer_settings_screen.dart';
+import 'package:musify_mu/features/settings/presentation/screens/media_quality_settings_screen.dart';
+import 'package:musify_mu/features/settings/presentation/screens/playback_settings_screen.dart';
 import 'package:musify_mu/features/settings/presentation/screens/settings_screen.dart';
+import 'package:musify_mu/features/settings/presentation/screens/storage_settings_screen.dart';
 
 class _InMemoryModePersistence implements ModePersistence {
   bool? _value;
@@ -129,6 +140,36 @@ final class _FakeOfflineManager extends Fake
   Future<void> dispose() => _storageController.close();
 }
 
+Future<SettingsCubit> _createSettingsCubit(
+  WidgetTester tester, {
+  bool initialOnlineMode = true,
+  String fallbackCatalogue = 'free',
+  _FakeOfflineManager? offlineMgr,
+}) async {
+  final qualityRepo = SharedPrefsAudioQualityRepository();
+  final playbackRepo = SharedPrefsPlaybackSettingsRepository();
+  final modeCtrl = AppModeController(
+    persistence: _InMemoryModePersistence(initialMode: initialOnlineMode),
+    initialOnlineMode: initialOnlineMode,
+  );
+  final cubit = SettingsCubit(
+    qualityRepository: qualityRepo,
+    playbackSettingsRepository: playbackRepo,
+    modeController: modeCtrl,
+    offlineRepository: offlineMgr,
+    downloadManager: offlineMgr,
+    fallbackCatalogue: fallbackCatalogue,
+  );
+  addTearDown(() async {
+    await cubit.close();
+    modeCtrl.dispose();
+    await qualityRepo.dispose();
+    await playbackRepo.dispose();
+  });
+  await cubit.init();
+  return cubit;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -137,7 +178,9 @@ void main() {
   });
 
   group('AudioQualitySettings & Repository', () {
-    test('persists and restores Wi-Fi, Cellular, download quality, cellular download, auto-adjust, and bg caching flags and mirrors offline policy', () async {
+    test(
+        'persists and restores Wi-Fi, Cellular, download quality, cellular download, auto-adjust, and bg caching flags and mirrors offline policy',
+        () async {
       final bridge = _FakeBridge();
       final repo = SharedPrefsAudioQualityRepository(sessionBridge: bridge);
       final initial = await repo.load();
@@ -184,25 +227,73 @@ void main() {
     });
   });
 
-  group('SettingsScreen Mode Banner, Download Policy & Storage Split', () {
-    testWidgets('shows Online Mode Settings banner, download controls, and gates Very high on free account',
-        (tester) async {
-      final repo = SharedPrefsAudioQualityRepository();
-      final modeCtrl = AppModeController(
-        persistence: _InMemoryModePersistence(initialMode: true),
-        initialOnlineMode: true,
+  group('PlaybackSettings & Repository', () {
+    test('validates invariants and rejects invalid crossfade or band bounds', () {
+      expect(
+        () => PlaybackSettings(crossfadeSeconds: 13),
+        throwsA(isA<RangeError>()),
       );
-      final cubit = SettingsCubit(
-        qualityRepository: repo,
-        modeController: modeCtrl,
+      expect(
+        () => PlaybackSettings(equalizerBandsDb: const <double>[0.0, 1.0]),
+        throwsA(isA<ArgumentError>()),
+      );
+      expect(
+        () => PlaybackSettings(
+          equalizerBandsDb: const <double>[15.0, 0.0, 0.0, 0.0, 0.0],
+        ),
+        throwsA(isA<RangeError>()),
+      );
+    });
+
+    test('persists and restores playback, equalizer, and data saver fields',
+        () async {
+      final repo = SharedPrefsPlaybackSettingsRepository();
+      final initial = await repo.load();
+      expect(initial, const PlaybackSettings.defaults());
+
+      final updated = PlaybackSettings(
+        gaplessPlayback: false,
+        crossfadeSeconds: 6,
+        automix: false,
+        monoAudio: true,
+        volumeNormalization: false,
+        normalizationLevel: VolumeNormalizationLevel.loud,
+        autoplay: false,
+        dataSaver: true,
+        equalizerEnabled: true,
+        equalizerPreset: EqualizerPreset.rock,
+        equalizerBandsDb: EqualizerPreset.rock.bandsDb,
+      );
+      await repo.update(updated);
+
+      final repo2 = SharedPrefsPlaybackSettingsRepository();
+      final reloaded = await repo2.load();
+      expect(reloaded, updated);
+
+      await repo.dispose();
+      await repo2.dispose();
+    });
+
+    test('throws FormatException on malformed persisted equalizer bands',
+        () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'playback_eq_bands_db': 'not-valid-json',
+      });
+      final repo = SharedPrefsPlaybackSettingsRepository();
+      addTearDown(repo.dispose);
+      await expectLater(repo.load(), throwsA(isA<FormatException>()));
+    });
+  });
+
+  group('SettingsHub Navigation, Bottom Sheet Quality & Sub-Screens', () {
+    testWidgets(
+        'Hub shows General, Online, and empty Offline sections regardless of active mode',
+        (tester) async {
+      final cubit = await _createSettingsCubit(
+        tester,
+        initialOnlineMode: false,
         fallbackCatalogue: 'free',
       );
-      addTearDown(() async {
-        await cubit.close();
-        modeCtrl.dispose();
-        await repo.dispose();
-      });
-      await cubit.init();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -215,92 +306,135 @@ void main() {
       await tester.pump();
 
       expect(
-        find.byKey(const ValueKey<String>('settings_mode_banner_online')),
+        find.byKey(const ValueKey<String>('settings_mode_badge_offline')),
         findsOneWidget,
       );
-      expect(find.text('Online Mode Settings'), findsOneWidget);
-      expect(find.text('Requires Premium'), findsAtLeastNWidgets(1));
+      expect(find.text('GENERAL SETTINGS'), findsOneWidget);
+      expect(find.text('ONLINE MODE SETTINGS'), findsOneWidget);
+      expect(find.text('OFFLINE MODE SETTINGS'), findsOneWidget);
 
-      // Tapping locked Very high on free account does not select it.
+      expect(
+        find.byKey(const ValueKey<String>('settings_hub_playback_row')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('settings_hub_storage_row')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('settings_hub_about_row')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('settings_hub_account_row')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('settings_hub_media_quality_row')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('settings_hub_data_saving_row')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('settings_offline_empty_card')),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+        'Media quality opens bottom sheet picker, gates Very high on Free account, and updates Data Saver switches',
+        (tester) async {
+      final cubit = await _createSettingsCubit(
+        tester,
+        initialOnlineMode: true,
+        fallbackCatalogue: 'free',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BlocProvider<SettingsCubit>.value(
+            value: cubit,
+            child: const SettingsScreen(),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_hub_media_quality_row')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(MediaQualitySettingsScreen), findsOneWidget);
+
+      // Open Wi-Fi streaming bottom sheet and verify Very high is locked on Free.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_wifi_quality_row')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Requires Premium'), findsOneWidget);
+
       await tester.tap(
         find.byKey(const ValueKey<String>('Wi-Fi streaming_veryHigh')),
       );
       await tester.pump();
-      expect(repo.current.wifiQuality, StreamQualityTier.auto);
+      expect(
+        (cubit.state as SettingsLoaded).qualitySettings.wifiQuality,
+        StreamQualityTier.auto,
+      );
 
-      // Selecting High works normally and persists.
       await tester.tap(
         find.byKey(const ValueKey<String>('Wi-Fi streaming_high')),
       );
       await tester.pumpAndSettle();
-      expect(repo.current.wifiQuality, StreamQualityTier.high);
-
-      // Scroll Cellular Very high into view and verify it is also gated.
-      final cellVeryHigh = find.byKey(
-        const ValueKey<String>('Cellular streaming_veryHigh'),
+      expect(
+        (cubit.state as SettingsLoaded).qualitySettings.wifiQuality,
+        StreamQualityTier.high,
       );
-      await tester.scrollUntilVisible(cellVeryHigh, 200);
-      await tester.ensureVisible(cellVeryHigh);
-      await tester.pumpAndSettle();
-      expect(find.text('Requires Premium'), findsAtLeastNWidgets(1));
-      await tester.tap(cellVeryHigh);
-      await tester.pump();
-      expect(repo.current.cellularQuality, StreamQualityTier.auto);
 
-      // Download quality & Download over cellular controls are visible in Online mode.
-      final dlVeryHigh = find.byKey(
-        const ValueKey<String>('Download audio quality_veryHigh'),
+      // Navigate back to Hub and open Data-saving and offline.
+      await tester.tap(
+        find.byKey(
+          const ValueKey<String>('media_quality_settings_back_button'),
+        ),
       );
-      await tester.scrollUntilVisible(dlVeryHigh, 200);
-      await tester.ensureVisible(dlVeryHigh);
       await tester.pumpAndSettle();
-      await tester.tap(dlVeryHigh);
-      await tester.pump();
-      expect(repo.current.downloadQuality, StreamQualityTier.high);
 
-      final dlNormal = find.byKey(
-        const ValueKey<String>('Download audio quality_normal'),
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_hub_data_saving_row')),
       );
-      await tester.scrollUntilVisible(dlNormal, -100);
-      await tester.ensureVisible(dlNormal);
       await tester.pumpAndSettle();
-      await tester.tap(dlNormal);
-      await tester.pumpAndSettle();
-      expect(repo.current.downloadQuality, StreamQualityTier.normal);
+      expect(find.byType(DataSavingSettingsScreen), findsOneWidget);
 
-      final dlCellularSwitch = find.byKey(
-        const ValueKey<String>('download_over_cellular_switch'),
+      await tester.tap(find.byKey(const ValueKey<String>('data_saver_switch')));
+      await tester.pumpAndSettle();
+      expect(
+        (cubit.state as SettingsLoaded).playbackSettings.dataSaver,
+        isTrue,
       );
-      await tester.scrollUntilVisible(dlCellularSwitch, 200);
-      await tester.ensureVisible(dlCellularSwitch);
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('download_over_cellular_switch')),
+      );
       await tester.pumpAndSettle();
-      await tester.tap(dlCellularSwitch);
-      await tester.pumpAndSettle();
-      expect(repo.current.downloadOverCellular, isTrue);
+      expect(
+        (cubit.state as SettingsLoaded).qualitySettings.downloadOverCellular,
+        isTrue,
+      );
     });
 
-    testWidgets('shows Offline Mode Settings banner and allows Very high + bulk redownload + split storage controls when online+premium',
+    testWidgets(
+        'Storage clears volatile cache without touching downloads, and MediaQuality triggers bulk redownload dialog for Premium',
         (tester) async {
-      final repo = SharedPrefsAudioQualityRepository();
-      final modeCtrl = AppModeController(
-        persistence: _InMemoryModePersistence(initialMode: false),
-        initialOnlineMode: false,
-      );
       final offlineMgr = _FakeOfflineManager();
-      final cubit = SettingsCubit(
-        qualityRepository: repo,
-        modeController: modeCtrl,
-        offlineRepository: offlineMgr,
-        downloadManager: offlineMgr,
+      addTearDown(offlineMgr.dispose);
+      final cubit = await _createSettingsCubit(
+        tester,
+        initialOnlineMode: true,
         fallbackCatalogue: 'premium',
+        offlineMgr: offlineMgr,
       );
-      addTearDown(() async {
-        await cubit.close();
-        modeCtrl.dispose();
-        await repo.dispose();
-        await offlineMgr.dispose();
-      });
-      await cubit.init();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -312,52 +446,44 @@ void main() {
       );
       await tester.pump();
 
-      expect(
-        find.byKey(const ValueKey<String>('settings_mode_banner_offline')),
-        findsOneWidget,
+      // Open Storage and cache from Hub.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_hub_storage_row')),
       );
-      expect(find.text('Offline Mode Settings'), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey<String>('wifi_quality_group')),
-        findsNothing,
-      );
-
-      // Verify split storage readout in Offline Mode too
-      expect(find.text('Downloaded music'), findsOneWidget);
+      await tester.pumpAndSettle();
+      expect(find.byType(StorageSettingsScreen), findsOneWidget);
       expect(find.text('10.0 MB'), findsOneWidget);
-      expect(find.text('Cached audio (volatile)'), findsOneWidget);
       expect(find.text('2.0 MB'), findsOneWidget);
 
-      // Clear cached audio deletes volatile cache ONLY while preserving 10.0 MB downloads.
-      final clearBtn = find.byKey(
-        const ValueKey<String>('settings_clear_cache_button'),
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_clear_cache_button')),
       );
-      await tester.scrollUntilVisible(clearBtn, 200);
-      await tester.ensureVisible(clearBtn);
-      await tester.pumpAndSettle();
-      await tester.tap(clearBtn);
       await tester.pumpAndSettle();
       expect(offlineMgr.clearVolatileCalls, equals(1));
       expect(find.text('0.0 MB'), findsOneWidget);
       expect(find.text('10.0 MB'), findsOneWidget);
 
-      // Switch to Online Mode dynamically updates SettingsScreen banner & quality options.
-      await modeCtrl.setOnlineMode(true);
+      // Navigate back and verify Premium Download quality triggers bulk redownload dialog.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('storage_settings_back_button')),
+      );
       await tester.pumpAndSettle();
-      await tester.scrollUntilVisible(find.text('Online Mode Settings'), -200);
-      expect(find.text('Online Mode Settings'), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_hub_media_quality_row')),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_download_quality_row')),
+      );
+      await tester.pumpAndSettle();
       expect(find.text('Requires Premium'), findsNothing);
 
-      // Increasing Download audio quality while downloads exist runs preflight & dialog.
-      final dlVeryHigh = find.byKey(
-        const ValueKey<String>('Download audio quality_veryHigh'),
+      await tester.tap(
+        find.byKey(const ValueKey<String>('Download audio quality_veryHigh')),
       );
-      await tester.scrollUntilVisible(dlVeryHigh, 200);
-      await tester.ensureVisible(dlVeryHigh);
       await tester.pumpAndSettle();
-      await tester.tap(dlVeryHigh);
-      await tester.pumpAndSettle();
-      expect(repo.current.downloadQuality, StreamQualityTier.veryHigh);
       expect(offlineMgr.preflightCalls, equals([StreamQualityTier.veryHigh]));
       expect(find.text('Redownload saved music?'), findsOneWidget);
 
@@ -367,14 +493,21 @@ void main() {
       await tester.pumpAndSettle();
       expect(offlineMgr.bulkStartCalls, equals([StreamQualityTier.veryHigh]));
 
-      // Remove all downloads prompts confirmation and invokes removeAllDownloads.
-      final removeAllBtn = find.byKey(
-        const ValueKey<String>('settings_remove_downloads_button'),
+      // Return to Hub -> Storage and verify Remove all downloads confirmation.
+      await tester.tap(
+        find.byKey(
+          const ValueKey<String>('media_quality_settings_back_button'),
+        ),
       );
-      await tester.scrollUntilVisible(removeAllBtn, 200);
-      await tester.ensureVisible(removeAllBtn);
       await tester.pumpAndSettle();
-      await tester.tap(removeAllBtn);
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_hub_storage_row')),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_remove_downloads_button')),
+      );
       await tester.pumpAndSettle();
       expect(find.text('Remove all downloads?'), findsOneWidget);
 
@@ -385,6 +518,124 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(offlineMgr.removeAllCalls, equals(1));
+    });
+
+    testWidgets(
+        'Playback, Equalizer, Account, and Legal screens navigate cleanly and persist changes',
+        (tester) async {
+      final cubit = await _createSettingsCubit(
+        tester,
+        initialOnlineMode: true,
+        fallbackCatalogue: 'premium',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BlocProvider<SettingsCubit>.value(
+            value: cubit,
+            child: const SettingsScreen(),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Playback & Equalizer
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_hub_playback_row')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(PlaybackSettingsScreen), findsOneWidget);
+
+      final monoSwitch = find.byKey(const ValueKey<String>('playback_mono_switch'));
+      await tester.scrollUntilVisible(monoSwitch, 150);
+      await tester.ensureVisible(monoSwitch);
+      await tester.pumpAndSettle();
+      await tester.tap(monoSwitch);
+      await tester.pumpAndSettle();
+      expect(
+        (cubit.state as SettingsLoaded).playbackSettings.monoAudio,
+        isTrue,
+      );
+
+      final normLoud = find.byKey(const ValueKey<String>('norm_level_loud'));
+      await tester.scrollUntilVisible(normLoud, 150);
+      await tester.ensureVisible(normLoud);
+      await tester.pumpAndSettle();
+      await tester.tap(normLoud);
+      await tester.pumpAndSettle();
+      expect(
+        (cubit.state as SettingsLoaded).playbackSettings.normalizationLevel,
+        VolumeNormalizationLevel.loud,
+      );
+
+      final eqRow = find.byKey(const ValueKey<String>('playback_equalizer_row'));
+      await tester.scrollUntilVisible(eqRow, -150);
+      await tester.ensureVisible(eqRow);
+      await tester.pumpAndSettle();
+      await tester.tap(eqRow);
+      await tester.pumpAndSettle();
+      expect(find.byType(EqualizerSettingsScreen), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('equalizer_enabled_switch')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey<String>('eq_preset_rock')));
+      await tester.pumpAndSettle();
+      final eqState = (cubit.state as SettingsLoaded).playbackSettings;
+      expect(eqState.equalizerEnabled, isTrue);
+      expect(eqState.equalizerPreset, EqualizerPreset.rock);
+      expect(eqState.equalizerBandsDb, EqualizerPreset.rock.bandsDb);
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('equalizer_back_button')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey<String>('playback_settings_back_button')),
+      );
+      await tester.pumpAndSettle();
+
+      // About -> Privacy Policy & Terms and Conditions
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_hub_about_row')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(AboutSettingsScreen), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_privacy_policy_row')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(PrivacyPolicyScreen), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('privacy_policy_back_button')),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_terms_conditions_row')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(TermsConditionsScreen), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('terms_conditions_back_button')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey<String>('about_settings_back_button')),
+      );
+      await tester.pumpAndSettle();
+
+      // Account screen
+      await tester.tap(
+        find.byKey(const ValueKey<String>('settings_hub_account_row')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(AccountSettingsScreen), findsOneWidget);
+      expect(find.text('Premium'), findsOneWidget);
     });
   });
 }

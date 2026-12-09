@@ -5,6 +5,8 @@ import 'package:musify_mu/core/audio/native_playback_session_bridge.dart';
 import 'package:musify_mu/core/config/runtime_context.dart';
 import 'package:musify_mu/core/network/status/bloc/network_status_bloc.dart';
 import 'package:musify_mu/core/network/status/network_status.dart';
+import 'package:musify_mu/core/offline/domain/repositories/offline_availability_repository.dart';
+import 'package:musify_mu/core/offline/domain/services/offline_download_manager.dart';
 import 'package:musify_mu/features/auth/application/auth_bloc.dart';
 import 'package:musify_mu/features/auth/application/auth_event.dart';
 import 'package:musify_mu/features/auth/domain/entities/auth_state.dart';
@@ -14,7 +16,9 @@ import 'package:musify_mu/features/auth/presentation/widgets/spotify_account_ava
 import 'package:musify_mu/features/player/presentation/screens/debug_now_playing_screen.dart';
 import 'package:musify_mu/features/settings/application/settings_cubit.dart';
 import 'package:musify_mu/features/settings/data/repositories/shared_prefs_audio_quality_repository.dart';
+import 'package:musify_mu/features/settings/data/repositories/shared_prefs_playback_settings_repository.dart';
 import 'package:musify_mu/features/settings/domain/repositories/audio_quality_repository.dart';
+import 'package:musify_mu/features/settings/domain/repositories/playback_settings_repository.dart';
 import 'package:musify_mu/features/settings/presentation/screens/settings_screen.dart';
 import 'package:musify_mu/features/shell/presentation/widgets/spotify_face_pile.dart';
 import 'package:musify_mu/features/vault/application/coordinator/vault_coordinator.dart';
@@ -119,17 +123,23 @@ class _DrawerMenuState extends State<DrawerMenu> {
   void _onSettingsTapped(BuildContext context) {
     widget.onCloseDrawer?.call();
     final qualityRepo = context.read<AudioQualityRepository?>();
+    final playbackRepo = context.read<PlaybackSettingsRepository?>();
     final modeController = context.read<AppModeController?>();
     final authBloc = context.read<AuthBloc?>();
     final sessionBridge = context.read<NativePlaybackSessionBridge?>();
+    final offlineRepo = context.read<OfflineAvailabilityRepository?>();
+    final downloadManager = context.read<OfflineDownloadManager?>();
     final runtimeContext = context.read<RuntimeContext?>();
 
     SharedPrefsAudioQualityRepository? ownedRepo;
+    SharedPrefsPlaybackSettingsRepository? ownedPlaybackRepo;
     AppModeController? ownedModeCtrl;
     final AudioQualityRepository effectiveRepo = qualityRepo ??
         (ownedRepo = SharedPrefsAudioQualityRepository(
           sessionBridge: sessionBridge,
         ));
+    final PlaybackSettingsRepository effectivePlaybackRepo = playbackRepo ??
+        (ownedPlaybackRepo = SharedPrefsPlaybackSettingsRepository());
     final AppModeController effectiveModeCtrl = modeController ??
         (ownedModeCtrl = AppModeController(persistence: ModePersistence())
           ..hydrateFromStorage());
@@ -140,9 +150,12 @@ class _DrawerMenuState extends State<DrawerMenu> {
         builder: (routeCtx) => BlocProvider<SettingsCubit>(
           create: (_) => SettingsCubit(
             qualityRepository: effectiveRepo,
+            playbackSettingsRepository: effectivePlaybackRepo,
             modeController: effectiveModeCtrl,
             authBloc: authBloc,
             sessionBridge: sessionBridge,
+            offlineRepository: offlineRepo,
+            downloadManager: downloadManager,
             fallbackCatalogue: runtimeContext?.catalogue ?? 'free',
           )..init(),
           child: SettingsScreen(
@@ -153,6 +166,7 @@ class _DrawerMenuState extends State<DrawerMenu> {
     )
         .whenComplete(() {
       ownedRepo?.dispose();
+      ownedPlaybackRepo?.dispose();
       ownedModeCtrl?.dispose();
     });
   }

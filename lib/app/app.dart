@@ -44,6 +44,7 @@ import 'package:musify_mu/features/player/domain/models/now_playing_view_model.d
 import 'package:musify_mu/features/player/domain/repositories/lyrics_repository.dart';
 import 'package:musify_mu/features/player/domain/repositories/scrollsita_repository.dart';
 import 'package:musify_mu/features/settings/domain/repositories/audio_quality_repository.dart';
+import 'package:musify_mu/features/settings/domain/repositories/playback_settings_repository.dart';
 import 'package:musify_mu/features/shell/presentation/hidden_drawer_scaffold.dart';
 import 'package:musify_mu/features/vault/application/coordinator/vault_coordinator.dart';
 import 'package:musify_mu/features/vault/application/gesture/gesture_engine_cubit.dart';
@@ -827,6 +828,10 @@ class _MusifyAppState extends State<MusifyApp> with WidgetsBindingObserver {
         if (getIt.isRegistered<AudioQualityRepository>())
           RepositoryProvider<AudioQualityRepository>.value(
             value: getIt<AudioQualityRepository>(),
+          ),
+        if (getIt.isRegistered<PlaybackSettingsRepository>())
+          RepositoryProvider<PlaybackSettingsRepository>.value(
+            value: getIt<PlaybackSettingsRepository>(),
           ),
         if (getIt.isRegistered<AppModeController>())
           RepositoryProvider<AppModeController>.value(

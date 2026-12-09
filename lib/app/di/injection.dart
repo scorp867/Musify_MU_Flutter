@@ -122,8 +122,10 @@ import 'package:musify_mu/features/playlist/data/decorator/playlist_kodiak_decor
 import 'package:musify_mu/features/playlist/data/repositories/playlist_repository_impl.dart';
 import 'package:musify_mu/features/playlist/domain/repositories/playlist_repository.dart';
 import 'package:musify_mu/features/settings/data/repositories/shared_prefs_audio_quality_repository.dart';
+import 'package:musify_mu/features/settings/data/repositories/shared_prefs_playback_settings_repository.dart';
 import 'package:musify_mu/features/settings/domain/entities/audio_quality_settings.dart';
 import 'package:musify_mu/features/settings/domain/repositories/audio_quality_repository.dart';
+import 'package:musify_mu/features/settings/domain/repositories/playback_settings_repository.dart';
 import 'package:musify_mu/features/vault/data/services/playback_privacy_proxy.dart';
 import 'package:on_audio_query/on_audio_query.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -348,6 +350,16 @@ Future<void> setupInjection() async {
   await audioQualityRepository.load();
   getIt.registerSingleton<AudioQualityRepository>(
     audioQualityRepository,
+    dispose: (repo) => repo.dispose(),
+  );
+
+  // --- General Playback Settings ---
+  final playbackSettingsRepository = SharedPrefsPlaybackSettingsRepository(
+    prefsProvider: () async => sharedPreferences,
+  );
+  await playbackSettingsRepository.load();
+  getIt.registerSingleton<PlaybackSettingsRepository>(
+    playbackSettingsRepository,
     dispose: (repo) => repo.dispose(),
   );
 
